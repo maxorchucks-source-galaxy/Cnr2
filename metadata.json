@@ -1,0 +1,6 @@
+{
+  "name": "FlujoControl Pro",
+  "description": "Motor de liquidez, control de cuentas, deudas, metas y consejos financieros.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

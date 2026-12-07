@@ -1,0 +1,73 @@
+# Prompt para AI Studio — Ronda 5C: corrección del bug que sobrescribe los MSI + restauración de datos + pestañas en Cuentas — FlujoControl Pro 6.1.4
+
+.
+
+```
+Lee primero el INFORME-CORRECCIONES.md completo y el código que se cita en cada punto antes de tocar nada.
+
+BUG CONFIRMADO (causa raíz encontrada en el código, no es un problema de datos del usuario):
+La función `syncDynamicCreditObligationAmounts` (viewmodel/MainViewModel.kt:1268-1285) recorre TODAS las obligaciones activas vinculadas a una cuenta CREDIT y les sobrescribe el monto con el SALDO actual de la cuenta:
+
+    val linkedObs = allObligations.filter { it.linkedAccountId == acc.id && !it.done }
+    for (ob in linkedObs) {
+      if (ob.amount != acc.balance) {
+        dao.upsertObligation(ob.copy(amount = acc.balance))
+      }
+    }
+
+Se dispara en CADA movimiento (addMovement línea ~1316, editar ~1371, borrar ~1399, abonar deuda ~1717, conciliar ~1750) cuando la cuenta CREDIT no tiene monthlyPayment (> 0). Efecto real medido en el teléfono del usuario: sus 5 compras MSI (mensualidades reales $42.19, $95.91, $142.67, $128.15, $67.95) quedaron todas en $1,418.97 (el saldo de la tarjeta), el "Saldo MSI restante" saltó de $2,181.29 a $32,636.31 (= 23 × $1,418.97), el "Cargo por periodo" de $476.87 a $8,513.82, y el total de DEUDAS crece cada vez que agrega un gasto pequeño. La función existe idéntica desde 6.1.3; es un bug viejo, no de la Ronda 5A. Los helpers nuevos (msiRemainingPrincipalCents, creditOccupiedCents en domain/FinancialEngine.kt:1269-1332) son correctos: el problema es que los DATOS quedaron corruptos.
+
+Haz esto, en este orden:
+
+1. Corregir syncDynamicCreditObligationAmounts (MainViewModel.kt:1268-1285):
+   1a. NUNCA debe tocar obligaciones de compra MSI. El filtro debe ser: linkedAccountId == acc.id && !done && !isCutoffNotice && totalInstallments == null. Es decir, solo la obligación automática "Pago tarjeta X" (que en CREDIT siempre tiene totalInstallments == null). Las compras MSI siempre tienen totalInstallments != null y quedan fuera.
+   1b. Conserva su propósito legítimo: mantener el monto de la obligación automática de pago igual al saldo cuando no hay monthlyPayment. Solo eso.
+   1c. Agrega un comentario en el código explicando la regla (MSI intocable) y registra en AppLogger cuántas obligaciones tocó (debe ser 0 o 1).
+
+2. Corregir la sincronización al guardar la cuenta (saveAccount, MainViewModel.kt:~1459-1503):
+   2a. La selección de `existingOb` (línea ~1473) hoy toma la PRIMERA obligación activa vinculada a la cuenta, que puede ser una compra MSI, y la sobrescribe con los datos del pago de tarjeta (amount = monthlyAmt, totalInstallments = null en CREDIT, paidInstallments = 0). Eso destruye el MSI.
+   2b. Para cuentas CREDIT, `existingOb` debe buscar SOLO la obligación automática: linkedAccountId == account.id && !done && !isCutoffNotice && totalInstallments == null. Si no existe, se crea una nueva (como hoy). Para LOAN y DEPARTMENTAL_CREDIT conserva el comportamiento actual (su obligación automática sí lleva installments calculados), pero documenta en el INFORME por qué.
+   2c. Regla general en todo el código: ningún sync de cuenta puede modificar amount, totalInstallments ni paidInstallments de una obligación con totalInstallments != null. Audita con grep (upsertObligation, copy(amount, copy(totalInstallments, copy(paidInstallments) y lista cada sitio en el INFORME.
+
+3. Persistir el esquema 6.json (la base ya es versión 6 con tablas copilot_sessions/copilot_messages, migración MIGRATION_5_6 en FlujoControlDatabase.kt:464, pero app/schemas/.../ NO tiene 6.json: solo 3, 4 y 5). Genera el esquema real con el build (ksp) y persístelo en el ZIP: debe pesar > 10 KB, traer identityHash y las tablas copilot_sessions y copilot_messages. Verifica el tamaño en disco antes de terminar (mismo error que el 5.json vacío de rondas pasadas).
+
+4. Pestañas en la pantalla de Cuentas (el usuario lo pidió: esperaba pestañas, no secciones apiladas):
+   4a. Sustituye las secciones apiladas por un TabRow con pestañas: "Débito y efectivo", "Crédito", "Departamental", "Préstamos". Cada pestaña muestra su carrusel de tarjetas/tiendas con el detalle y el historial por mes/año ya implementados. La pestaña seleccionada se conserva al volver (rememberSaveable). Las cuentas canceladas quedan en una sección discreta al final de su pestaña o en un botón "Canceladas" — no las pierdas.
+   4b. Corrige el bug visual de etiquetas encimadas en la fila de resumen (se ven textos como "Débito/nomina | TDC | Departamental | préstamo" superpuestos sobre el encabezado de sección): esa fila duplicada debe eliminarse o maquetarse sin solapamiento. Revisa el layout de AccountsScreen.kt y AccountCarouselComponents.kt.
+
+5. Copiloto: la cabecera "Copiloto Financiero IA" debe colapsarse (altura 0) cuando el teclado está visible, para dar espacio a los mensajes; hoy la caja crece (singleLine=false, maxLines=5 ya está) pero la cabecera sigue ocupando espacio. Usa WindowInsets.isImeVisible con animación. No toques lo demás del chat (markdown, sesiones, imágenes, modos de token ya están).
+
+6. Tests de regresión (nuevo archivo app/src/test/java/com/example/PhaseRonda5CFixTest.kt):
+   - syncDynamicCreditObligationAmounts NO modifica obligaciones MSI: cuenta CREDIT con monthlyPayment = null, saldo $1,418.97, y 5 obligaciones MSI con montos $42.19/$95.91/$142.67/$128.15/$67.95 (totalInstallments 9/6/9/9/9) → tras llamar la función (y tras un addMovement), los 5 montos quedan intactos.
+   - SÍ actualiza la obligación automática: misma cuenta con obligación "Pago tarjeta" (totalInstallments = null) → su monto pasa a $1,418.97.
+   - saveAccount en CREDIT no pisa un MSI: guardar la cuenta con autoSyncObligation = true no cambia amount/totalInstallments/paidInstallments de ninguna obligación con installments.
+   - Caso real completo: Stori, límite $4,300, saldo $1,418.97, MSI restante $2,181.29 → crédito ocupado $3,600.26, disponible $699.74, uso ≈ 83.7%. Y tras agregar un gasto de $30 a la tarjeta, los totales NO cambian salvo el saldo ($1,448.97) y el ocupado ($3,630.26).
+   - 6.json existe, pesa > 10 KB y contiene copilot_sessions y copilot_messages.
+   - Si algún test viejo afirmaba el comportamiento anterior, actualízalo; no lo borres.
+   Corre ./gradlew testDebugUnitTest y pega la salida real en el INFORME (sin editar los pies de Gradle).
+
+7. Actualiza INFORME-CORRECCIONES.md con una sección "Ronda 5C — Corrección del sobrescritor de MSI" (archivos y líneas, regla MSI intocable, tamaño real del 6.json, salida de tests).
+
+REGLAS GENERALES:
+- No empieces de cero. No toques la lógica de dinero en centavos (Long), el cifrado SQLCipher, los pines de certificado, la respuesta rápida de la notificación ni los helpers MSI de la Ronda 5A (son correctos).
+- Sube versionCode a 9 y versionName a "6.1.5" en app/build.gradle.kts.
+- No cambies el namespace (sigue com.example) ni el applicationId.
+- Si algún punto no se puede hacer tal como se pide, implémentalo de la forma más cercana posible y EXPLÍCALO en el INFORME, no lo omitas en silencio.
+- Cuando termines, el usuario traerá el ZIP para revisarlo antes de instalar, como siempre.
+```
+
+## Instrucciones para el usuario después de instalar la corrección (restauración de datos)
+
+El arreglo del código evita que se vuelva a corromper, pero los 5 MSI de tu Stori ya quedaron con montos incorrectos en tu base de datos. Después de instalar la versión corregida, corrige cada una en Pagos Programados con los datos reales de tu banco (de la foto que mandaste):
+
+| Compra | Mensualidad | Total | Pagadas | Restante |
+|---|---|---|---|---|
+| Amazon a Meses 1 | $42.19 | 9 | 3 | $253.14 |
+| Amazon a Meses 2 | $95.91 | 6 | 3 | $287.73 |
+| Amazon a Meses 3 | $142.67 | 9 | 3 | $856.02 |
+| Amazon a Meses 4 | $128.15 | 9 | 5 | $512.60 |
+| Amazon a Meses 5 | $67.95 | 9 | 5 | $271.80 |
+
+Verificación después de corregir: "Saldo MSI restante" = $2,181.29; "Cargo por periodo" (solo MSI) = $476.87; "Crédito ocupado" = saldo de la tarjeta + $2,181.29 (con saldo $1,418.97 → $3,600.26, disponible $699.74, uso ≈ 84%). Si alguna obligación no te deja editar el monto o las pagadas, bórrala y créala de nuevo con esos datos.
+
+Además: en la cuenta Stori, pon el "pago mensual" (monthlyPayment) al monto real que pagas cada mes según tu app del banco; con eso la obligación "Pago tarjeta Stori tdc" mostrará el monto correcto y la sincronización vieja ya no tendrá efecto.

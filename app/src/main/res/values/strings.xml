@@ -1,0 +1,59 @@
+<resources>
+    <!-- Identidad de la aplicación -->
+    <string name="app_name">FlujoControl Pro</string>
+    <string name="widget_description">Widget minimalista para registrar Ingresos, Gastos y Transferencias rápidamente con selector de cuenta</string>
+    <string name="widget_compact_description">Widget compacto 2×1 con saldo disponible y acceso rápido a Gasto</string>
+    <string name="widget_summary_description">Widget 4×2 con salud financiera, próximos avisos, meta de ahorro y asesor financiero</string>
+    <string name="widget_insights_description">Widget 4×2 con gráfico de gastos recientes, calendario mensual y tipo de cambio en vivo</string>
+
+    <!-- Sección: Navegación y Accesibilidad Global -->
+    <string name="cd_open_drawer">Abrir menú de navegación</string>
+    <string name="cd_toggle_theme">Cambiar modo de tema</string>
+    <string name="cd_toggle_currency_bar">Mostrar u ocultar barra de divisas</string>
+    <string name="cd_toggle_telemetry">Mostrar u ocultar telemetría del sistema</string>
+    <string name="cd_notifications_bell">Abrir centro de notificaciones</string>
+    <string name="cd_new_movement">Registrar nuevo movimiento</string>
+    <string name="cd_edit_movement">Editar movimiento</string>
+    <string name="cd_delete_movement">Eliminar movimiento</string>
+    <string name="cd_status_overdue">Vencido</string>
+    <string name="cd_status_exceeded">Superado</string>
+    <string name="cd_status_healthy">Saludable</string>
+    <string name="action_retry">Reintentar</string>
+    <string name="action_dismiss">Cerrar</string>
+
+    <!-- Sección: Dashboard -->
+    <string name="dashboard_welcome_title">Bienvenido a FlujoControl Pro Nativo</string>
+    <string name="dashboard_welcome_subtitle">Tu base de datos local está lista y 100% vacía para que registres tus propias cuentas reales o cargues una plantilla de demostración.</string>
+    <string name="dashboard_create_first_account">Crear primera cuenta</string>
+    <string name="dashboard_load_demo">Cargar datos demo</string>
+    <string name="dashboard_loading_db">Cargando tu contabilidad local…</string>
+    <string name="dashboard_kpi_liquid">Liquidez inmediata</string>
+    <string name="dashboard_kpi_debt">Deuda total</string>
+    <string name="dashboard_kpi_net_worth">Patrimonio neto</string>
+    <string name="dashboard_kpi_monthly_flow">Flujo neto del mes</string>
+    <string name="dashboard_recent_movements">Movimientos recientes</string>
+    <string name="dashboard_see_all">Ver todos</string>
+
+    <!-- Sección: Movimientos -->
+    <string name="movements_history_title">Historial de movimientos</string>
+    <string name="movements_search_placeholder">Buscar por concepto, categoría o fecha…</string>
+    <string name="movements_empty_title">No se encontraron movimientos con los filtros actuales.</string>
+    <string name="movements_load_more">Cargar 50 movimientos más (%1$d de %2$d)</string>
+    <string name="movements_showing_count">Mostrando %1$d de %2$d movimientos</string>
+
+    <!-- Sección: Ajustes, Seguridad y Respaldos -->
+    <string name="settings_title">Ajustes, Seguridad y Respaldos</string>
+    <string name="settings_notifications_disabled_title">Notificaciones desactivadas — actívalas para recibir avisos de pago</string>
+    <string name="settings_notifications_disabled_desc">Sin este permiso Android bloquea los recordatorios de tus obligaciones y fechas de corte.</string>
+    <string name="settings_open_notification_settings">Activar en Ajustes del sistema</string>
+    <string name="settings_theme_system">Sistema</string>
+    <string name="settings_theme_light">Claro</string>
+    <string name="settings_theme_m3dark">Oscuro tonal</string>
+    <string name="settings_theme_amoled">AMOLED Puro</string>
+
+    <!-- Sección: Errores y Notificaciones -->
+    <string name="notification_rationale_payments">Te avisaremos antes de que venza cada pago</string>
+    <string name="error_generic_db">No se pudo completar la operación en la base de datos</string>
+    <string name="widget_empty_create_account">Crea primero una cuenta</string>
+    <string name="widget_open_app">Abrir App</string>
+</resources>

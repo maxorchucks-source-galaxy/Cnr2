@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Exportación de logs limitada estrictamente al subdirectorio logs/ (nunca BD ni respaldos) -->
+    <files-path
+        name="app_logs"
+        path="logs/" />
+    <!-- Exportación temporal exclusiva para Compartir respaldo/CSV/HTML (nunca BD ni pre-migración) -->
+    <files-path
+        name="shared_exports"
+        path="shared_exports/" />
+</paths>

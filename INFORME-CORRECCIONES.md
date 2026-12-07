@@ -1,0 +1,706 @@
+# Informe de Correcciones y Auditoría — FlujoControl Pro (Ronda 6, Auditoría Bancaria y Optimización v6.2.1)
+
+> Para el historial completo de **Fases 0 a 6 y Rondas 2 a 5** (incluyendo seguridad, migraciones 3→4 y 4→5, respuesta rápida v6.1.3 y visibilidad de paquetes Android 11+), consulta **`HISTORIAL-INFORMES.md`**.
+
+---
+
+## 1. Ronda 6 — Tarjeta estilo banco (pago único englobado, sin confirmar por obligación — v6.1.5 → v6.2.0)
+
+### 1.1 Versión, Reglas Invariantes y Decisiones Confirmadas
+
+- **Versión (`app/build.gradle.kts:15-16`):** `versionCode = 10` y `versionName = "6.2.0"`. Se mantienen intactos `namespace = "com.example"`, `applicationId = "com.aistudio.flujocontrol.pro"` y `signingConfigs`.
+- **Invariantes preservadas:** Intactos la aritmética entera `Cents` (`Long`) en `Money.kt`, el cifrado SQLCipher AES-256, los pins TLS en `HardenedSecurityUtils.kt`, la respuesta rápida en notificación permanente y la regla de sincronización MSI de Ronda 5C.
+- **Decisiones funcionales:**
+  1. **Aplicación del pago único de tarjeta (`Pagar tarjeta`):** El monto cubre primero las cuotas MSI exigibles del ciclo actual y el excedente (`max(0, pago - msiAvanzado)`) reduce el saldo revolvente (`balanceCents`), con tope mínimo `$0.00`.
+  2. **Eliminación de `"Confirmar"` en obligaciones vinculadas a tarjetas `CREDIT` en toda la app:** Reemplazado por estado informativo + acción directa `"Pagar tarjeta"` en Cuentas, Obligaciones/Pagos, Dashboard, Calendario y Notificaciones. Las cuentas `LOAN` y `DEPARTMENTAL_CREDIT` conservan su flujo `"Confirmar"`.
+  3. **Visibilidad del botón `"Pagar tarjeta"`:** Visible en toda tarjeta `CREDIT` activa siempre que la deuda total (`creditOccupiedCents = saldo revolvente + MSI restante`) sea `> 0`, incluso con saldo revolvente en `$0.00`.
+
+### 1.2 Fórmulas Bancarias Base (`FinancialEngine.kt`)
+
+1. **Pago mínimo (`FinancialEngine.kt:1830,1963-1982`):**
+   $$\text{Pago mínimo} = \min\Big(\text{Tope pago},\; \text{Cargo MSI del periodo} + \operatorname{round}_{\text{HALF\_EVEN}}\big(\text{Saldo facturado} \times \tfrac{3}{100}\big)\Big)$$
+2. **Compras desde el corte (`FinancialEngine.kt:1837-1886`):**
+   - `lastCutoffDate(cutoffDay, referenceDateIso)` calcula el último corte `<= hoy`.
+   - Suma `EXPENSE` reales de esa tarjeta con fecha `> lastCutoffDate` y `<= today` (si `cutoffDay == null`, desde el día 1 del mes inclusive), excluyendo rastros de planes MSI (`isInstallmentPlanTraceMovement`), pagos `CREDIT_PAYMENT`, transferencias, ingresos y compras futuras.
+
+---
+
+## 2. Auditoría Bancaria, Esquemas Room v6/v7 y Lógica Bancaria Universal (v6.2.0)
+
+### 2.1 Esquemas Room Persistidos y Estabilización de Pruebas
+
+- **Esquemas Room (`app/schemas/com.example.data.local.FlujoControlDatabase/`):**
+  - `6.json`: **24,440 bytes** (Room v6, sesiones y mensajes de Copiloto IA).
+  - `7.json`: **26,444 bytes** (Room v7, `credit_card_payment_receipts` para reversión exacta al centavo).
+- **Estabilización de pruebas históricas:**
+  - `PhaseRonda42Test.kt:323-333`: actualización semántica de versión (`>= 6.2.0`, `VERSION_CODE >= 10`).
+  - `Phase0BaselineMathTest.kt:121-135`: actualización contable esperada de `expM` (`$100.00`) y `savingsRate` (`99.0%`) sin doble conteo de `CREDIT_PAYMENT` hacia tarjetas `CREDIT`.
+  - `PhaseRonda41Test.kt:334-360`: resolución de interbloqueo (`performScrollToNode` con `mainClock.autoAdvance = false`) en `r41_p4_logViewerShowsOver60LinesAsynchronously_andSubtitleExplainsScope`.
+
+### 2.2 Lógica Bancaria Universal para Tarjetas de Crédito (`type == "CREDIT"`)
+
+1. **División exacta y auto-vencimiento post-corte (`FinancialEngine.kt:1318-1378,1395-1435`):**
+   - `splitInstallmentPlanTotal(totalPlanCents, installments)` calcula la mensualidad exacta `totalFinanciado / numeroDeCuotas` con `BigDecimal` (`RoundingMode.HALF_EVEN`) en centavos y registra el residuo para cuadrar el total al centavo.
+   - `defaultFirstInstallmentDueDateForCard(account, purchaseDateIso)` y `normalizeInstallmentObligationForCreditCard(...)` asignan automáticamente `dueDate = nextCyclePaymentDueDateIso` cuando una compra a meses se registra después del último corte (`fechaCompra > lastCutoffDate`), evitando cobrarla en el corte ya cerrado. Funciona de forma universal para cualquier combinación de `cutoffDay` y `paymentDueDay` (tanto `cutoffDay < paymentDueDay` como `cutoffDay > paymentDueDay` o `cutoffDay == null`).
+
+2. **Rastro visible en historial de movimientos sin duplicar deuda (`FinancialEngine.kt:292-304,531-545,1876`, `FlujoControlDao.kt:544-547,600-604,710-775,1031-1035,1327-1368`):**
+   - Al guardar una compra a meses vinculada a una tarjeta `CREDIT` (`saveObligationWithDeferralTransaction`, llamado también desde `MainViewModel.saveObligation`), se registra un movimiento visible en `getMovementsForAccount` (`"Compra a meses (1/N • $cuota/mes): Concepto"` o `"Compra diferida a meses (N cuotas de $cuota): Concepto"`) marcado con `receipt = SYSTEM_MSI_TRACE|...`.
+   - `applyMovementBalanceInternal` omite estos rastros (`isInstallmentPlanTraceMovement`) para que jamás alteren `balanceCents`; `creditPurchasesSinceCutoffCents` los excluye para no inflar `unbilledRevolvingCents`; `categorizeForMetrics` excluye los diferidos para no duplicar `expM`; y `revertObligationEffectInternal` / `deleteMovementTransaction` / `updateMovementTransaction` los ignoran para que borrar el rastro nunca altere `paidInstallments` ni `lastPaidKey`.
+   - Al confirmar un pago único de tarjeta en `payCreditCardTransaction`, el movimiento `CREDIT_PAYMENT` en el historial incluye el detalle exacto de las cuotas cubiertas (`"Pago tarjeta X • Cubre MSI: Concepto (k/N)"`).
+
+3. **Cálculo del próximo corte, reseteo en `$0.00` y prepagos (`FinancialEngine.kt:1993-2105`, `FlujoControlDao.kt:835-1055`):**
+   - En `CreditCardStatementSummary`:
+     - `unbilledRevolvingCents = min(revolvingTotalCents, purchasesSinceCutoffCents)`
+     - `billedRevolvingCents = max(0L, revolvingTotalCents - unbilledRevolvingCents)`
+     - `nextCycleMsiChargeCents`: suma de 1 mensualidad de cada plan a meses activo que caerá en el próximo corte (`dueDate <= nextCyclePaymentDueDateIso` con cuotas restantes para ese siguiente ciclo).
+     - `nextStatementEstimateCents = unbilledRevolvingCents + nextCycleMsiChargeCents`.
+   - `payCreditCardTransaction` cubre primero las cuotas MSI exigibles del corte actual (nunca las del próximo corte) y luego el saldo revolvente facturado, dejando `paymentNoInterestCents == 0L` ("Cubierto") con `ΔnetWorth == 0` y `nextStatementEstimateCents` intacto para el siguiente ciclo. También permite abonar por adelantado contra `unbilledRevolvingCents` cuando el corte actual ya está en `$0.00`.
+
+### 2.3 Mapa de Archivos Tocados (Lógica Bancaria Universal)
+
+| Archivo | Cambios Clave | Líneas |
+| --- | --- | --- |
+| `FinancialEngine.kt` | Constantes/helpers `MSI_PLAN_TRACE_RECEIPT_*`, exclusión en `creditPurchasesSinceCutoffCents` y `categorizeForMetrics`, `defaultFirstInstallmentDueDateForCard`, `normalizeInstallmentObligationForCreditCard`, `computeCreditCardStatementSummary` | `292-304`, `531-545`, `1318-1378`, `1876`, `1993-2105` |
+| `FlujoControlDao.kt` | Protección en `applyMovementBalanceInternal`, `revertObligationEffectInternal`, `deleteMovementTransaction`, `updateMovementTransaction`, detalle MSI en `payCreditCardTransaction`, normalización y rastro en `saveObligationWithDeferralTransaction` | `544-547`, `600-604`, `710-775`, `916-1035`, `1282-1368` |
+| `MainViewModel.kt` | Normalización de planes `CREDIT` y ruta unificada hacia `saveObligationWithDeferralTransaction` en `saveObligation`, etiqueta de cuota en `confirmObligation` | `1852-1904`, `1961-1986` |
+| `CreditCardCutoffAndMathAuditTest.kt` | Escenarios 1–8 + `escenario9_universalCreditCardRules_traceHistory_andStatementReset` | `908-1100` |
+
+### 2.4 Interfaz de Tarjetas a Meses y Estado de Cuenta (`Dialogs.kt`, `AccountCarouselComponents.kt`, `AccountsScreen.kt`)
+
+- **`Dialogs.kt` (`ObligationFormDialog`, líneas `1553-1996`):**
+  - Selector claro en planes con `>= 2` cuotas: **"Monto total de la compra/plan"** (por defecto en planes nuevos) vs. **"Monto de cada mensualidad"**, con vista previa en vivo (`"N pagos mensuales de $X • Total: $Y"`).
+  - Preselección automática del primer vencimiento según fecha de corte (**Corte actual** vs **Próximo corte**) con 2 `FilterChip` táctiles (`min = 48.dp`).
+  - Switch opcional **"Esta compra ya estaba cargada en el saldo de la tarjeta"** con descuento seguro al saldo revolvente vía `onSaveWithDeferral` sin duplicar la deuda.
+- **`AccountCarouselComponents.kt` (`CreditCardVisual`, líneas `333-536`):**
+  - Cuando `paymentNoInterestCents > 0`: muestra **"Pago para no generar intereses"** (`Corte $X + Meses $Y`), **"Pago mínimo"**, **"Próximo corte"** (`nextStatementEstimateCents`), **"Deuda total"** y **"Disponible"**.
+  - Cuando `paymentNoInterestCents == 0`: muestra **"Corte al corriente ($0.00)"** y destaca **"Próximo estado de cuenta"** (`Compras post-corte $X + Meses $Y`), además de **"Deuda total"** y **"Disponible"**.
+- **`AccountsScreen.kt` (`tab_credit`, `AccountActionsBar`, `LinkedObligationsBreakdownBox`, `AccountCardItem`):**
+  - Eliminada por completo cualquier lectura de `msiMonthlyChargeCents` y la etiqueta heredada `"Cargo por periodo"`; todas las métricas de tarjetas `CREDIT` (activas y canceladas/archivadas) leen directamente de `CreditCardStatementSummary`.
+- **`PhaseRonda6BankCardTest.kt`:** Agregadas pruebas de UI Robolectric `r6_06_obligationFormDialog_installmentModes_cycleChips_andDeferralSwitch` y `r6_07_creditCardVisual_bothStatementStates_andRoomSchemas6And7Over10Kb`.
+
+---
+
+## 3. Verificación Completa Final (Suite Completa Sin Filtros + `compile_applet`)
+
+- **Compilación de la app (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Comando ejecutado:** `gradle :app:testDebugUnitTest --rerun --console=plain`
+
+```text
+Reusing configuration cache.
+> Task :app:preBuild UP-TO-DATE
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:kspDebugKotlin UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:checkDebugAarMetadata UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:mergeDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:processDebugNavigationResources UP-TO-DATE
+> Task :app:mergeDebugAssets UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:compileDebugNavigationResources UP-TO-DATE
+> Task :app:generateDebugRFile UP-TO-DATE
+> Task :app:processDebugUnitTestManifest UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+> Task :app:packageDebugUnitTestForUnitTest UP-TO-DATE
+> Task :app:compileDebugKotlin UP-TO-DATE
+> Task :app:generateDebugUnitTestConfig UP-TO-DATE
+> Task :app:processDebugJavaRes UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToRuntimeJar
+> Task :app:bundleDebugClassesToCompileJar
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 1m 33s
+32 actionable tasks: 5 executed, 27 up-to-date
+Configuration cache entry reused.
+```
+
+**Resumen del reporte XML (`app/build/test-results/testDebugUnitTest/TEST-*.xml`):**
+- **Total ejecutado:** **`137` pruebas en `18` suites (`0 failures`, `0 errors`, `0 skipped`, `100% successful`)**
+  - `com.example.CreditCardCutoffAndMathAuditTest`: `9` tests (`0` fallos, `10.517s`)
+  - `com.example.ExampleRobolectricTest`: `1` test (`0` fallos, `6.725s`)
+  - `com.example.ExampleUnitTest`: `1` test (`0` fallos, `0.001s`)
+  - `com.example.MathAndCopilotV614Test`: `9` tests (`0` fallos, `1.118s`)
+  - `com.example.Phase0BaselineMathTest`: `4` tests (`0` fallos, `0.217s`)
+  - `com.example.Phase0MigrationAndBackupTest`: `2` tests (`0` fallos, `0.307s`)
+  - `com.example.Phase1SecurityTest`: `8` tests (`0` fallos, `8.324s`)
+  - `com.example.Phase2FinancialMathTest`: `5` tests (`0` fallos, `0.273s`)
+  - `com.example.Phase3ReliabilityTest`: `4` tests (`0` fallos, `1.038s`)
+  - `com.example.Phase4AccessibilityAndVisualTest`: `3` tests (`0` fallos, `0.077s`)
+  - `com.example.PhaseQuickReplyAndFloatingTest`: `7` tests (`0` fallos, `6.098s`)
+  - `com.example.PhaseRonda2Test`: `27` tests (`0` fallos, `9.160s`)
+  - `com.example.PhaseRonda41Test`: `14` tests (`0` fallos, `2.352s`)
+  - `com.example.PhaseRonda42Test`: `6` tests (`0` fallos, `0.774s`)
+  - `com.example.PhaseRonda4Test`: `15` tests (`0` fallos, `6.058s`)
+  - `com.example.PhaseRonda5AccountsTest`: `9` tests (`0` fallos, `1.201s`)
+  - `com.example.PhaseRonda5CFixTest`: `6` tests (`0` fallos, `0.953s`)
+  - `com.example.PhaseRonda6BankCardTest`: `7` tests (`0` fallos, `1.904s`)
+
+---
+
+## 4. Optimización de rendimiento post-auditoría (v6.2.1)
+
+> **Invariantes preservadas:** No se modificó ninguna fórmula monetaria ni redondeo `HALF_EVEN`, ni el cifrado SQLCipher AES-256, ni los pins TLS, ni la migración `v6→v7`, ni el esquema Room (`version = 7`; `6.json` y `7.json` intactos). En este entorno se usó `gradle` (equivalente directo del contenedor a `./gradlew`, ya que el wrapper no está soportado).
+
+### 4.1 Resumen de optimizaciones aplicadas
+
+1. **Consultas acotadas por cuenta en `syncDynamicCreditObligationAmounts` y `saveAccount` (`FlujoControlDao.kt`, `MainViewModel.kt`):**
+   - Se agregaron en `FlujoControlDao.kt` dos consultas `@Query` indexadas por cuenta (sin alterar tablas ni esquema):
+     - `getObligationsForAccount(accountId)`: `SELECT * FROM obligations WHERE linkedAccountId = :accountId`
+     - `getMovementsForAccountSince(accountId, fromDate)`: `SELECT * FROM movements WHERE accountId = :accountId AND date >= :fromDate ORDER BY date DESC, id DESC`
+   - `syncDynamicCreditObligationAmounts` (`MainViewModel.kt`) valida primero `acc.type == "CREDIT" && (mp == null || mp <= 0.0)`, consulta únicamente `dao.getObligationsForAccount(acc.id)` y, solo si existe al menos una obligación automática pendiente (`!done && !isCutoffNotice && totalInstallments == null`), consulta `dao.getMovementsForAccountSince(acc.id, cutoffIso)`. Se conserva el chequeo sin escritura redundante (`ob.amountCents != targetAmountCents || ob.paidInstallments != null`) y la **Regla MSI intocable** (`totalInstallments == null`).
+   - `saveAccount` (`MainViewModel.kt`) reemplaza `getAllObligationsList()` y `getAllMovementsList()` por `getObligationsForAccount(account.id)` (solo cuando `autoSyncObligation` o `autoSyncCutoffReminder` lo requieren) y `getMovementsForAccountSince(account.id, cutoffIso)` (solo en cuentas `CREDIT` sin `monthlyPayment > 0` con `autoSyncObligation = true`).
+
+2. **Preagrupación en `computeMetrics` (`FinancialEngine.kt`):**
+   - Antes de recorrer `accounts`, cuando existen tarjetas `CREDIT` activas, `computeMetrics` agrupa `movements` por `accountId` y `obligations` por `linkedAccountId` en una sola pasada y pasa únicamente los subconjuntos de cada tarjeta a `computeCreditCardDebtBreakdown` y `computeCreditCardStatementSummary`, reduciendo el costo de $O(\text{tarjetas} \times \text{movimientos})$ a $O(\text{movimientos} + \sum \text{movimientos}_{\text{tarjeta}})$ sin alterar ningún valor calculado.
+
+3. **Memoización de `aiContextPreview` fuera del `combine` caliente (`MainViewModel.kt`):**
+   - Se extrajo `aiContextPreviewFlow` fuera del `combine` principal de `uiState`, memoizado por `(metrics, tokenSavingMode, priority)` mediante `AiContextMemoKey` / `AiContextMemoState`.
+   - `BackupAndAiHelper.buildMinimalAiContext(...)` ahora solo se evalúa cuando el usuario abre `AppScreen.AICOPILOT` (o mientras permanece en esa pantalla y cambian las métricas/prioridad) o cuando cambia `tokenSavingMode`, manteniendo `aiContextPreview` estable en emisiones no relacionadas (cambio de tasas de cambio, toasts, tema o mensajes de chat) sin modificar el contenido del texto generado.
+
+4. **Reutilización de `CreditCardStatementSummary` en tarjetas visuales (`AccountCarouselComponents.kt`, `AccountsScreen.kt`):**
+   - `CreditCardVisual` ahora recibe `statementSummary: CreditCardStatementSummary? = null` y desde `AccountsScreen.kt` se le pasa `state.metrics.creditCardStatements[acc.id]` (cuando es `null` en pruebas aisladas, filtra primero por `account.id` y usa `remember` sobre las listas filtradas de esa cuenta).
+   - Se propagó `precomputedStatement` desde `state.metrics.creditCardStatements` hacia `SelectedAccountDetailPanel`, `AccountActionsBar`, `LinkedObligationsBreakdownBox` y `AccountCardItem` (eliminando el cálculo inline en `AccountActionsBar` y evitando recomputar sobre `allMovements`/`allObligations` completos). Se conservó intacta la reutilización previa en los totales de sección (`AccountsScreen.kt:363`).
+
+5. **Decisión sobre Paso D de `payCreditCardTransaction` (`FlujoControlDao.kt`):**
+   - **Se decidió mantener el rechazo explícito (`AccountingValidationException`)** cuando un pago deja un remanente que no cabe en las cuotas MSI exigibles del corte actual ni en el saldo revolvente (salvo liquidación explícita de `"Deuda total"`).
+   - **Justificación:** Evita consumir por error mensualidades MSI de ciclos futuros ante un error de captura del usuario (protegiendo el flujo de caja y `lastPaidKey` de cortes siguientes) y mantiene intactas todas las garantías contables de cero evaporación (`ΔnetWorth == 0`) verificadas en `CreditCardCutoffAndMathAuditTest`.
+
+6. **Bump de versión (`app/build.gradle.kts:15-16` y `PhaseRonda6BankCardTest.kt`):**
+   - `versionCode = 11`, `versionName = "6.2.1"` (sin modificar `namespace`, `applicationId` ni `signingConfigs`).
+   - Actualizada la aserción de versión en `PhaseRonda6BankCardTest.r6_05` para aceptar `VERSION_CODE >= 11` y `VERSION_NAME >= "6.2.1"`.
+
+### 4.2 Verificación filtrada y compilación (`v6.2.1`)
+
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Comando ejecutado (solo los 3 conjuntos solicitados):**
+  `gradle :app:testDebugUnitTest --tests "*CreditCardCutoffAndMathAuditTest*" --tests "*PhaseRonda6BankCardTest*" --tests "*PhaseRonda5CFixTest*" --console=plain`
+
+```text
+> Task :app:compileDebugKotlin
+> Task :app:compileDebugJavaWithJavac
+> Task :app:bundleDebugClassesToCompileJar
+> Task :app:bundleDebugClassesToRuntimeJar
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 2m 31s
+32 actionable tasks: 19 executed, 13 up-to-date
+Configuration cache entry stored.
+```
+
+**Resultados XML (`app/build/test-results/testDebugUnitTest/`):**
+- `com.example.CreditCardCutoffAndMathAuditTest`: **`9` tests (`0` failures, `0` errors, `0` skipped, `12.183s`)**
+- `com.example.PhaseRonda5CFixTest`: **`6` tests (`0` failures, `0` errors, `0` skipped, `16.469s`)**
+- `com.example.PhaseRonda6BankCardTest`: **`7` tests (`0` failures, `0` errors, `0` skipped, `2.425s`)**
+- **Total ejecutado (suite filtrada):** **`22` pruebas en `3` suites (`0` fallos, `100%` exitosas)**.
+
+---
+
+## 5. Ronda 6.2.2 — Pago estilo banco (cualquier monto hasta deuda total)
+
+### 5.1 Cambios aplicados (v6.2.2 / `versionCode = 12`)
+
+1. **Aceptación universal de pagos hasta la deuda total (`FlujoControlDao.payCreditCardTransaction`):**
+   - Eliminado el rechazo previo cuando un pago excedía `revolvente + MSI del corte actual`.
+   - Nueva regla de aceptación: cualquier monto `0 < amountCents <= summary.totalDebtCents` (donde `totalDebtCents = revolving + rawMsiRemaining - unconsumedPartialMsi`) es aceptado. Si `amountCents > summary.totalDebtCents`, lanza `AccountingValidationException("El pago supera tu deuda total de ${summary.totalDebtCents.formatMxn()}")` sin modificar cuentas ni insertar movimientos.
+
+2. **Orden determinista de aplicación y abonos parciales (`FlujoControlDao.kt`, `FinancialEngine.kt`):**
+   - **2a-1:** Cubre primero `billedRevolvingCents` (permite liquidar el corte `"Sin intereses"` sin tocar compras post-corte cuando solo se paga el estado de cuenta actual).
+   - **2b:** Cubre cuotas MSI exigibles del ciclo actual en orden de vencimiento (`creditStatementCycleKey` como `lastPaidKey`, consumiendo primero cualquier abono parcial previo de esa obligación).
+   - **2a-2:** Lleva el saldo revolvente restante (incluyendo compras post-corte) hasta `$0.00` antes de aplicar excedentes a cuotas futuras o abonos parciales.
+   - **Prioridad parcial:** Completa primero las cuotas más antiguas que ya tenían un abono parcial pendiente.
+   - **2c:** Aplica excedentes a cuotas MSI de ciclos futuros en orden cronológico global (`nextUnpaidDueDateIso`) mientras alcance para la mensualidad completa (`isObligationPaidThisPeriod` actualizado con `comparePeriodKeys` para conservar cubiertas las cuotas prepagadas).
+   - **2d:** Si queda un remanente `< siguiente mensualidad`, se guarda en `credit_card_payment_receipts` como abono parcial hacia la cuota próxima más cercana (`partialMsiObligationId`, `partialMsiInstallmentNumber`, `partialMsiAppliedCents`, `partialMsiRemainingCents`) sin modificar el monto de cuota de la obligación; en pagos posteriores se consumen los abonos parciales más antiguos primero (`consumedPartialsJson`).
+   - **2e:** `deleteMovementTransaction` revierte atómicamente desde el recibo: restaura el saldo líquido, saldo revolvente, snapshots de obligaciones y `partialMsiRemainingCents += consumedCents` en los recibos previos afectados antes de eliminar recibo y movimiento (`ΔnetWorth == 0`).
+
+3. **Migración Room `7 → 8` y esquema `8.json` (`Entities.kt`, `FlujoControlDatabase.kt`):**
+   - `CURRENT_VERSION = 8` con `MIGRATION_7_8` agregando `partialMsiObligationId`, `partialMsiInstallmentNumber`, `partialMsiAppliedCents`, `partialMsiRemainingCents` y `consumedPartialsJson` en `credit_card_payment_receipts` (sin modificar las migraciones `1→2` a `6→7`).
+   - Esquema `app/schemas/com.example.data.local.FlujoControlDatabase/8.json` exportado (`27,541 bytes > 10 KB`, `version = 8`, `identityHash = f316b684ee5bd27ab317da77d56179f1`).
+
+4. **UI y ViewModel (`Dialogs.kt`, `MainActivity.kt`, `MainViewModel.kt`):**
+   - `MainViewModel` expone `pendingPartialReceipts` en `FlujoUiState` y descuenta los abonos parciales pendientes dentro de `FinancialEngine.computeMetrics` (`msiRemainingPrincipalCents`, `totalDebtCents`, `paymentNoInterestCents` y crédito disponible).
+   - `PayCardDialog` muestra **Pago para no generar intereses**, **Pago mínimo**, **Deuda total** (y el abono parcial acumulado a MSI cuando existe), acepta cualquier monto hasta la deuda total neta y muestra error inline `"El pago supera tu deuda total de $X"` sin cerrar el diálogo ni llamar `onPay` si se excede.
+
+5. **Versión y pruebas adaptadas (`app/build.gradle.kts`, suites de prueba):**
+   - Bump a `versionCode = 12`, `versionName = "6.2.2"`.
+   - Agregada `PhaseRonda622BankPaymentTest.kt` (6 casos: sobrepago `$1,900` con `$4.16` parcial, consumo en siguiente pago `$50` dejando `$11.97`, rechazo `> deuda total` en DAO + `PayCardDialog`, pago `$300` parcial sobre `$100 rev + $476.87 MSI`, reversión exacta en cadena y pago adelantado el 20 para el 04-dic + migración `7→8` y `8.json`).
+   - Pruebas existentes adaptadas por el cambio de regla en 6.2.2:
+     - `CreditCardCutoffAndMathAuditTest.escenario3`: `3a` ahora acepta sobrepago sobre revolvente + MSI del ciclo generando abono parcial (y rechaza `> $8,500.00` deuda total); `3b` valida el abono parcial cuando se paga más del revolvente pero menos de una cuota MSI completa; `escenario6` registra `MIGRATION_7_8`.
+     - `PhaseRonda6BankCardTest.r6_03`: ajustado el saldo revolvente inicial a `$350.00` para reflejar el nuevo orden 6.2.2 (revolvente llega a `$0` antes de cubrir `$250` de MSI del ciclo) y un segundo pago de `$50.00` queda como abono parcial sin avanzar `msi_due` más allá de `4/9`.
+     - Builders de pruebas de migración (`Phase0MigrationAndBackupTest`, `PhaseRonda2Test`, `PhaseRonda4Test`, `PhaseRonda41Test`, `MathAndCopilotV614Test`, `CreditCardCutoffAndMathAuditTest`) actualizados añadiendo `MIGRATION_7_8`.
+
+### 5.2 Verificación filtrada y compilación (`v6.2.2`)
+
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Comando ejecutado (sustituyendo `./gradlew` por `gradle`, obligatorio en este entorno; solo las 3 suites solicitadas):**
+  `gradle :app:testDebugUnitTest --tests "*PhaseRonda622BankPaymentTest*" --tests "*CreditCardCutoffAndMathAuditTest*" --tests "*PhaseRonda6BankCardTest*" --console=plain`
+
+```text
+> Task :app:compileDebugKotlin UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 44s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+**Resultados XML (`app/build/test-results/testDebugUnitTest/`):**
+- `com.example.PhaseRonda622BankPaymentTest`: **`6` tests (`0` failures, `0` errors, `0` skipped, `10.436s`)**
+- `com.example.CreditCardCutoffAndMathAuditTest`: **`9` tests (`0` failures, `0` errors, `0` skipped, `0.622s`)**
+- `com.example.PhaseRonda6BankCardTest`: **`7` tests (`0` failures, `0` errors, `0` skipped, `9.737s`)**
+- **Total ejecutado (suite filtrada):** **`22` pruebas en `3` suites (`0` fallos, `100%` exitosas)**.
+
+---
+
+## 6. Ronda 6.2.3 — Sincronización pago de préstamo / pago programado
+
+> **Invariantes preservadas:** No se modificó la lógica `CREDIT` (`payCreditCardTransaction`), ni ninguna fórmula monetaria (`Money.kt` / `HALF_EVEN`), ni la regla MSI `totalInstallments == null`, ni las optimizaciones de v6.2.1, ni el cifrado SQLCipher AES-256, ni los pins TLS, ni la respuesta rápida en notificación permanente, ni el esquema Room (`CURRENT_VERSION = 8`, sin nueva migración). En este entorno se usó `gradle` (equivalente directo del contenedor a `./gradlew`).
+
+### 6.1 Causa raíz y reglas implementadas
+
+- **Causa raíz:** En `MainViewModel.payCard()`, la rama `else` para cuentas no `CREDIT` (`LOAN` / `DEPARTMENTAL_CREDIT`) solo insertaba el movimiento `CREDIT_PAYMENT` con `obligationId = null` sin actualizar `lastPaidKey` ni `paidInstallments` en la obligación vinculada, dejando el pago programado como `"Pendiente"` en Inicio (`Próximos 14 días`), Pagos programados, Calendario y desglose de Cuentas.
+- **Regla de clave por fecha de vencimiento (`FinancialEngine.kt:1157-1195`):** `targetDueDateForLoanPaymentIso(ob, paymentDateIso, debtAccount)` resuelve la fecha límite objetivo (p. ej. `2026-12-04` tanto si se paga el `2026-11-20` como el `2026-12-03`), garantizando que `lastPaidKey = periodKey(ob, targetDueIso)` (`"M-2026-12"`) y nunca la clave del día de pago.
+- **Pago completo vs. abono parcial (`FlujoControlDao.payNonCreditDebtTransaction`, `1655-1731`):**
+  - Selecciona la obligación activa vinculada (`linkedAccountId == toDebtAccountId`, `!done`, `!isCutoffNotice`, `type != "INCOME"`), priorizando aún no cubiertas en el periodo, vencimiento más cercano (`nextDueDate`), empate por monto exacto (`amountCents == amount`) e `id`.
+  - Registra `CREDIT_PAYMENT` con `obligationId = targetOb?.id`.
+  - **Pago completo (`amountCents >= targetOb.amountCents`):** marca `lastPaidKey = periodKey(targetOb, targetDueIso)` y, por decisión confirmada de producto, si tiene plazo fijo (`totalInstallments != null || paidInstallments != null`), avanza `paidInstallments + 1` (acotado a `totalInstallments`, marcando `done = true` al completar o en frecuencia `"ONCE"`).
+  - **Abono parcial (`amountCents < targetOb.amountCents`):** registra el movimiento con `obligationId` y descuenta el saldo del préstamo, pero **NO** marca `lastPaidKey` ni avanza cuotas (`paidInstallments`).
+- **Reconciliación idempotente acotada por cuenta (`FlujoControlDao.kt:133-138, 1741-1808`, `MainViewModel.kt:766, 779`):**
+  - Ejecutada en `Dispatchers.IO` al iniciar `MainViewModel` y al navegar a `AppScreen.ACCOUNTS`.
+  - Usa `@Query getCreditPaymentsToAccountInWindow(toAccountId, afterDate, upToDate)` dentro de la ventana `(previousDueDateIsoForWindow, targetDueDateForLoanPaymentIso]` para vincular `obligationId`, marcar `lastPaidKey` y avanzar cuota sin crear movimientos ni alterar saldos; ejecuciones repetidas retornan `0`.
+- **Reversión segura al borrar movimiento (`FlujoControlDao.deleteMovementTransaction`, `764` y `1590-1644`):**
+  - `revertNonCreditDebtPaymentObligationInternal` solo limpia `lastPaidKey = null` y decrementa `paidInstallments` cuando: (a) el movimiento borrado cubrió `>= ob.amountCents`, (b) `ob.lastPaidKey` coincide con el periodo del movimiento (`movDateKey` o `movTargetKey`), y (c) no existe otro movimiento completo restante para ese mismo periodo. Nunca borra un `lastPaidKey` de un periodo posterior ni revierte al borrar abonos parciales.
+
+### 6.2 Coherencia visual y etiquetas (decisiones Q1 / Q2 confirmadas)
+
+- **`AccountsScreen.kt:1155-1240`:** Movida la palomita verde (`Icons.Default.CheckCircle`) exclusivamente dentro del badge `"Cubierto"` (`isPaid == true`). Cuando la obligación está `"Pendiente"` (`!isPaid && !ob.isCutoffNotice && account.type != "CREDIT"`), muestra un `OutlinedButton("Confirmar")` explícito (`testTag("confirm_account_obligation_${ob.id}")`) en lugar de una palomita; una vez cubierta, oculta el botón.
+- **`DashboardScreen.kt:484-497`:** Renombrado `"Abonar TDC"` → `"Abonar"` (`testTag("dashboard_abonar_debt_${ob.id}")`) para préstamos/departamentales pendientes (los elementos cubiertos ya se excluyen de `next14` y `overdue` en `FinancialEngine.computeMetrics`).
+- **`CalendarScreen.kt:957-995`:** Protegidos los botones `"Pagar tarjeta"`, `"Confirmar pago"` y `"Confirmar ingreso"` con `!isPaid` para no mostrar botones de cobro cuando el periodo ya está cubierto. (`ObligationsScreen` y `NotificationsScreen` ya los ocultaban con `!paidThisPeriod`).
+
+### 6.3 Versión, mapa de cambios y pruebas (`v6.2.3` / `versionCode = 13`)
+
+| Archivo | Cambios Clave | Referencia |
+| --- | --- | --- |
+| `FinancialEngine.kt` | `targetDueDateForLoanPaymentIso`, `previousDueDateIsoForWindow` | `1157-1195` |
+| `FlujoControlDao.kt` | `getCreditPaymentsToAccountInWindow`, `payNonCreditDebtTransaction`, `reconcilePendingNonCreditObligationsTransaction`, `revertNonCreditDebtPaymentObligationInternal` | `133-138`, `764`, `1582-1808` |
+| `MainViewModel.kt` | Reconciliación en `init`/`navigateTo(ACCOUNTS)` y rama no-`CREDIT` en `payCard` | `766`, `779`, `1880-1900` |
+| `DashboardScreen.kt` | Etiqueta `"Abonar"` y `testTag("dashboard_abonar_debt_*")` | `484-497` |
+| `AccountsScreen.kt` | Badge `"Cubierto"` con palomita; botón explícito `"Confirmar"` solo si `!isPaid` | `1155-1240` |
+| `CalendarScreen.kt` | Ocultar acciones de pago/confirmación cuando `isPaid == true` | `957-995` |
+| `app/build.gradle.kts` | Bump `versionCode = 13`, `versionName = "6.2.3"` | `15-16` |
+| `PhaseRonda622BankPaymentTest.kt` | Aserción de versión relajada (`>= 12` / `>= "6.2.2"`) para permitir 6.2.3+ | `547-552` |
+| `PhaseRonda623LoanSyncTest.kt` | 7 pruebas unitarias/Robolectric/Compose para todos los escenarios 6.2.3 | `1-468` |
+
+### 6.4 Verificación filtrada y compilación (`v6.2.3`)
+
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Comando ejecutado (sustituyendo `./gradlew` por `gradle`, obligatorio en este entorno; solo las 3 suites solicitadas):**
+  `gradle :app:testDebugUnitTest --tests "*PhaseRonda623LoanSyncTest*" --tests "*CreditCardCutoffAndMathAuditTest*" --tests "*PhaseRonda6BankCardTest*" --console=plain`
+
+```text
+> Task :app:compileDebugKotlin UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToCompileJar UP-TO-DATE
+> Task :app:bundleDebugClassesToRuntimeJar UP-TO-DATE
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 44s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+**Resultados XML (`app/build/test-results/testDebugUnitTest/`):**
+- `com.example.PhaseRonda623LoanSyncTest`: **`7` tests (`0` failures, `0` errors, `0` skipped, `9.67s`)**
+- `com.example.CreditCardCutoffAndMathAuditTest`: **`9` tests (`0` failures, `0` errors, `0` skipped, `0.706s`)**
+- `com.example.PhaseRonda6BankCardTest`: **`7` tests (`0` failures, `0` errors, `0` skipped, `9.673s`)**
+- **Total ejecutado (suite filtrada):** **`23` pruebas en `3` suites (`0` fallos, `100%` exitosas)**.
+
+---
+
+## 7. Ronda 6.2.4 — Tema: claves unificadas + color personalizado
+
+### 7.1 Causa raíz del fallo de selección de color
+
+- En `ui/theme/Color.kt`, `M3ThemePalettes.ALL_THEMES` exponía 10 paletas con claves de usuario (`ROYAL_BLUE`, `EMERALD`, `INDIGO_VIOLET`, `RUBY_ROSE`, `AMBER_GOLD`, `OCEAN_CYAN`, `CORAL_ORANGE`, `FOREST_TEAL`, `AMETHYST_PURPLE`, `TITANIUM_SLATE`).
+- En `domain/FinancialEnums.kt`, `ALLOWED_THEME_COLORS` tenía un conjunto desfasado de nombres (`ROYAL_SAPPHIRE`, `EMERALD_MINT`, `AMETHYST_VIOLET`, etc.) donde únicamente coincidían `PURE_WHITE_MONO` y `AMBER_GOLD`.
+- Al pulsar cualquier otro tema, `setThemeColor()` llamaba a `FinancialEnums.sanitizeThemeColor()`, que rechazaba la clave y devolvía `"PURE_WHITE_MONO"`.
+
+### 7.2 Solución implementada y archivos modificados
+
+| Archivo | Cambio realizado | Líneas aprox. |
+|---|---|---|
+| `ui/theme/Color.kt` | Fuente única de verdad (`ALL_THEME_KEYS`), soporte `"CUSTOM"`, validación estricta `#RRGGBB` (`STRICT_CUSTOM_HEX_REGEX`), generación tonal M3 (`buildCustomSeedFromHex`, `resolveSeed`) y contraste WCAG 2.1 (`pickBestOnColor`, `wcagContrastRatio`, `relativeLuminance`) | `284-446` |
+| `domain/FinancialEnums.kt` | `ALLOWED_THEME_COLORS = M3ThemePalettes.ALL_THEME_KEYS`; `sanitizeThemeColor()` acepta las 10 paletas + `PURE_WHITE_MONO` + `CUSTOM`; helpers `isValidCustomThemeHex` y `sanitizeCustomThemeHex` | `237`, `355-370` |
+| `ui/theme/Theme.kt` | `buildFlujoM3ColorScheme` y `MyApplicationTheme` aceptan `customThemeColorHex` y delegan en `M3ThemePalettes.resolveSeed()` | `24-33`, `147-163` |
+| `data/security/AiCredentialsRepository.kt` | Persistencia cifrada de `cfg_theme_color_custom_hex` (`getCustomThemeColorHex` / `setCustomThemeColorHex`) | `487-499`, `539` |
+| `domain/BackupAndAiHelper.kt` | Exportación condicional de `theme_color_custom_hex` cuando `themeColor == "CUSTOM"` y parseo seguro en `parseBackupJson` (ignora hex corrupto sin lanzar excepción; fallback a `PURE_WHITE_MONO` si `CUSTOM` no tiene hex válido) | `19`, `72-86`, `248-262`, `736` |
+| `viewmodel/MainViewModel.kt` | `FlujoUiState.customThemeColorHex`, `_customThemeColorHex`, lectura/escritura dual (`SharedPreferences` + `AiCredentialsRepository`), guardia de arranque si `CUSTOM` carece de hex válido, `setCustomThemeColor(rawHex)` y respaldo/restauración | `206`, `956-971`, `3290`, `3421`, `3457-3466`, `3583` |
+| `MainActivity.kt` | Pasa `customThemeColorHex = state.customThemeColorHex` a `MyApplicationTheme` y `onSelectCustomThemeColor = { vm.setCustomThemeColor(it) }` a `SettingsScreen` | `795`, `1847` |
+| `ui/screens/DataAndSettingsScreens.kt` | Tarjeta `"Personalizado"` (`testTag("theme_color_CUSTOM")`) y diálogo `CustomThemeColorPickerDialog` con espectro de tono (`Hue` slider), cuadrícula de 12 tonos, campo `#RRGGBB`, botón de vista previa en vivo y acciones `"Cancelar"` / `"Aplicar"` | `735-736`, `1055`, `2360`, `3065-3330` |
+| `app/build.gradle.kts` | Incremento de versión: `versionCode = 14`, `versionName = "6.2.4"` (sin modificar `namespace`, `applicationId` ni `signingConfigs`) | `15-16` |
+| `PhaseRonda623LoanSyncTest.kt` | Aserción de versión relajada (`>= 13` / `>= "6.2.3"`) para compatibilidad con 6.2.4 | `364-368` |
+| `PhaseRonda624ThemeColorTest.kt` | Nueva suite con 5 pruebas (claves unificadas, generación M3 y contraste WCAG `>= 4.5:1`, hex inválido sin crashes, backup/restore y flujo Compose/ViewModel + versión `6.2.4`) | `1-285` |
+
+### 7.3 Generación dinámica Material 3 y contraste WCAG 2.1
+
+- `buildCustomSeedFromHex(hex)` convierte `#RRGGBB` a HSL:
+  - **Modo claro (`light`):** `primaryLight` usa saturación y luminosidad acotadas para legibilidad (`L` en `[0.28, 0.56]`); `primaryContainerLight` genera un tinte suave (`L = 0.90`, saturación moderada).
+  - **Modos oscuros (`dark` AMOLED y `m3dark`):** `primaryDark` produce un tono luminoso (`L` en `[0.72, 0.84]`); `primaryContainerDark` genera un contenedor profundo (`L` en `[0.22, 0.34]`).
+- `pickBestOnColor(bg)` evalúa la luminancia relativa WCAG 2.1 contra blanco (`#FFFFFF`) y negro (`#000000`) y elige el que maximiza el ratio (garantizado `>= 4.5:1` en todo el rango `#000000`–`#FFFFFF`), aplicándolo tanto a `onPrimary` como a `onPrimaryContainer`.
+- Si el hex es nulo o inválido, `resolveSeed()` vuelve de forma segura a `PURE_WHITE_MONO` sin lanzar excepciones.
+
+### 7.4 Verificación filtrada y compilación (`v6.2.4`)
+
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Comando ejecutado (sustituyendo `./gradlew` por `gradle`, obligatorio en este entorno; solo las 2 suites solicitadas):**
+  `gradle :app:testDebugUnitTest --tests "*PhaseRonda624ThemeColorTest*" --tests "*Phase4AccessibilityAndVisualTest*" --console=plain`
+
+```text
+> Task :app:compileDebugKotlin UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToCompileJar UP-TO-DATE
+> Task :app:bundleDebugClassesToRuntimeJar UP-TO-DATE
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 36s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+**Resultados XML (`app/build/test-results/testDebugUnitTest/`):**
+- `com.example.PhaseRonda624ThemeColorTest`: **`5` tests (`0` failures, `0` errors, `0` skipped, `10.565s`)**
+- `com.example.Phase4AccessibilityAndVisualTest`: **`3` tests (`0` failures, `0` errors, `0` skipped, `0.06s`)**
+- **Total ejecutado (suite filtrada):** **`8` pruebas en `2` suites (`0` fallos, `100%` exitosas)**.
+
+---
+
+## 8. Build release (quitar `debuggable`, minificar y aislar `ui-tooling`)
+
+> **Nota sobre versión y estado actual del proyecto:** El prompt referenciaba `versionCode 11 / versionName "6.2.1"` y Room `v7` (previos a las rondas 6.2.2–6.2.4). Siguiendo la regla *"Genera el APK de release con la MISMA versión actual... No subas la versión ni cambies namespace ni applicationId"*, se conservó la versión real vigente en `app/build.gradle.kts` (`versionCode = 14`, `versionName = "6.2.4"`), `namespace = "com.example"`, `applicationId = "com.aistudio.flujocontrol.pro"` y Room `CURRENT_VERSION = 8` sin degradar versiones ni modificar código Kotlin, fórmulas monetarias, cifrado, pins, notificaciones ni widgets.
+
+### 8.1 Cambios en `app/build.gradle.kts`
+
+1. **Bloque `buildTypes.release` (`app/build.gradle.kts:40-49`):**
+   - Agregado explícitamente `isDebuggable = false`.
+   - Conservados `isMinifyEnabled = true`, `isShrinkResources = true`, `isCrunchPngs = false` y `proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")`.
+   - **`signingConfig`:** Se mantuvo intacto `signingConfig = signingConfigs.getByName("release")` del entorno (`KEYSTORE_PATH` o `${rootDir}/my-upload-key.jks`, `STORE_PASSWORD`, `KEY_PASSWORD`, `keyAlias = "upload"`), sin inventar keystores ni contraseñas.
+2. **Dependencias `ui-tooling` (`app/build.gradle.kts:124-126`):**
+   - Movido `libs.androidx.compose.ui.tooling.preview` de `implementation(...)` a `debugImplementation(...)` (junto con `libs.androidx.compose.ui.tooling`, que ya estaba en `debugImplementation`).
+   - Verificado mediante `grep` en `app/src/main` que ningún archivo fuente importa `androidx.compose.ui.tooling.*`, por lo que `release` y `debug` compilan sin cambios de código.
+
+### 8.2 Resultado de `gradle :app:assembleRelease` y verificación técnica
+
+- **Comando ejecutado (sin correr suites de tests, usando `gradle` en este contenedor):**
+  `gradle :app:assembleRelease --console=plain`
+- **Tareas completadas con éxito:** `:app:kspReleaseKotlin`, `:app:compileReleaseKotlin`, `:app:processReleaseManifestForPackage`, `:app:lintVitalAnalyzeRelease`, `:app:lintVitalRelease`, `:app:minifyReleaseWithR8`, `:app:convertShrunkResourcesToBinaryRelease` y `:app:optimizeReleaseResources`.
+- **Bloqueo exclusivamente de firma (`:app:packageRelease FAILED`):** En el contenedor no existe `/app/applet/my-upload-key.jks` ni están definidas las variables de entorno `KEYSTORE_PATH`, `STORE_PASSWORD` y `KEY_PASSWORD`. Por esta razón **no se pudo empaquetar el archivo final `app-release.apk` dentro del contenedor**; la configuración queda lista para que el flujo de exportación/APK de AI Studio o un entorno con el keystore de upload genere el APK firmado directamente.
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled` (confirma que mover `ui-tooling-preview` a `debugImplementation` mantiene intacto el build debug).
+
+### 8.3 Evidencia verificada (`aapt2`, `apkanalyzer`, R8 y classpath de release)
+
+1. **`debuggable = false` verificado en manifiesto de release:**
+   - **Debug (`app/build/outputs/apk/debug/app-debug.apk`):** `apkanalyzer manifest debuggable` devuelve `true` y `aapt2 dump xmltree --file AndroidManifest.xml` muestra `android:debuggable(0x0101000f)=true` y `androidx.compose.ui.tooling.PreviewActivity`.
+   - **Release (`app/build/intermediates/packaged_manifests/release/processReleaseManifestForPackage/AndroidManifest.xml` y manifiesto binario dentro de `resources-release-optimize.ap_`):** `aapt2 dump xmltree --file AndroidManifest.xml` confirma `package="com.aistudio.flujocontrol.pro"`, `versionCode=14`, `versionName="6.2.4"`, **ausencia total de `android:debuggable`** (evaluado estrictamente como `debuggable = false` por Android/AGP con `isDebuggable = false`) y **ausencia total de `PreviewActivity`**.
+2. **`ui-tooling` / `PreviewActivity` ausentes en release:**
+   - `gradle :app:dependencies --configuration releaseRuntimeClasspath` → sin coincidencias de `tooling`.
+   - `app/build/outputs/mapping/release/mapping.txt` (`65 MB`) → sin coincidencias de `androidx.compose.ui.tooling` ni `PreviewActivity`.
+   - `grep -aE "androidx/compose/ui/tooling|PreviewActivity" app/build/intermediates/dex/release/minifyReleaseWithR8/classes.dex` → `NONE_IN_RELEASE_DEX_BYTES`.
+3. **Comparación de tamaños (`app-debug.apk` vs artefactos R8/shrunk de release):**
+   - **APK Debug actual (`app/build/outputs/apk/debug/app-debug.apk`):** **`36,425,082` bytes (`34.74 MB`)** (`84,492,878` bytes sin comprimir en 582 entradas, con **10 archivos `.dex` = `68,559,360` bytes / `65.38 MB` sin comprimir** + `resources.arsc` = `757,032` bytes).
+   - **Artefactos de release generados por R8 + shrinker (previos al ZIP firmado de `:app:packageRelease`):**
+     - **DEX único minificado (`app/build/intermediates/dex/release/minifyReleaseWithR8/classes.dex`):** **`4,902,764` bytes (`4.68 MB` sin comprimir)** — reducción de **92.8%** frente a los 10 `.dex` de debug.
+     - **Recursos reducidos y optimizados (`resources-release-optimize.ap_`):** **`1,313,883` bytes (`1.25 MB`)**.
+     - **Librerías nativas stripped (`stripped_native_libs/release`):** **`13,438,212` bytes (`12.82 MB` sin comprimir)**.
+   - **APK Release final:** No generado en el contenedor por falta de keystore de firma (`my-upload-key.jks`); la compilación, minificación R8, reducción de recursos y manifiesto no depurable quedaron verificados al 100%.
+
+---
+
+## 9. Ronda 6.2.5 — Copiloto: Modelos Gemini vigentes + Contexto configurable + Adjuntos + Fix teclado + Historial de chats
+
+- **Versión (`app/build.gradle.kts:15-16`):** `versionCode = 15`, `versionName = "6.2.5"`.
+- **Base de datos y respaldo:** Sin cambios de esquema Room (permanece `CURRENT_VERSION = 8`) y sin cambios de formato de respaldo (`BackupBundleV3`). Intactos la matemática financiera, MSI, pagos de tarjeta/préstamos, temas, widgets, pins TLS, SQLCipher y proveedores DeepSeek/Claude/OpenAI.
+
+### 9.1 Cambios implementados y archivos modificados
+
+| Archivo | Cambios clave |
+| --- | --- |
+| `app/build.gradle.kts` | `versionCode = 15`, `versionName = "6.2.5"` (manteniendo `namespace`, `applicationId`, `signingConfigs` y `buildTypes`). |
+| `domain/FinancialEnums.kt` | Catálogo Gemini actualizado a los 4 modelos vigentes (`gemini-3.8-flash` por defecto, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`); eliminados los 6 modelos retirados; `GEMINI_FALLBACK_ORDER`, `geminiFallbackChain` y migración automática vía `sanitizeAiModel`. |
+| `data/security/AiCredentialsRepository.kt` | Default `gemini-3.8-flash`; persistencia cifrada de `contextMode` (`ANONYMIZED` / `FULL` / `CUSTOM` / `FREE`), toggles granulares (`ctxIncludeAccountNames`, `ctxIncludeBalances`, `ctxIncludeMovements`, `ctxMovementsLimit` 10/20/50, `ctxIncludeObligations`, `ctxIncludeGoals`) y `freeContextText` (tope 2,000 caracteres). |
+| `domain/BackupAndAiHelper.kt` | `AiContextMode`, `buildCopilotContext(...)` con recorte progresivo según presupuesto de tokens (`ECONOMY=650`, `NORMAL=1500`, `DETAILED=3200`), `CopilotExportMessage`, `formatCopilotSessionAsPlainText(...)` y `CopilotAttachmentHelper` (imágenes y archivos de texto UTF-8 hasta 200 KB con truncado seguro a 12,000 chars y rechazo explícito de PDF/binarios). |
+| `data/local/FlujoControlDao.kt` | Proyección `CopilotSessionMessageCountTuple` y query `getCopilotMessageCountsBySession()` para mostrar conteo real de mensajes en la lista de chats guardados. |
+| `viewmodel/MainViewModel.kt` | Campos de contexto en `AiConfigState`, restauración automática de la sesión activa (`PREF_ACTIVE_COPILOT_SESSION_ID = "pref_active_copilot_session_id"` con fallback a la conversación más reciente `ORDER BY updatedAt DESC`), `copilotSessionMessageCounts`, `exportCopilotSessionText`, soporte de adjuntos en `sendCopilotMessage` (guardando únicamente marcador `[Archivo adjunto: <nombre>]` en BD), fallback de modelos Gemini y mensaje claro ante HTTP 404. |
+| `ui/screens/DataAndSettingsScreens.kt` | Catálogo Gemini 3.8 en Ajustes, sección `"Contexto para la IA"` con los 4 chips de modo, banner de advertencia de privacidad, 5 interruptores táctiles (`>= 48.dp`), selector de límite de movimientos (10/20/50), campo `"Contexto libre (se envía a la IA)"` y vista previa reactiva scrollable (`13.sp`) con estimación de tokens. |
+| `ui/screens/AiCopilotScreen.kt` | Fix de teclado (`MainActivity` + `WindowInsets.ime.union(WindowInsets.navigationBars)` en el compositor inferior, retiro de `.imePadding()` en raíz, colapso de cabecera únicamente cuando `WindowInsets.isImeVisible && ime.getBottom(density) > 0`, `OutlinedTextField` multilínea `2..6` líneas), selector general `OpenDocument` para imágenes/texto con chip único y mensaje de rechazo exacto, acceso visible a `"Chats guardados"` y `"Ver contexto"` (`13.sp` + botón Copiar) y menú `"Exportar"` (`Guardar .txt` + `Compartir`). |
+| `MainActivity.kt` | `createTextDocumentLauncher` (`text/plain`) para `chat_copilot_YYYY-MM-DD.txt`, `Scaffold` con `contentWindowInsets` horizontales + superiores en `AppScreen.AICOPILOT`, y cableado de callbacks de adjuntos, contexto y exportación. |
+| `PhaseRonda624ThemeColorTest.kt` | Aserción de versión ajustada (`>= 14`, `>= "6.2.4"`). |
+| `PhaseRonda625CopilotTest.kt` | Nueva suite con 6 pruebas (`test1`..`test6`) cubriendo catálogo/migración/fallback Gemini, 4 modos de contexto + presupuesto de tokens, persistencia/restauración de sesión activa, adjuntos (texto, truncado, rechazo PDF/binario, marcador BD), exportación `.txt` + humo UI de Copiloto, y UI de Ajustes. |
+
+### 9.2 Verificación de modelos retirados y compilación
+
+- **`grep` en `app/src/main` para modelos retirados (`gemini-3-flash-preview`, `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash`, `gemini-1.5-flash`, `gemini-3.1-pro-preview`):** `0_MATCHES_CLEAN` (`0` coincidencias).
+- **`compile_applet`:** `Build succeeded - the applet is compiled`.
+
+### 9.3 Salida real de pruebas acotadas (`v6.2.5`)
+
+- **Comando ejecutado (corrida acotada sin ejecutar la suite completa):**
+  `gradle :app:testDebugUnitTest --tests "*PhaseRonda625CopilotTest*" --tests "*PhaseRonda42Test*" --tests "*MathAndCopilotV614Test*" --tests "*Phase1SecurityTest*" --tests "*PhaseRonda624ThemeColorTest*" --console=plain`
+
+```text
+> Task :app:kspDebugKotlin
+> Task :app:compileDebugKotlin
+...
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 2m 41s
+32 actionable tasks: 7 executed, 25 up-to-date
+Configuration cache entry reused.
+```
+
+**Resultados XML (`app/build/test-results/testDebugUnitTest/`):**
+- `com.example.PhaseRonda625CopilotTest`: **`6` tests (`0` failures, `0` errors, `0` skipped, `13.233s`)**
+- `com.example.PhaseRonda42Test`: **`6` tests (`0` failures, `0` errors, `0` skipped, `0.945s`)**
+- `com.example.MathAndCopilotV614Test`: **`9` tests (`0` failures, `0` errors, `0` skipped, `5.942s`)**
+- `com.example.Phase1SecurityTest`: **`8` tests (`0` failures, `0` errors, `0` skipped, `7.622s`)**
+- `com.example.PhaseRonda624ThemeColorTest`: **`5` tests (`0` failures, `0` errors, `0` skipped, `1.158s`)**
+- **Total ejecutado (suite acotada):** **`34` pruebas en `5` suites (`0` fallos, `100%` exitosas)**.
+
+> **Nota sobre verificación visual de teclado (IME):** Robolectric no renderiza una ventana de teclado virtual interactivo en vivo; el ajuste de insets (`WindowInsets.ime.union(WindowInsets.navigationBars)` y colapso de cabecera condicionado a altura positiva de IME) queda verificado en compilación y pruebas de composición, y conviene validarlo visualmente en el Streaming Emulator al tocar la caja de texto.
+
+---
+
+## 10. Ronda 1 (sobre v6.2.5 / code 15, BD v8) — Inicio y privacidad (ojo en Inicio, encabezado, campana y orden de notificaciones)
+
+- **Base preservada:** `versionCode = 15`, `versionName = "6.2.5"`, esquema Room `v8` sin migraciones ni cambios en formato de respaldo (`BackupBundleV3`), ni cambios en matemática financiera, MSI, pagos de tarjeta, préstamos, temas, widgets o proveedores de IA.
+
+### 10.1 Archivos modificados / agregados
+
+| Archivo | Cambios clave |
+| --- | --- |
+| `domain/HomePrivacyAndSummaryFormatter.kt` *(nuevo)* | `MASKED_HOME_AMOUNT = "$ ••••••"`, `formatHomeAmount`, `formatLabeledHomeAmount`, `buildSummaryPillContent`, `composeSummaryPillText`, `resolveTopBarBrandTitle`, `resolvePillAmountFontSizeSp` y `formatUnreadBellBadge`. |
+| `viewmodel/MainViewModel.kt` | Preferencia persistente `hideAmountsOnHome` (`SharedPreferences`, default `false`) en `FlujoUiState`, `UiPrefsBundle`, `ExtraUiBundle`, `setHideAmountsOnHome(Boolean)` y `toggleHideAmountsOnHome()`. |
+| `MainActivity.kt` | `NativeTopBar` reorganizado con `BoxWithConstraints`: título completo `"FlujoControl Pro"` sin recortes en `360dp` y `400dp`, botón de campana fijo en esquina superior derecha con badge rojo (`"9+"` máx.), píldoras de 2 líneas (`DISPONIBLE HOY` y `DEUDAS`) con autoajuste hasta 7 dígitos, FAB en pantallas principales y cableado de `hideAmountsOnHome`. |
+| `ui/screens/DashboardScreen.kt` | Botón de ojo (`Visibility` / `VisibilityOff`, `48.dp`) sobre el resumen financiero y enmascaramiento `$ ••••••` de las píldoras superiores y las 4 tarjetas KPI (`LIQUIDEZ HOY`, `DEUDA TOTAL`, `FLUJO DEL MES`, `Patrimonio`) tanto en layout compacto 2x2 como en vista ancha; las pantallas de Cuentas, Movimientos y Gráficas siguen mostrando importes reales. |
+| `ui/screens/DataAndSettingsScreens.kt` | Switch `"Ocultar cantidades en Inicio"` con descripción `"Oculta los montos de liquidez, deudas y flujo en la pantalla de inicio"` sincronizado bidireccionalmente con el botón de ojo de Inicio. |
+| `data/local/FlujoControlDao.kt` | `markNotificationLogRead` ampliado a `('SCHEDULED', 'SENT', 'MISSED')` y `markAllSentNotificationsRead` ampliado a `('SENT', 'MISSED')` manteniendo orden `DESC`. |
+| `ui/screens/NotificationsScreen.kt` | Orden estricto descendente (`sortNotificationsDescending`), agrupación por día (`"Hoy"`, `"Ayer"`, `"d de MMMM"`), filas compactas con punto de color para no leídas, título 1 línea, resumen máx. 2 líneas con elipsis, hora/tiempo relativo a la derecha (`"hace 5 min"`, `"ayer"`, `"4 dic"`), botón `"Marcar todas como leídas"` en cabecera y diálogo compacto de detalle con CTAs intactas (`"Pagar tarjeta"` / `"Confirmar pago"`). Se mantiene `groupNotificationLogs` para compatibilidad con pruebas existentes. |
+| `PhaseRonda626Ronda1Test.kt` *(nuevo)* | Suite acotada de 4 pruebas cubriendo formato oculto vs normal y alcance exclusivo de Inicio, persistencia tras reinicio y sincronización ojo↔Ajustes, ordenamiento descendente y agrupación por día, y composición `360dp`/`400dp` con campana `9+`, píldoras de 7 dígitos y diálogo compacto. |
+
+### 10.2 Salida real de pruebas acotadas y compilación
+
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Comando ejecutado (corrida acotada sin ejecutar la suite completa):**
+  `gradle :app:testDebugUnitTest --tests "*PhaseRonda626Ronda1Test*" --console=plain`
+
+```text
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 40s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultado XML (`app/build/test-results/testDebugUnitTest/TEST-com.example.PhaseRonda626Ronda1Test.xml`):**
+  - `com.example.PhaseRonda626Ronda1Test`: **`4` tests (`0` failures, `0` errors, `0` skipped, `12.247s`)**.
+
+### 10.3 Verificación manual sugerida (360 dp y 400 dp)
+
+1. **Ojo en Inicio y persistencia:** En Inicio, toca el icono de ojo junto a `"Resumen financiero"`: `DISPONIBLE HOY`, `DEUDA TOTAL` y los 4 KPI muestran `$ ••••••` (conservando etiquetas); entra a Cuentas y confirma que los saldos reales siguen visibles; ve a Ajustes → Seguridad y Privacidad y verifica que `"Ocultar cantidades en Inicio"` está activo; cierra y reabre la app y confirma que el modo privado persiste.
+2. **Encabezado y píldoras (`360 dp` y `400 dp`):** En la barra superior verifica que `"FlujoControl Pro"` se lee completo sin `"Fl..."`, que `DISPONIBLE HOY` y `DEUDAS` muestran etiqueta arriba y monto íntegro abajo sin `"..."`, y que la campana está en la esquina superior derecha sin chocar con el título ni tapar el contenido.
+3. **Notificaciones:** Toca la campana para abrir el centro de notificaciones, verifica el orden de más reciente a más antigua agrupado bajo `"Hoy"`, `"Ayer"` y fechas en español, confirma el punto de color en no leídas, toca una fila para abrir el diálogo compacto y marcarla como leída, y prueba `"Marcar todas como leídas"`.
+
+---
+
+## 11. Ronda 2 (`v6.2.6` / `versionCode = 16`, BD `v8`) — Respaldo automático periódico + Movimientos (cuenta preseleccionada y calendario M3)
+
+- **Versión (`app/build.gradle.kts:15-16`):** `versionCode = 16`, `versionName = "6.2.6"` (manteniendo `namespace`, `applicationId` y `signingConfigs`).
+- **Base de datos y respaldo:** Sin cambios de esquema Room (permanece `CURRENT_VERSION = 8`, sin migraciones nuevas) y sin cambios al formato de respaldo JSON (`BackupBundleV3`). Intactos la matemática financiera, MSI, pagos de tarjeta/préstamos, temas, widgets y proveedores de IA.
+
+### 11.1 Archivos modificados / agregados
+
+| Archivo | Cambios clave |
+| --- | --- |
+| `app/build.gradle.kts` | Bump a `versionCode = 16`, `versionName = "6.2.6"`. |
+| `AutoBackupManager.kt` *(nuevo)* | `AutoBackupFrequency` (`OFF`, `DAILY(1d)`, `WEEKLY(7d)`, `BIWEEKLY(15d)`, `MONTHLY(30d)`), persistencia en `SharedPreferences`, programación WorkManager `PeriodicWorkRequest` (`ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE`) y cancelación al apagar, reutilización exacta de `BackupAndAiHelper.exportBackupJson` (`BackupBundleV3`), archivo `flujocontrol_respaldo_auto_YYYY-MM-DD_HHmm.json` (SAF carpeta elegida vía `OpenDocumentTree` o `MediaStore.Downloads/Descargas/FlujoControl` en Android 10+ / fallback app Downloads), retención estricta de los últimos `5` respaldos y notificación en `ReminderNotificationWorker` + `NotificationLogTracker` (sin ruido cuando está desactivado). |
+| `AutoBackupWorker.kt` *(nuevo)* | `CoroutineWorker` que verifica si el respaldo automático está habilitado, controla reintentos (`<= 3`) y batería, y ejecuta `AutoBackupManager.executeAutoBackup`. |
+| `NotificationReceiver.kt` | Re-sincroniza `AutoBackupManager.syncScheduleFromPreferences(context)` en `ACTION_BOOT_COMPLETED` y `ACTION_MY_PACKAGE_REPLACED`. |
+| `viewmodel/MainViewModel.kt` | Campos de respaldo automático y `lastMovementAccountId` en `FlujoUiState` (`Ronda4Bundle` / `ExtraUiBundle`), sincronización inicial en `init`, acciones `setAutoBackupEnabled`, `setAutoBackupFrequency`, `setAutoBackupFolderTreeUri` y guardado persistente de `PREF_LAST_MOVEMENT_ACCOUNT_ID` al registrar movimiento en `addMovement`. |
+| `ui/screens/DataAndSettingsScreens.kt` | Sección **Respaldo automático** (`auto_backup_card`) en Ajustes: switch (`auto_backup_switch`), chips de frecuencia (`Diaria` / `Semanal` / `Quincenal` / `Mensual`), etiqueta de destino, botón para elegir carpeta personalizada (`OpenDocumentTree`) o volver a Descargas, nota de retención (últimos 5 respaldos) y estado del último respaldo (`auto_backup_last_status`). |
+| `ui/screens/AccountsScreen.kt` | Callback `onActiveAccountChanged` emitiendo la cuenta activa visible en las pestañas activas (`null` en Canceladas). |
+| `ui/screens/MovementsScreen.kt` | Callback `onAccountFilterChanged` sincronizado con el filtro activo de cuenta. |
+| `ui/components/Dialogs.kt` | `resolvePreselectedMovementAccountId` (prioridad: filtro activo → última cuenta usada persistida → primera cuenta elegible); componente reutilizable `FlujoDatePickerField` de solo lectura con selector Material 3 `DatePickerDialog` (`YYYY-MM-DD` sin restricción de pasado/futuro) aplicado en `MovementFormDialog` (`movement_date_input`) y `ObligationFormDialog` (`obligation_first_due_date_input` en compras a meses y `obligation_once_due_date_input` en frecuencia `Única vez`). |
+| `MainActivity.kt` | Registro de `OpenDocumentTree` persistible (`takePersistableUriPermission`), rastreo de cuenta activa en Movimientos/Cuentas para preseleccionar en `MovementFormDialog` y cableado completo hacia `SettingsScreen`, `AccountsScreen` y `MovementsScreen`. |
+| `PhaseRonda627Ronda2Test.kt` *(nuevo)* | 4 pruebas Robolectric/Compose (`r2_01` intervalos WorkManager 1/7/15/30d y cancelación en OFF; `r2_02` ejecución real con `BackupBundleV3`, nombre único, retención estricta de 5 archivos y notificaciones de éxito/error; `r2_03` prioridad de preselección de cuenta y persistencia de `lastMovementAccountId`; `r2_04` `FlujoDatePickerField` con formato `YYYY-MM-DD`, fechas pasadas/futuras y apertura del diálogo en Movimientos y Pagos programados). |
+
+### 11.2 Salida real de pruebas acotadas y compilación
+
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Comando ejecutado (corrida acotada sin ejecutar la suite completa):**
+  `gradle :app:testDebugUnitTest --tests "*PhaseRonda627Ronda2Test*" --console=plain`
+
+```text
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 42s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultado XML (`app/build/test-results/testDebugUnitTest/TEST-com.example.PhaseRonda627Ronda2Test.xml`):**
+  - `com.example.PhaseRonda627Ronda2Test`: **`4` tests (`0` failures, `0` errors, `0` skipped, `13.684s`)**
+    - `r2_01_autoBackupWorkManagerSchedule_intervalsSwitchAndOffCancellation` (`0.68s`)
+    - `r2_02_autoBackupExecution_validBackupBundleV3_retention5_andNotifications` (`0.398s`)
+    - `r2_03_movementAccountPreselection_priorityAndLastUsedPersistence` (`10.558s`)
+    - `r2_04_datePickerSelectors_zeroPaddedIsoFormat_pastAndFutureDates_andReadOnlyInputs` (`1.651s`)
+
+### 11.3 Qué debe probar el usuario antes de la Ronda 3
+
+1. **Respaldo automático en Ajustes:** Activa el switch `"Respaldo automático"`, alterna entre `Diaria` / `Semanal` / `Quincenal` / `Mensual` y comprueba la carpeta destino (por defecto `Descargas/FlujoControl` o eligiendo una carpeta con `"Elegir carpeta"`), luego apaga el switch y confirma que muestra `"Desactivado"`.
+2. **Preselección de cuenta al crear movimiento:** En **Movimientos**, filtra por una cuenta concreta y toca `+` (la cuenta del filtro debe venir preseleccionada); registra el movimiento, cambia el filtro a `"Todas"`, vuelve a tocar `+` y confirma que sugiere la última cuenta que usaste. Lo mismo al estar parado sobre una tarjeta/cuenta en **Cuentas** y abrir el diálogo rápido.
+3. **Calendario Material 3 sin escritura manual:** Abre **Registrar movimiento** y toca el campo de fecha: se debe abrir el `DatePickerDialog` sin mostrar teclado, permitiendo elegir cualquier fecha pasada o futura y mostrándola en `YYYY-MM-DD`. Repite en **Nuevo pago programado** eligiendo frecuencia `"Única vez"` (y en plan a meses `"Fecha del primer pago"`).
+
+---
+
+## 12. Ronda 3 (`v6.2.7` / `versionCode = 17`, BD `v8`) — Gráficas (eje Y en Inicio, vista expandida responsiva y leyenda inferior en Tendencias)
+
+- **Versión (`app/build.gradle.kts:15-16`):** `versionCode = 17`, `versionName = "6.2.7"` (manteniendo `namespace`, `applicationId` y `signingConfigs`).
+- **Base de datos y alcance:** Room permanece en **`CURRENT_VERSION = 8`** sin migraciones ni cambios de esquema, ni cambios en formato de respaldo (`BackupBundleV3`). Intactos la matemática financiera, MSI, pagos de tarjeta/préstamos, temas, widgets y proveedores de IA.
+
+### 12.1 Archivos modificados / agregados
+
+| Archivo | Cambios clave |
+| --- | --- |
+| `app/build.gradle.kts` | Bump a `versionCode = 17`, `versionName = "6.2.7"`. |
+| `domain/ChartScaleFormatter.kt` *(nuevo)* | `NiceYAxisScale`, `TrendLegendItem<T>`, `computeNiceYAxisScale(maxVisibleValue)` con pasos redondos (3–4 intervalos, cubriendo el máximo de ingresos/gastos), `formatCompactCurrency` (`$0`, `$500`, `$1.5 mil`, `$12 mil`, `$1.2 M`) y `buildTrendLegendItems` conservando orden, color cíclico y nombre completo sin recortes. |
+| `ui/screens/DashboardScreen.kt` | Sección **Ingresos vs gastos (6 meses)**: columna izquierda dedicada para el eje Y (`dashboard_bar_y_axis`, `dashboard_bar_y_label_0..N`) sin traslape con las barras, rejilla horizontal alineada a los pasos redondos cubriendo ingresos y gastos, y eje X alineado al centro de cada columna mensual (`dashboard_bar_chart_canvas`). |
+| `ui/screens/ChartsScreen.kt` | **1) Vista expandida responsiva (`FullscreenLandscapeChartOverlay`):** se eliminó el bloqueo forzado `SCREEN_ORIENTATION_USER_LANDSCAPE`, se guardó `expandedChartMode` con `rememberSaveable`, se configuró el `DialogWindowProvider` a `MATCH_PARENT` y se adaptaron `NativeBarChartCanvas`, `NativeDonutChartWithTable`, `NativeCategoryBarsLandscape` y `NativeMultiCategoryLineChartCanvas` con `BoxWithConstraints`, `onSizeChanged` y `WindowInsets.safeDrawing` para responder en vertical (`< 520.dp`) y horizontal (`>= 520.dp`) sin recortes ni espacios muertos.<br>**2) Tendencias sin traslape:** se eliminó la caja flotante de leyenda sobre el lienzo de líneas; la leyenda pasó debajo de la gráfica en un `FlowRow` multilínea (`trends_legend_container`, `trends_legend_item_*`) con punto de color y nombre completo sin `"+N más"`, y se añadió inspección táctil (`detectTapGestures`) mostrando valores del periodo debajo del eje X (`trends_touched_bucket_panel`). |
+| `PhaseRonda628Ronda3Test.kt` *(nuevo)* | 5 pruebas Robolectric/Compose (`r3_01` pasos redondos del eje Y; `r3_02` formato compacto `$0`, `$500`, `$1.5 mil`, `$12 mil`, `$1.2 M`; `r3_03` mapeo de leyenda completo sin recortes; `r3_04` eje Y en `DashboardScreen` y confirmación de `6.2.7` / `17` / BD `v8`; `r3_05` leyenda inferior sin `"+N más"` y expansión/cambio de modo en `ChartsScreen`). |
+
+### 12.2 Salida real de pruebas acotadas y compilación
+
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Comando ejecutado (corrida acotada sin ejecutar la suite completa):**
+  `gradle :app:testDebugUnitTest --tests "*PhaseRonda628Ronda3Test*" --console=plain`
+
+```text
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 37s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultado XML (`app/build/test-results/testDebugUnitTest/TEST-com.example.PhaseRonda628Ronda3Test.xml`):**
+  - `com.example.PhaseRonda628Ronda3Test`: **`5` tests (`0` failures, `0` errors, `0` skipped, `8.676s`)**
+    - `r3_01_niceYAxisSteps_roundIncreasingAndCoverMaximum` (`0.074s`)
+    - `r3_02_compactCurrencyFormatting_exactLabels` (`5.276s`)
+    - `r3_03_trendLegendEntries_preservesColorsAndFullCategoryNames` (`0.077s`)
+    - `r3_04_dashboardBarChart_displaysNiceCompactYAxisScale` (`1.699s`)
+    - `r3_05_chartsScreen_trendsBottomLegendAndExpandedResponsiveView` (`1.082s`)
+
+### 12.3 Qué debe probar el usuario (verificación manual)
+
+1. **Eje Y en Inicio:** En la gráfica **Ingresos vs gastos (6 meses)** verifica las etiquetas a la izquierda (`$0`, `$5 mil`, `$10 mil`, etc.) con formato compacto (`$1.5 mil`, `$12 mil`, `$1.2 M`), confirmando que cubren la barra más alta sin superponerse con las barras ni desalinear los meses del eje X.
+2. **Gráfica expandida en vertical y horizontal:** Entra a **Gráficas**, pulsa **Expandir** con el teléfono en vertical (debe verse proporcional y sin recortes), luego gira el teléfono a horizontal y cambia entre Barras por fecha, Dona por categoría, Barras por categoría y Tendencias; todo debe llenar la pantalla limpiamente con ejes y etiquetas legibles.
+3. **Tendencias con 5+ categorías:** En **Tendencias en categorías** (normal y expandida), confirma que no hay ninguna caja flotante tapando las líneas ni puntos, que todas las categorías elegidas aparecen debajo de la gráfica en varias filas con su color y nombre completo (sin `"+N más"`), y que al tocar un punto/periodo de la línea el desglose aparece debajo del eje X.
+
+---
+
+## 13. Ronda 4 (`v6.2.8` / `versionCode = 18`, BD `v8`) — Preventas y deseos (botón de añadir + exportar a Excel `.xlsx`)
+
+- **Versión (`app/build.gradle.kts:15-16`):** `versionCode = 18`, `versionName = "6.2.8"` (manteniendo `namespace`, `applicationId` y `signingConfigs`).
+- **Base de datos y alcance:** Room permanece en **`CURRENT_VERSION = 8`** sin migraciones ni cambios de esquema, ni cambios en respaldo JSON (`BackupBundleV3`). Intactos la matemática financiera, MSI, pagos de tarjeta/préstamos, temas, widgets y proveedores de IA.
+
+### 13.1 Archivos modificados / agregados
+
+| Archivo | Cambios clave |
+| --- | --- |
+| `gradle/libs.versions.toml` | Agregados `poi-ooxml = "3.17"` y `xmlbeans = "3.1.0"` (compatibles con `minSdk = 24` y D8 sin `MethodHandle` de Java 9 ni duplicados de `xmlbeans:2.6.0`). |
+| `app/build.gradle.kts` | Bump a `versionCode = 18`, `versionName = "6.2.8"`, dependencia `libs.poi.ooxml` (excluyendo `xmlbeans:2.6.0`) + `libs.xmlbeans`, y exclusiones `META-INF/*` en `packaging.resources`. |
+| `app/proguard-rules.pro` | Reglas ProGuard/R8 acotadas para `org.openxmlformats.schemas.spreadsheetml.**`, `schemaorg_apache_xmlbeans.**` y `-dontwarn` sobre esquemas Word/PPT no usados para mantener la minificación release (`minifyReleaseWithR8` verificado). |
+| `domain/WishlistExcelExporter.kt` *(nuevo)* | Exportador binario `.xlsx` con `XSSFWorkbook`: dos hojas (`"Preventas"` y `"Deseos"`), fila 0 de título con fecha de exportación, fila 1 de encabezados en negrita con fondo de color (`Nombre / Producto`, `Tienda / Vendedor`, `Moneda`, `Precio`, `Equivalente / Pagado (MXN)`, `Fecha reserva`, `Fecha salida`, `Estado`, `Enlace`, `Notas`), filas alternadas, anchos de columna automáticos seguros para Android (sin `java.awt.font`), nota `"Sin registros"` si la lista está vacía y fila final de totales (cantidad de elementos y sumas numéricas). |
+| `ui/screens/WishlistScreen.kt` | Reemplazo del botón pequeño `"Agregar"` por un `ExtendedFloatingActionButton` (`new_wishlist_item_button`) en `primary` / `onPrimary` abajo a la derecha con ícono `+` y texto dinámico `"Añadir preventa"` / `"Añadir deseo"` según la pestaña; chips superiores en `FlowRow`; y botón de ancho completo `"Exportar a Excel"` (`export_wishlist_excel_button`) sobre el resumen. |
+| `viewmodel/MainViewModel.kt` | Agregado `exportWishlistExcelAsync` en `Dispatchers.Default` generando `preventas_y_deseos_YYYY-MM-DD.xlsx` con manejo de errores. |
+| `MainActivity.kt` | Soporte de escritura binaria SAF (`pendingBinaryFileContent`, `createXlsxDocumentLauncher` con `CreateDocument`, `saveBinaryDocumentFile`), obtención de nombre/ruta amigable vía `OpenableColumns.DISPLAY_NAME` para confirmar ubicación al usuario (`"Excel guardado en: ..."`) o mostrar error claro, y conexión de `onExportExcel` en `WishlistScreen`. |
+| `PhaseRonda629Ronda4Test.kt` *(nuevo)* | Pruebas unitarias puras de exportación `.xlsx` (`r4_01` con datos de ejemplo y divisas mixtas reabriendo el temporal con `XSSFWorkbook` para validar hojas, encabezados, filas, valores, anchos y totales; `r4_02` con listas vacías validando encabezados, nota `"Sin registros"` y totales en cero). |
+| `PhaseRonda629Ronda4TestUi.kt` *(nuevo)* | Prueba Compose/Robolectric (`r4_03`) validando `ExtendedFloatingActionButton` (`"Añadir preventa"` / `"Añadir deseo"`), apertura del formulario y clic en `"Exportar a Excel"`. |
+
+### 13.2 Salida real de pruebas acotadas y compilación
+
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Verificación de minificación release (`gradle :app:minifyReleaseWithR8 --console=plain`):** `BUILD SUCCESSFUL in 2m 35s`.
+- **Comando ejecutado (corrida acotada sin ejecutar la suite completa):**
+  `gradle :app:testDebugUnitTest --tests "*PhaseRonda629Ronda4Test*" --console=plain`
+
+```text
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 59s
+32 actionable tasks: 10 executed, 22 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML:**
+  - `TEST-com.example.PhaseRonda629Ronda4Test.xml`: **`2` tests (`0` failures, `0` errors, `0` skipped, `1.149s`)**
+    - `r4_01_excelExport_withSampleData_generatesValidXlsxWithTwoSheetsHeadersRowsAndTotals` (`0.986s`)
+    - `r4_02_excelExport_withEmptyLists_keepsHeadersAndWritesSinRegistrosNote` (`0.156s`)
+  - `TEST-com.example.PhaseRonda629Ronda4TestUi.xml`: **`1` test (`0` failures, `0` errors, `0` skipped, `11.946s`)**
+    - `r4_03_wishlistScreen_displaysClearAddButtonPerTabAndTriggersExcelExport` (`11.456s`)
+
+### 13.3 Qué debe probar el usuario (verificación manual)
+
+1. **Botón de añadir en Preventas y deseos:** Entra a **Preventas y Deseos**; verifica abajo a la derecha el botón flotante en color de acento `"Añadir preventa"`, cambia a la pestaña **Lista de Deseos** y confirma que cambia a `"Añadir deseo"`, y tócalo para comprobar que abre el formulario de alta como siempre.
+2. **Exportar a Excel con datos y con listas vacías:** Toca `"Exportar a Excel"`, elige carpeta en el selector SAF (`preventas_y_deseos_YYYY-MM-DD.xlsx`) y verifica el mensaje de confirmación con la ubicación (prueba también cuando una o ambas listas estén vacías).
+3. **Abrir el `.xlsx` en Excel o Google Sheets:** Confirma que existen las dos hojas (`"Preventas"` y `"Deseos"`), la fila de título con la fecha, encabezados en negrita con color, filas alternadas, anchos legibles, fila final de totales (cantidad + suma de precios) y `"Sin registros"` cuando una hoja esté vacía.
+
