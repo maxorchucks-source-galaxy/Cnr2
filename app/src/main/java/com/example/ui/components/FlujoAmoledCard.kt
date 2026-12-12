@@ -189,17 +189,18 @@ fun FlujoSafeModalDialog(
   subtitle: String? = null,
   onDismiss: () -> Unit,
   dimAmount: Float? = null,
+  dismissEnabled: Boolean = true,
   footer: (@Composable RowScope.() -> Unit)? = null,
   bottomBar: (@Composable () -> Unit)? = null,
   content: @Composable ColumnScope.() -> Unit
 ) {
   Dialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = { if (dismissEnabled) onDismiss() },
     properties = DialogProperties(
       usePlatformDefaultWidth = false,
       decorFitsSystemWindows = false,
-      dismissOnBackPress = true,
-      dismissOnClickOutside = true
+      dismissOnBackPress = dismissEnabled,
+      dismissOnClickOutside = dismissEnabled
     )
   ) {
     if (dimAmount != null) {
@@ -221,8 +222,10 @@ fun FlujoSafeModalDialog(
     Box(
       modifier = Modifier
         .fillMaxSize()
-        .pointerInput(onDismiss) {
-          detectTapGestures(onTap = { onDismiss() })
+        .pointerInput(onDismiss, dismissEnabled) {
+          if (dismissEnabled) {
+            detectTapGestures(onTap = { onDismiss() })
+          }
         }
         .systemBarsPadding()
         .imePadding()
@@ -270,7 +273,8 @@ fun FlujoSafeModalDialog(
               }
             }
             IconButton(
-              onClick = onDismiss,
+              onClick = { if (dismissEnabled) onDismiss() },
+              enabled = dismissEnabled,
               modifier = Modifier.size(34.dp)
             ) {
               Icon(Icons.Default.Close, contentDescription = "Cerrar")

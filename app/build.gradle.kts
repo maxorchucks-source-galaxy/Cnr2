@@ -10,10 +10,10 @@ android {
 
   defaultConfig {
     applicationId = "com.aistudio.flujocontrol.pro"
-    minSdk = 24
+    minSdk = 26
     targetSdk = 36
-    versionCode = 18
-    versionName = "6.2.8"
+    versionCode = 20
+    versionName = "6.2.10"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -123,10 +123,9 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.okhttp)
-  implementation(libs.poi.ooxml) {
-    exclude(group = "org.apache.xmlbeans", module = "xmlbeans")
-  }
+  implementation(libs.poi.ooxml)
   implementation(libs.xmlbeans)
+  implementation(libs.stax.api)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

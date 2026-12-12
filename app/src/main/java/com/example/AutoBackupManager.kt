@@ -85,6 +85,8 @@ object AutoBackupManager {
   const val AUTO_BACKUP_PREFIX = "flujocontrol_respaldo_auto_"
   const val AUTO_BACKUP_SUFFIX = ".json"
   const val MAX_AUTO_BACKUPS_TO_KEEP = 5
+  const val AUTO_BACKUP_FLEX_HOURS = 1L
+  const val AUTO_BACKUP_GUARD_TOLERANCE_HOURS = 1L
 
   const val UNIQUE_AUTO_BACKUP_WORK_NAME = "flujocontrol_auto_backup_periodic"
   const val TAG_AUTO_BACKUP_WORK = "tag_flujocontrol_auto_backup"
@@ -149,7 +151,7 @@ object AutoBackupManager {
       .commit()
 
     val effective = resolveEffectiveFrequency(finalEnabled, storedSelectable)
-    scheduleOrCancelWork(appCtx, effective)
+    scheduleOrCancelWork(appCtx, effective, replaceExisting = true)
     return readSettings(appCtx)
   }
 
@@ -166,15 +168,32 @@ object AutoBackupManager {
     return readSettings(appCtx)
   }
 
+  fun shouldSkipDueToRecentBackup(
+    lastBackupAtMs: Long,
+    effectiveFrequency: AutoBackupFrequency,
+    nowMillis: Long = System.currentTimeMillis(),
+    toleranceMillis: Long = TimeUnit.HOURS.toMillis(AUTO_BACKUP_GUARD_TOLERANCE_HOURS)
+  ): Boolean {
+    if (effectiveFrequency == AutoBackupFrequency.OFF || effectiveFrequency.intervalDays <= 0L) {
+      return true
+    }
+    if (lastBackupAtMs <= 0L) return false
+    val intervalMillis = TimeUnit.DAYS.toMillis(effectiveFrequency.intervalDays)
+    val requiredElapsed = (intervalMillis - toleranceMillis).coerceAtLeast(0L)
+    val elapsed = nowMillis - lastBackupAtMs
+    return elapsed in 0L until requiredElapsed
+  }
+
   fun syncScheduleFromPreferences(context: Context): AutoBackupFrequency {
     val effective = getEffectiveFrequency(context.applicationContext)
-    scheduleOrCancelWork(context.applicationContext, effective)
+    scheduleOrCancelWork(context.applicationContext, effective, replaceExisting = false)
     return effective
   }
 
   fun scheduleOrCancelWork(
     context: Context,
-    effectiveFrequency: AutoBackupFrequency
+    effectiveFrequency: AutoBackupFrequency,
+    replaceExisting: Boolean = false
   ) {
     val appCtx = context.applicationContext
     val wm = runCatching { WorkManager.getInstance(appCtx) }.getOrNull() ?: return
@@ -195,7 +214,9 @@ object AutoBackupManager {
 
     val request = PeriodicWorkRequestBuilder<AutoBackupWorker>(
       effectiveFrequency.intervalDays,
-      TimeUnit.DAYS
+      TimeUnit.DAYS,
+      AUTO_BACKUP_FLEX_HOURS,
+      TimeUnit.HOURS
     )
       .setConstraints(constraints)
       .addTag(TAG_AUTO_BACKUP_WORK)
@@ -204,14 +225,19 @@ object AutoBackupManager {
       .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS)
       .build()
 
+    val policy = if (replaceExisting) {
+      ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE
+    } else {
+      ExistingPeriodicWorkPolicy.KEEP
+    }
     wm.enqueueUniquePeriodicWork(
       UNIQUE_AUTO_BACKUP_WORK_NAME,
-      ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE,
+      policy,
       request
     )
     AppLogger.i(
       "AutoBackup",
-      "Respaldo automático programado (${effectiveFrequency.label}, cada ${effectiveFrequency.intervalDays} día(s))"
+      "Respaldo automático programado (${effectiveFrequency.label}, cada ${effectiveFrequency.intervalDays} día(s), flex=${AUTO_BACKUP_FLEX_HOURS}h, policy=${policy.name})"
     )
   }
 
@@ -392,35 +418,41 @@ object AutoBackupManager {
     val projection = arrayOf(
       MediaStore.Downloads._ID,
       MediaStore.Downloads.DISPLAY_NAME,
-      MediaStore.Downloads.DATE_MODIFIED
+      MediaStore.Downloads.DATE_MODIFIED,
+      MediaStore.Downloads.DATE_ADDED
     )
-    val selection = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
-    val selectionArgs = arrayOf("$AUTO_BACKUP_PREFIX%$AUTO_BACKUP_SUFFIX")
     val rows = mutableListOf<Triple<Uri, String, Long>>()
-    runCatching {
+    val querySelection = "${MediaStore.Downloads.IS_PENDING} = 0"
+    val queryResult = runCatching {
       resolver.query(
         MediaStore.Downloads.EXTERNAL_CONTENT_URI,
         projection,
-        selection,
-        selectionArgs,
+        querySelection,
+        null,
         "${MediaStore.Downloads.DATE_MODIFIED} DESC"
-      )?.use { cursor ->
-        val idCol = cursor.getColumnIndex(MediaStore.Downloads._ID)
-        val nameCol = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
-        val dateCol = cursor.getColumnIndex(MediaStore.Downloads.DATE_MODIFIED)
-        while (cursor.moveToNext()) {
-          val id = if (idCol >= 0) cursor.getLong(idCol) else -1L
-          val name = if (nameCol >= 0) cursor.getString(nameCol) else null
-          val mod = if (dateCol >= 0 && !cursor.isNull(dateCol)) cursor.getLong(dateCol) else 0L
-          if (id >= 0L && !name.isNullOrBlank() && isAutoBackupFileName(name)) {
-            rows.add(
-              Triple(
-                ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id),
-                name,
-                mod
-              )
+      )
+    }.onFailure { err ->
+      AppLogger.w("AutoBackup", "Fallo al consultar MediaStore.Downloads para depuración", err)
+    }.getOrNull()
+
+    queryResult?.use { cursor ->
+      val idCol = cursor.getColumnIndex(MediaStore.Downloads._ID)
+      val nameCol = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+      val modCol = cursor.getColumnIndex(MediaStore.Downloads.DATE_MODIFIED)
+      val addedCol = cursor.getColumnIndex(MediaStore.Downloads.DATE_ADDED)
+      while (cursor.moveToNext()) {
+        val id = if (idCol >= 0) cursor.getLong(idCol) else -1L
+        val name = if (nameCol >= 0) cursor.getString(nameCol) else null
+        val modSec = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else 0L
+        val addedSec = if (addedCol >= 0 && !cursor.isNull(addedCol)) cursor.getLong(addedCol) else 0L
+        if (id >= 0L && !name.isNullOrBlank() && isAutoBackupFileName(name)) {
+          rows.add(
+            Triple(
+              ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id),
+              name,
+              maxOf(modSec, addedSec)
             )
-          }
+          )
         }
       }
     }
@@ -429,9 +461,18 @@ object AutoBackupManager {
         .thenByDescending { it.second }
     )
     if (sortedRows.size > maxToKeep) {
-      sortedRows.drop(maxToKeep).forEach { (oldUri, _, _) ->
-        val deleted = runCatching { resolver.delete(oldUri, null, null) }.getOrDefault(0)
-        if (deleted > 0) pruned++
+      sortedRows.drop(maxToKeep).forEach { (oldUri, oldName, _) ->
+        val deleted = try {
+          resolver.delete(oldUri, null, null)
+        } catch (e: Exception) {
+          AppLogger.w("AutoBackup", "No se pudo depurar respaldo previo $oldName ($oldUri)", e)
+          0
+        }
+        if (deleted > 0) {
+          pruned++
+        } else {
+          AppLogger.w("AutoBackup", "MediaStore.delete devolvió 0 para $oldName ($oldUri)")
+        }
       }
     }
     return "Descargas/FlujoControl" to pruned
@@ -531,7 +572,7 @@ object AutoBackupManager {
       prefs.edit()
         .putLong(PREF_AUTO_BACKUP_LAST_AT_MS, nowMillis)
         .putString(PREF_AUTO_BACKUP_LAST_STATUS, statusSummary)
-        .apply()
+        .commit()
       AppLogger.i("AutoBackup", "$statusSummary • depurados=$prunedCount")
 
       if (postNotification) {
@@ -564,9 +605,8 @@ object AutoBackupManager {
       val reason = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
       val errStatus = "Error en respaldo automático: $reason"
       prefs.edit()
-        .putLong(PREF_AUTO_BACKUP_LAST_AT_MS, nowMillis)
         .putString(PREF_AUTO_BACKUP_LAST_STATUS, errStatus)
-        .apply()
+        .commit()
       AppLogger.e("AutoBackup", errStatus, e)
       SecurityAuditLogger.record("AUTO_BACKUP_ERR", errStatus)
 

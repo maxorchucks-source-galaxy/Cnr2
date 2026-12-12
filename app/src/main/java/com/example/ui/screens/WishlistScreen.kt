@@ -79,6 +79,7 @@ import com.example.domain.FinancialEngine
 import com.example.domain.Money
 import com.example.ui.components.FlujoAccountDropdownSelector
 import com.example.ui.components.FlujoAmoledCard
+import com.example.ui.components.FlujoDatePickerField
 import com.example.ui.components.FlujoSafeModalDialog
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.BluePrimaryDark
@@ -824,22 +825,19 @@ private fun WishlistFormDialog(
       }
     }
 
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      OutlinedTextField(
-        value = preorderDate,
-        onValueChange = { preorderDate = it },
-        label = { Text("Fecha reserva (YYYY-MM-DD)") },
-        modifier = Modifier.weight(1f),
-        singleLine = true
-      )
-      OutlinedTextField(
-        value = releaseDate,
-        onValueChange = { releaseDate = it },
-        label = { Text("Fecha salida (YYYY-MM-DD)") },
-        modifier = Modifier.weight(1f),
-        singleLine = true
-      )
-    }
+    FlujoDatePickerField(
+      value = preorderDate,
+      label = "Fecha de reserva (YYYY-MM-DD)",
+      onDateSelectedIso = { preorderDate = it },
+      fieldTestTag = "wishlist_preorder_date_input"
+    )
+    FlujoDatePickerField(
+      value = releaseDate,
+      label = "Fecha de salida (opcional)",
+      onDateSelectedIso = { releaseDate = it },
+      fieldTestTag = "wishlist_release_date_input",
+      allowClear = true
+    )
 
     OutlinedTextField(
       value = url,

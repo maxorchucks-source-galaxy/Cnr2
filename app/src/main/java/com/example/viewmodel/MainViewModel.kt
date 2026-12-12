@@ -3891,7 +3891,7 @@ class MainViewModel(
       } catch (e: Throwable) {
         AppLogger.e("ExportAsync", "Error al generar Excel de preventas y deseos (${e.javaClass.simpleName})", e)
         SecurityAuditLogger.record("EXPORT_XLSX_ERR", "Error al generar XLSX: ${e.javaClass.simpleName}: ${e.message ?: "sin detalle"}")
-        showToast("Error al generar el archivo Excel: ${e.message ?: "intenta de nuevo"}")
+        showToast("Error al generar el archivo Excel (${e.javaClass.simpleName}: ${e.message ?: "intenta de nuevo"})")
       }
     }
   }

@@ -34,8 +34,9 @@ sqlcipher = "4.5.4"
 sqliteKtx = "2.4.0"
 biometric = "1.1.0"
 fragment = "1.8.6"
-poiOoxml = "3.17"
-xmlbeans = "3.1.0"
+poiOoxml = "5.2.5"
+xmlbeans = "5.1.1"
+staxApi = "1.0.1"
 
 
 [libraries]
@@ -82,6 +83,7 @@ androidx-biometric = { group = "androidx.biometric", name = "biometric", version
 androidx-fragment = { group = "androidx.fragment", name = "fragment", version.ref = "fragment" }
 poi-ooxml = { group = "org.apache.poi", name = "poi-ooxml", version.ref = "poiOoxml" }
 xmlbeans = { group = "org.apache.xmlbeans", name = "xmlbeans", version.ref = "xmlbeans" }
+stax-api = { group = "stax", name = "stax-api", version.ref = "staxApi" }
 
 
 [plugins]

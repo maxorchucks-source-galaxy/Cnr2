@@ -704,3 +704,162 @@ Configuration cache entry reused.
 2. **Exportar a Excel con datos y con listas vacías:** Toca `"Exportar a Excel"`, elige carpeta en el selector SAF (`preventas_y_deseos_YYYY-MM-DD.xlsx`) y verifica el mensaje de confirmación con la ubicación (prueba también cuando una o ambas listas estén vacías).
 3. **Abrir el `.xlsx` en Excel o Google Sheets:** Confirma que existen las dos hojas (`"Preventas"` y `"Deseos"`), la fila de título con la fecha, encabezados en negrita con color, filas alternadas, anchos legibles, fila final de totales (cantidad + suma de precios) y `"Sin registros"` cuando una hoja esté vacía.
 
+---
+
+## 14. Corrección de Bugs (`v6.2.9` / `versionCode = 19`, BD `v8`) — Respaldo automático, notificación permanente FGS, calendarios en fechas y exportación Excel release
+
+- **Versión (`app/build.gradle.kts:12-16`):** `versionCode = 19`, `versionName = "6.2.9"` (manteniendo `namespace = "com.example"`, `applicationId = "com.aistudio.flujocontrol.pro"` y `signingConfigs`).
+- **Base de datos y alcance:** Room permanece en **`CURRENT_VERSION = 8`** sin migraciones ni cambios de esquema, ni cambios en respaldo JSON (`BackupBundleV3`). Intactos la matemática financiera, MSI, pagos de tarjeta/préstamos, temas, widgets y proveedores de IA.
+
+### 14.1 Resumen de causas raíz y correcciones
+
+1. **Bug 1 — Respaldo automático disparándose en cada apertura + depuración:**
+   - **Causa raíz:** `AutoBackupManager.syncScheduleFromPreferences()` (llamado en `MainViewModel.init` y `NotificationReceiver`) llamaba `scheduleOrCancelWork` con `ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE` sin `flexTimeInterval`, provocando que WorkManager programara una ejecución inmediata cada vez que se abría la app. Además, en `catch` de `executeAutoBackup` se sobrescribía `PREF_AUTO_BACKUP_LAST_AT_MS`, y `tryWriteAndPruneInMediaStoreDownloads` usaba `LIKE` sin `IS_PENDING = 0` ni trazabilidad de borrado.
+   - **Solución:**
+     - `syncScheduleFromPreferences` ahora usa `ExistingPeriodicWorkPolicy.KEEP` (`replaceExisting = false`), reservando `CANCEL_AND_REENQUEUE` únicamente para `saveSettingsAndSync` cuando el usuario cambia frecuencia/activación.
+     - `PeriodicWorkRequestBuilder<AutoBackupWorker>` incluye ventana `flexTimeInterval = 1h` (`AUTO_BACKUP_FLEX_HOURS = 1L`) para las frecuencias `DAILY` (`1d`), `WEEKLY` (`7d`), `BIWEEKLY` (`15d`) y `MONTHLY` (`30d`).
+     - Segunda guardia en `AutoBackupWorker.doWork()` (`runAutoBackupWork`) mediante `AutoBackupManager.shouldSkipDueToRecentBackup`: si `nowMillis - lastBackupAtMs < intervalMillis - 1h`, omite el respaldo sin generar archivo ni notificación y devuelve `Result.success()`.
+     - `PREF_AUTO_BACKUP_LAST_AT_MS` solo se actualiza en `Success` (con `.commit()`). En `tryWriteAndPruneInMediaStoreDownloads` se consulta `IS_PENDING = 0` filtrando en Kotlin con `isAutoBackupFileName`, ordenando por `maxOf(DATE_MODIFIED, DATE_ADDED)` + `DISPLAY_NAME` y registrando en `AppLogger` cualquier excepción o `0` al depurar >5 archivos (nota: Android `MediaStore` solo permite borrar archivos creados por la misma instalación/UID; archivos de instalaciones previas desinstaladas requieren borrado manual del usuario).
+
+2. **Bug 2 — Notificación de acceso rápido desaparece en segundo plano (MIUI/HyperOS):**
+   - **Causa raíz:** `QuickAddNotificationManager` publicaba la notificación `9901` directamente con `NotificationManager.notify` sin un `ForegroundService` activo.
+   - **Solución:**
+     - Nuevo `QuickAddForegroundService` (`START_STICKY`, `foregroundServiceType="specialUse"`), que en `onStartCommand` llama de inmediato `startForegroundCompat(9901, buildLightForegroundNotification)` antes de construir la notificación completa con saldo y acciones (`RemoteInput` / acceso flotante), y se detiene limpiamente con `stopForegroundCompat() + stopSelf()` cuando se desactiva.
+     - Declarados `<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />`, `FOREGROUND_SERVICE_SPECIAL_USE` y `<property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" ... />` en `AndroidManifest.xml`.
+     - `QuickAddNotificationManager` coordina el inicio del servicio en `setEnabled(true)` y `refreshIfEnabled(allowStartService = true)` (protegido ante restricciones de segundo plano en Android 12+), y `FlujoQuickWidgetProvider` pasa `allowStartService = false` para no disparar arranques en segundo plano desde `onUpdate`.
+   - **Nota operativa para teléfonos Xiaomi / POCO (MIUI / HyperOS):** Para evitar que el optimizador de batería del fabricante mate procesos en segundo plano al deslizar la app, recomienda al usuario activar **Ajustes → Aplicaciones → FlujoControl Pro → Batería → Sin restricciones** (y **Inicio automático** si aplica).
+
+3. **Bug 3 — Fechas con calendario en Preventas/Deseos + Auditoría completa del repositorio:**
+   - **Preventas y deseos (`WishlistScreen.kt`):** Reemplazados `Fecha reserva (YYYY-MM-DD)` y `Fecha salida (YYYY-MM-DD)` por `FlujoDatePickerField` (solo lectura, abre `DatePickerDialog` M3 sin mostrar teclado; `preorderDate` inicia con hoy y `releaseDate` permite vacío / botón `"Limpiar fecha"` / `"Sin fecha"`).
+   - **Auditoría completa de `OutlinedTextField` de fechas en `app/src/main/java/com/example/ui/`:**
+     - `Dialogs.kt` (`AccountFormDialog`, `type == CREDIT`): convertido `credit_end_date_input` a `FlujoDatePickerField(..., allowClear = true)`.
+     - `Dialogs.kt` (`AccountFormDialog`, `type == LOAN || DEPARTMENTAL_CREDIT`): convertido `account_end_date_input` a `FlujoDatePickerField(..., allowClear = true)`.
+     - `Dialogs.kt` (`PayCardDialog`): convertido `pay_card_date_input` a `FlujoDatePickerField`.
+     - `Dialogs.kt` (`GoalFormDialog`): convertido `goal_deadline_input` a `FlujoDatePickerField` (eliminado el campo editable y su diálogo duplicado).
+     - Ya usaban `FlujoDatePickerField`: `ObligationFormDialog` (`Fecha del primer pago`, `Fecha de vencimiento`) y `MovementFormDialog` (`Fecha`). **Resultado:** 0 campos `OutlinedTextField` editables para fechas en toda la app.
+
+4. **Bug 4 — Exportar a Excel en APK release (`NoClassDefFoundError` / R8 / POI `5.2.5`):**
+   - **Dependencias (`libs.versions.toml` + `app/build.gradle.kts`):** Alineadas a `poi-ooxml = "5.2.5"`, `xmlbeans = "5.1.1"` y `stax:stax-api:1.0.1` (`javax.xml.stream.XMLEventFactory`).
+   - **Compatibilidad D8 (`minSdk = 26`):** `poi:5.2.5` (`CleanerUtil`) y `log4j-api:2.21.1` (`ServiceLoaderUtil`) utilizan `MethodHandle.invoke`, que D8 exige compilar con `--min-api 26` (Android 8.0+); se actualizó `minSdk` de `24` a `26` en `app/build.gradle.kts` para que tanto debug (`mergeExtDexDebug`) como release (`minifyReleaseWithR8`) compilen sin errores.
+   - **ProGuard / R8 (`app/proguard-rules.pro`):** Añadidos `-keep class org.apache.poi.** { *; }`, `-keep class javax.xml.stream.** { *; }`, `-keep class org.apache.xmlbeans.** { *; }` y `-dontwarn com.microsoft.schemas.office.visio.**` (junto con `spreadsheetml` y `XmlObject`).
+   - **Diagnóstico (`MainViewModel.kt`):** `exportWishlistExcelAsync` ahora muestra en `AppLogger`, `SecurityAuditLogger` y el Toast clase + mensaje exacto de la excepción (`${e.javaClass.simpleName}: ${e.message}`).
+
+### 14.2 Lista completa de archivos modificados / agregados
+
+- `gradle/libs.versions.toml`
+- `app/build.gradle.kts`
+- `app/proguard-rules.pro`
+- `app/src/main/AndroidManifest.xml`
+- `app/src/main/java/com/example/AutoBackupManager.kt`
+- `app/src/main/java/com/example/AutoBackupWorker.kt`
+- `app/src/main/java/com/example/QuickAddForegroundService.kt` *(nuevo)*
+- `app/src/main/java/com/example/QuickAddNotificationManager.kt`
+- `app/src/main/java/com/example/widget/FlujoQuickWidgetProvider.kt`
+- `app/src/main/java/com/example/ui/components/Dialogs.kt`
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`
+- `app/src/main/java/com/example/domain/WishlistExcelExporter.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt`
+- `app/src/test/java/com/example/PhaseCorreccionBugs629Test.kt` *(nuevo)*
+- `app/src/test/java/com/example/PhaseCorreccionBugs629TestUi.kt` *(nuevo)*
+- `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md`
+
+### 14.3 Verificación acotada y compilación debug + release R8
+
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Minificación release R8 (`gradle :app:minifyReleaseWithR8 --console=plain`):** `BUILD SUCCESSFUL in 3m 10s`.
+- **Pruebas acotadas ejecutadas (`gradle :app:testDebugUnitTest --tests "*PhaseCorreccionBugs629Test*" --console=plain`):**
+
+```text
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 49s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML:**
+  - `TEST-com.example.PhaseCorreccionBugs629Test.xml`: **`2` tests (`0` failures, `0` errors, `0` skipped, `0.906s`)**
+    - `bug1_01_frequencyMappingAndIntervalGuard_enforceExactCooldowns` (`0.005s`)
+    - `bug4_01_excelExport_poi525WithXmlBeans511AndStax_writesValidXlsxAndTotals` (`0.9s`)
+  - `TEST-com.example.PhaseCorreccionBugs629TestUi.xml`: **`6` tests (`0` failures, `0` errors, `0` skipped, `14.312s`)**
+    - `bug1_02_syncKeepPolicy_workerIntervalGuard_andRetentionPruningAndFailurePreservesTimestamp` (`8.552s`)
+    - `bug2_01_quickAddForegroundService_manifestDeclarationAndLifecycle` (`0.254s`)
+    - `bug3_01_wishlistAndAuditedDialogs_useReadOnlyCalendarPickersAndSaveIsoDates` (`1.172s`)
+    - `bug3_02_auditedDialogs_payCreditCardGoalAndAccountUseDatePickerFields` (`0.404s`)
+    - `bug3_03_goalAndAccountDialogs_useDatePickerFields` (`0.321s`)
+    - `bug3_04_accountFormDialog_creditEndDateUsesDatePickerField` (`3.167s`)
+
+### 14.4 Qué debe probar el usuario en el teléfono
+
+1. **Respaldo automático al abrir la app:** Configura frecuencia `Semanal`, cierra por completo la app y ábrela 2-3 veces seguidas; NO debe aparecer la notificación ni crearse nuevos archivos JSON en `Descargas/FlujoControl`.
+2. **Notificación permanente de acceso rápido:** Actívala en Ajustes, cierra la app desde recientes y bloquea/desbloquea la pantalla; la barra debe mantenerse activa como servicio en primer plano. En Xiaomi/POCO configura además **Batería → Sin restricciones** si el sistema sigue restringiéndola en reposo.
+3. **Calendarios sin teclado:** Abre **Añadir preventa / deseo** (`Fecha de reserva` y `Fecha de salida`, probando limpiar la fecha de salida), **Editar cuenta crédito/préstamo** (`Posible fecha del fin del crédito`), **Pagar tarjeta** (`Fecha de pago`) y **Nueva meta** (`Fecha meta`); todos deben abrir el calendario Material 3 sin teclado.
+4. **Exportar a Excel en APK release:** Toca **Exportar a Excel** en Preventas y deseos, guarda el `.xlsx` y ábrelo en Excel o Google Sheets comprobando las 2 hojas y totales.
+
+---
+
+## 15. Corrección Widget de Movimiento Rápido (`v6.2.10` / `versionCode 20`, BD `v8`) — `LeftCompositionCancellationException` al guardar
+
+### 15.1 Causa raíz doble identificada y corrección exacta
+
+- **Causa raíz en el código:**
+  1. `MovementFormDialog` (`Dialogs.kt`) llamaba de forma síncrona a `onDismiss()` inmediatamente después de invocar `onSaveMovement(...)`. En `QuickMovementWidgetActivity`, donde `onDismiss = { finish() }`, pulsar **"Guardar movimiento"** cerraba la `Activity` de inmediato antes de que terminara la inserción en SQLCipher/Room en `Dispatchers.IO`.
+  2. `QuickMovementWidgetActivity` lanzaba la corrutina de guardado sobre `rememberCoroutineScope()` (ligado a la composición Compose), por lo que al comenzar a desmontarse la composición por `finish()`, cierre o toque fuera, la corrutina se cancelaba en vuelo generando `[ERROR] [QuickWidgetActivity] Error inesperado al guardar movimiento rápido | LeftCompositionCancellationException: The coroutine scope left the composition`.
+- **Solución aplicada (`6.2.10` / `versionCode 20`, BD `v8` intacta):**
+  1. **`QuickMovementWidgetActivity.kt`:**
+     - Eliminado `rememberCoroutineScope()`; el guardado se lanza ahora sobre `this@QuickMovementWidgetActivity.lifecycleScope.launch`.
+     - Extraída la función `internal suspend fun saveQuickMovementFromWidget(...) : QuickSaveResult` ejecutando `dao.addMovementTransaction(mov, allowOverdraft)` y el refresco de widgets/notificación dentro de `withContext(Dispatchers.IO + NonCancellable)` para que la transacción nunca pueda quedar abortada a mitad.
+     - Agregado estado `isSaving` (`LaunchedEffect(isSaving) { setFinishOnTouchOutside(!isSaving) }`, `BackHandler(enabled = isSaving) {}`, bloqueo en `outerTapDismissEnabled`, `onDismiss = { if (!isSaving) finish() }`); tras finalizar la transacción en `Dispatchers.Main` se limpia `isSaving = false`, se muestra el `Toast` y se invoca `finish()` únicamente cuando el resultado fue `QuickSaveResult.Success` (en errores de validación contable o inesperados se muestra `Toast` sin cerrar el diálogo).
+  2. **`Dialogs.kt` (`MovementFormDialog`) y `FlujoAmoledCard.kt` (`FlujoSafeModalDialog`):**
+     - Añadidos parámetros opcionales `dismissEnabled: Boolean = true` en `FlujoSafeModalDialog` (controlando `DialogProperties(dismissOnBackPress = dismissEnabled, dismissOnClickOutside = dismissEnabled)`, toque en el fondo y botón `Cerrar`) y `isSaving: Boolean = false, dismissOnSave: Boolean = true` en `MovementFormDialog` (`dismissOnSave = false` en el widget).
+     - Mientras `isSaving == true`, el botón primario muestra **`"Guardando..."`** y se deshabilitan Guardar, Cancelar, Eliminar y el cierre del modal.
+  3. **`app/build.gradle.kts`:** Subido a **`versionCode = 20`** y **`versionName = "6.2.10"`** (`FlujoControlDatabase.CURRENT_VERSION == 8` intacto).
+
+### 15.2 Lista de archivos modificados / agregados
+
+- `app/build.gradle.kts` (`versionCode = 20`, `versionName = "6.2.10"`)
+- `app/src/main/java/com/example/widget/QuickMovementWidgetActivity.kt`
+- `app/src/main/java/com/example/ui/components/Dialogs.kt`
+- `app/src/main/java/com/example/ui/components/FlujoAmoledCard.kt`
+- `app/src/test/java/com/example/PhaseCorreccionWidget630Test.kt` *(nuevo)*
+- `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md`
+
+### 15.3 Verificación acotada y compilación debug + release R8
+
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Minificación release R8 (`gradle :app:minifyReleaseWithR8 --console=plain`):** `BUILD SUCCESSFUL in 4m 51s`.
+- **Pruebas acotadas ejecutadas (`./gradlew :app:testDebugUnitTest --tests "*PhaseCorreccionWidget630Test*" --console=plain`):**
+
+```text
+Reusing configuration cache.
+> Task :app:kspDebugKotlin
+> Task :app:compileDebugKotlin
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 2m 4s
+32 actionable tasks: 8 executed, 24 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`TEST-com.example.PhaseCorreccionWidget630Test.xml`):** **`5` tests (`0` failures, `0` errors, `0` skipped, `11.882s`)**:
+  - `widget_01_cancelledCallerScope_stillPersistsMovementInRoomAndReturnsSuccess` (`0.114s`)
+  - `widget_02_invalidInputs_doNotSaveToDbAndReturnInvalidInput` (`3.386s`)
+  - `widget_03_isSavingUiState_showsGuardandoBlocksDismissAndHonorsDismissOnSaveFalse` (`7.77s`)
+  - `widget_04_versionMetadataAndDbVersionRemainCompliant` (`0.073s`)
+  - `widget_05_accountingValidationError_returnsValidationErrorWithoutThrowing` (`0.125s`)
+
+### 15.4 Qué debe probar el usuario en el teléfono
+
+1. **Guardar varios movimientos seguidos desde el widget:** Abre el widget de registro rápido varias veces (ingresos y gastos), pulsa **Guardar movimiento**, espera el mensaje `"Movimiento guardado en FlujoControl Pro"` y comprueba en la pestaña **Movimientos** que todos quedaron guardados sin pérdidas.
+2. **Toque fuera o botón Atrás mientras guarda:** Introduce un movimiento desde el widget, pulsa **Guardar movimiento** y enseguida toca fuera del cuadro o presiona el botón **Atrás**; mientras dice `"Guardando..."` no debe cerrarse ni cancelarse el guardado.
+3. **Validación sin cierre:** Si intentas registrar un gasto mayor al saldo disponible (sin sobregiro), debe mostrar el aviso y mantener abierto el diálogo para corregir el monto.
+
+
+

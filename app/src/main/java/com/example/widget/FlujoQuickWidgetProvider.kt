@@ -178,7 +178,7 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
     fun refreshAllWidgets(context: Context, refreshNotification: Boolean = true) {
       val appContext = context.applicationContext
       if (refreshNotification) {
-        QuickAddNotificationManager.refreshIfEnabled(appContext)
+        QuickAddNotificationManager.refreshIfEnabled(appContext, allowStartService = false)
       }
       val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
       scope.launch {

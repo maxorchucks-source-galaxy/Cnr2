@@ -14,7 +14,10 @@
 # Tink / AndroidX Security annotations de compile-time
 -dontwarn com.google.errorprone.annotations.**
 
-# Apache POI / XMLBeans (exportación .xlsx en Preventas y deseos)
+# Apache POI / XMLBeans / StAX (exportación .xlsx en Preventas y deseos)
+-keep class org.apache.poi.** { *; }
+-keep class javax.xml.stream.** { *; }
+-keep class org.apache.xmlbeans.** { *; }
 -keep class org.openxmlformats.schemas.spreadsheetml.** { *; }
 -keep class schemaorg_apache_xmlbeans.** { *; }
 -keepclassmembers class * extends org.apache.xmlbeans.XmlObject {
@@ -23,6 +26,7 @@
 -dontwarn org.openxmlformats.schemas.**
 -dontwarn org.apache.poi.**
 -dontwarn org.apache.xmlbeans.**
+-dontwarn org.apache.logging.log4j.**
 -dontwarn org.w3c.dom.**
 -dontwarn javax.xml.**
 -dontwarn java.awt.**
@@ -30,5 +34,8 @@
 -dontwarn javax.swing.**
 -dontwarn org.apache.commons.codec.**
 -dontwarn org.apache.commons.collections4.**
+-dontwarn com.graphbuilder.**
+-dontwarn com.zaxxer.sparsebits.**
+-dontwarn com.microsoft.schemas.office.visio.**
 
 

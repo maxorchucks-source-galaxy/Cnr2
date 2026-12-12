@@ -11,7 +11,6 @@ import org.apache.poi.ss.util.CellRangeAddress
 import org.apache.poi.xssf.usermodel.XSSFCellStyle
 import org.apache.poi.xssf.usermodel.XSSFColor
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
-import org.openxmlformats.schemas.spreadsheetml.x2006.main.CTColor
 
 /**
  * Ronda 4 (v6.2.8 / code 18):
@@ -48,9 +47,7 @@ object WishlistExcelExporter {
   }
 
   private fun xssfColorFromRgb(r: Int, g: Int, b: Int): XSSFColor {
-    val ctColor = CTColor.Factory.newInstance()
-    ctColor.rgb = byteArrayOf(r.toByte(), g.toByte(), b.toByte())
-    return XSSFColor(ctColor)
+    return XSSFColor(byteArrayOf(r.toByte(), g.toByte(), b.toByte()), null)
   }
 
   fun exportToBytes(

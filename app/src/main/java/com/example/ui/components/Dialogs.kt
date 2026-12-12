@@ -374,12 +374,12 @@ fun AccountFormDialog(
         modifier = Modifier.fillMaxWidth().testTag("credit_monthly_payment_input"),
         singleLine = true
       )
-      OutlinedTextField(
+      FlujoDatePickerField(
         value = endDate,
-        onValueChange = { endDate = it },
-        label = { Text("Posible fecha del fin del crédito (YYYY-MM-DD) (opcional)") },
-        modifier = Modifier.fillMaxWidth().testTag("credit_end_date_input"),
-        singleLine = true
+        label = "Posible fecha del fin del crédito (opcional)",
+        onDateSelectedIso = { endDate = it },
+        fieldTestTag = "credit_end_date_input",
+        allowClear = true
       )
     }
 
@@ -420,12 +420,12 @@ fun AccountFormDialog(
           singleLine = true
         )
       }
-      OutlinedTextField(
+      FlujoDatePickerField(
         value = endDate,
-        onValueChange = { endDate = it },
-        label = { Text("Posible fecha del fin del crédito (YYYY-MM-DD)") },
-        modifier = Modifier.fillMaxWidth().testTag("account_end_date_input"),
-        singleLine = true
+        label = "Posible fecha del fin del crédito (opcional)",
+        onDateSelectedIso = { endDate = it },
+        fieldTestTag = "account_end_date_input",
+        allowClear = true
       )
     }
 
@@ -1437,14 +1437,11 @@ fun PayCardDialog(
         onSelectKey = { selectedCategory = it }
       )
 
-      OutlinedTextField(
+      FlujoDatePickerField(
         value = date,
-        onValueChange = { date = it },
-        label = { Text("Fecha de pago (YYYY-MM-DD)") },
-        modifier = Modifier
-          .fillMaxWidth()
-          .testTag("pay_card_date_input"),
-        singleLine = true
+        label = "Fecha de pago (YYYY-MM-DD)",
+        onDateSelectedIso = { date = it },
+        fieldTestTag = "pay_card_date_input"
       )
     }
   }
@@ -2481,38 +2478,57 @@ fun FlujoDatePickerField(
   label: String,
   onDateSelectedIso: (String) -> Unit,
   modifier: Modifier = Modifier,
-  fieldTestTag: String? = null
+  fieldTestTag: String? = null,
+  allowClear: Boolean = false
 ) {
   var showDatePicker by remember { mutableStateOf(false) }
 
-  Box(modifier = modifier.fillMaxWidth()) {
-    OutlinedTextField(
-      value = value,
-      onValueChange = {},
-      readOnly = true,
-      label = { Text(label) },
-      trailingIcon = {
-        IconButton(
-          onClick = { showDatePicker = true },
-          modifier = Modifier
-            .size(48.dp)
-            .let { base ->
-              if (fieldTestTag != null) base.testTag("${fieldTestTag}_picker_btn") else base
-            }
-        ) {
-          Icon(Icons.Default.CalendarMonth, contentDescription = "Seleccionar fecha")
-        }
-      },
-      modifier = Modifier
-        .fillMaxWidth()
-        .let { base -> if (fieldTestTag != null) base.testTag(fieldTestTag) else base },
-      singleLine = true
-    )
-    Box(
-      modifier = Modifier
-        .matchParentSize()
-        .clickable(onClickLabel = "Seleccionar fecha") { showDatePicker = true }
-    )
+  Row(
+    modifier = modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(4.dp)
+  ) {
+    Box(modifier = Modifier.weight(1f)) {
+      OutlinedTextField(
+        value = value,
+        onValueChange = {},
+        readOnly = true,
+        label = { Text(label) },
+        trailingIcon = {
+          IconButton(
+            onClick = { showDatePicker = true },
+            modifier = Modifier
+              .size(48.dp)
+              .let { base ->
+                if (fieldTestTag != null) base.testTag("${fieldTestTag}_picker_btn") else base
+              }
+          ) {
+            Icon(Icons.Default.CalendarMonth, contentDescription = "Seleccionar fecha")
+          }
+        },
+        modifier = Modifier
+          .fillMaxWidth()
+          .let { base -> if (fieldTestTag != null) base.testTag(fieldTestTag) else base },
+        singleLine = true
+      )
+      Box(
+        modifier = Modifier
+          .matchParentSize()
+          .clickable(onClickLabel = "Seleccionar fecha") { showDatePicker = true }
+      )
+    }
+    if (allowClear && value.isNotBlank()) {
+      IconButton(
+        onClick = { onDateSelectedIso("") },
+        modifier = Modifier
+          .size(48.dp)
+          .let { base ->
+            if (fieldTestTag != null) base.testTag("${fieldTestTag}_clear_btn") else base
+          }
+      ) {
+        Icon(Icons.Default.Close, contentDescription = "Limpiar fecha")
+      }
+    }
   }
 
   if (showDatePicker) {
@@ -2537,8 +2553,21 @@ fun FlujoDatePickerField(
         }
       },
       dismissButton = {
-        TextButton(onClick = { showDatePicker = false }) {
-          Text("Cancelar")
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          if (allowClear && value.isNotBlank()) {
+            TextButton(
+              onClick = {
+                onDateSelectedIso("")
+                showDatePicker = false
+              },
+              modifier = Modifier.testTag("date_picker_clear_button")
+            ) {
+              Text("Sin fecha")
+            }
+          }
+          TextButton(onClick = { showDatePicker = false }) {
+            Text("Cancelar")
+          }
         }
       }
     ) {
@@ -2559,6 +2588,8 @@ fun MovementFormDialog(
   lastUsedAccountId: String? = null,
   onDeleteMovement: ((String) -> Unit)? = null,
   dimAmount: Float? = null,
+  isSaving: Boolean = false,
+  dismissOnSave: Boolean = true,
   onSaveMovement: (
     date: String,
     type: String,
@@ -2692,11 +2723,13 @@ fun MovementFormDialog(
     } else {
       "Vinculado con las categorías de tu cuenta y reflejado en Gráficos"
     },
-    onDismiss = onDismiss,
+    onDismiss = { if (!isSaving) onDismiss() },
     dimAmount = dimAmount,
+    dismissEnabled = !isSaving,
     footer = {
       if (isEditing && onDeleteMovement != null && initialMovement != null) {
         OutlinedButton(
+          enabled = !isSaving,
           onClick = {
             onDeleteMovement(initialMovement.id)
             onDismiss()
@@ -2711,10 +2744,14 @@ fun MovementFormDialog(
         }
         Spacer(modifier = Modifier.weight(1f))
       }
-      TextButton(onClick = onDismiss) { Text("Cancelar") }
+      TextButton(
+        onClick = { if (!isSaving) onDismiss() },
+        enabled = !isSaving,
+        modifier = Modifier.testTag("cancel_movement_button")
+      ) { Text("Cancelar") }
       Spacer(modifier = Modifier.width(8.dp))
       Button(
-        enabled = sourceAccounts.isNotEmpty() && (Money.parseDecimalInput(amount) ?: 0.0) > 0.0 &&
+        enabled = !isSaving && sourceAccounts.isNotEmpty() && (Money.parseDecimalInput(amount) ?: 0.0) > 0.0 &&
           (type !in listOf("TRANSFER", "CREDIT_PAYMENT") || toAccountId.isNotBlank()),
         colors = ButtonDefaults.buttonColors(
           containerColor = if (type == "INCOME") EmeraldAccent else BluePrimaryDark,
@@ -2722,7 +2759,7 @@ fun MovementFormDialog(
         ),
         onClick = {
           val amt = Money.parseDecimalInput(amount) ?: 0.0
-          if (amt > 0.0 && accountId.isNotBlank()) {
+          if (!isSaving && amt > 0.0 && accountId.isNotBlank()) {
             val destAcc = destCandidates.find { it.id == toAccountId }
             val resolvedCat = category.trim().ifBlank { "Sin categoría" }
             onSaveMovement(
@@ -2736,12 +2773,21 @@ fun MovementFormDialog(
               },
               resolvedCat
             )
-            onDismiss()
+            if (dismissOnSave) {
+              onDismiss()
+            }
           }
         },
         modifier = Modifier.testTag("save_movement_button")
       ) {
-        Text(if (isEditing) "Guardar cambios" else "Guardar movimiento", fontWeight = FontWeight.Bold)
+        Text(
+          text = when {
+            isSaving -> "Guardando..."
+            isEditing -> "Guardar cambios"
+            else -> "Guardar movimiento"
+          },
+          fontWeight = FontWeight.Bold
+        )
       }
     }
   ) {
@@ -2864,7 +2910,6 @@ fun GoalFormDialog(
   var target by remember { mutableStateOf(initialGoal?.target?.toString() ?: "20000") }
   var saved by remember { mutableStateOf(initialGoal?.saved?.toString() ?: "0") }
   var deadline by remember { mutableStateOf(initialGoal?.deadline ?: "2026-12-31") }
-  var showDeadlinePicker by remember { mutableStateOf(false) }
 
   val activeLiquidAccounts = remember(liquidAccounts) {
     liquidAccounts.filter { it.status != "CANCELLED" && it.canBeUsedForIncome }
@@ -2972,44 +3017,12 @@ fun GoalFormDialog(
         )
       }
     }
-    OutlinedTextField(
+    FlujoDatePickerField(
       value = deadline,
-      onValueChange = { deadline = it },
-      label = { Text("Fecha meta (YYYY-MM-DD)") },
-      trailingIcon = {
-        IconButton(onClick = { showDeadlinePicker = true }) {
-          Icon(Icons.Default.CalendarMonth, contentDescription = "Seleccionar fecha")
-        }
-      },
-      modifier = Modifier.fillMaxWidth().testTag("goal_deadline_input"),
-      singleLine = true
+      label = "Fecha meta (YYYY-MM-DD)",
+      onDateSelectedIso = { deadline = it },
+      fieldTestTag = "goal_deadline_input"
     )
-  }
-
-  if (showDeadlinePicker) {
-    val pickerState = rememberDatePickerState(initialSelectedDateMillis = System.currentTimeMillis())
-    DatePickerDialog(
-      onDismissRequest = { showDeadlinePicker = false },
-      confirmButton = {
-        Button(
-          onClick = {
-            pickerState.selectedDateMillis?.let { millis ->
-              deadline = FinancialEngine.epochMillisFromDatePickerToIso(millis)
-            }
-            showDeadlinePicker = false
-          }
-        ) {
-          Text("Seleccionar")
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { showDeadlinePicker = false }) {
-          Text("Cancelar")
-        }
-      }
-    ) {
-      DatePicker(state = pickerState)
-    }
   }
 }
 

@@ -50,7 +50,9 @@ data class QuickAddDefaults(
  *     apuntando a `NotificationActionReceiver` para registrar el movimiento sin salir de la barra de notificaciones.
  *   - En Transferir sin par predeterminado válido (`origen == destino` o sin configurar), abre el formulario flotante en lugar de inventar cuentas.
  *   - Cuando el bloqueo biométrico está activo, NO adjunta `RemoteInput` y todas las acciones abren `QuickMovementWidgetActivity` protegido con biometría.
- * - Restricciones de batería: NO crea ni usa ForegroundService, timers, `PeriodicWorkRequest` ni `WakeLock`.
+ * - Ciclo de vida persistente (v6.2.9 / Bug 2): delega la propiedad de `QUICK_ADD_NOTIFICATION_ID` a
+ *   `QuickAddForegroundService` (`foregroundServiceType="specialUse"`, `START_STICKY`) para sobrevivir
+ *   en segundo plano en MIUI/HyperOS y Android recientes sin crear WakeLocks ni trabajo periódico.
  */
 object QuickAddNotificationManager {
 
@@ -238,19 +240,69 @@ object QuickAddNotificationManager {
     }
   }
 
+  fun ensureChannelExists(context: Context): Boolean {
+    val appContext = context.applicationContext
+    val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val existing = manager.getNotificationChannel(CHANNEL_ID)
+      if (existing == null) {
+        val channel = NotificationChannel(
+          CHANNEL_ID,
+          "Acceso rápido de registro",
+          NotificationManager.IMPORTANCE_LOW
+        ).apply {
+          description = "Barra silenciosa con saldo, respuesta rápida en línea y formulario flotante"
+          setSound(null, null)
+          enableVibration(false)
+          setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+      } else if (existing.importance == NotificationManager.IMPORTANCE_NONE) {
+        return false
+      }
+    }
+    return true
+  }
+
+  fun buildLightForegroundNotification(context: Context): Notification {
+    val appContext = context.applicationContext
+    val openAppIntent = Intent(appContext, MainActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    val openAppPi = PendingIntent.getActivity(
+      appContext,
+      REQ_OPEN_APP,
+      openAppIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+    return NotificationCompat.Builder(appContext, CHANNEL_ID)
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle("FlujoControl Pro • Acceso rápido")
+      .setContentText("Acceso rápido activo")
+      .setOngoing(true)
+      .setOnlyAlertOnce(true)
+      .setSilent(true)
+      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setCategory(NotificationCompat.CATEGORY_STATUS)
+      .setContentIntent(openAppPi)
+      .build()
+  }
+
   fun setEnabled(context: Context, enabled: Boolean, showBlockedToast: Boolean = true): Boolean {
     val appContext = context.applicationContext
     appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putBoolean(PREF_QUICK_ADD_NOTIFICATION_ENABLED, enabled)
-      .apply()
+      .commit()
     if (enabled) {
       val blockedReason = diagnoseUnavailableReason(appContext)
       if (blockedReason != null) {
         reportBlockedAndNotifyUser(appContext, blockedReason, showToastToUser = showBlockedToast)
+        QuickAddForegroundService.stop(appContext)
         return false
       }
       lastBlockedReasonForTests = null
+      QuickAddForegroundService.startOrRefresh(appContext)
       pendingPublishJob?.cancel()
       val seq = publishSeq.incrementAndGet()
       pendingPublishJob = ioScope.launch { buildAndPublishWithSeq(appContext, statusFeedback = null, expectedSeq = seq) }
@@ -259,16 +311,18 @@ object QuickAddNotificationManager {
       lastBlockedReasonForTests = null
       pendingPublishJob?.cancel()
       publishSeq.incrementAndGet()
+      QuickAddForegroundService.stop(appContext)
       cancelNotification(appContext)
       return true
     }
   }
 
-  fun refreshIfEnabled(context: Context) {
+  fun refreshIfEnabled(context: Context, allowStartService: Boolean = true) {
     val appContext = context.applicationContext
     if (!isEnabled(appContext)) {
       pendingPublishJob?.cancel()
       publishSeq.incrementAndGet()
+      QuickAddForegroundService.stop(appContext)
       cancelNotification(appContext)
       return
     }
@@ -276,6 +330,9 @@ object QuickAddNotificationManager {
     if (blockedReason != null) {
       reportBlockedAndNotifyUser(appContext, blockedReason, showToastToUser = false)
       return
+    }
+    if (allowStartService) {
+      QuickAddForegroundService.startOrRefresh(appContext)
     }
     pendingPublishJob?.cancel()
     val seq = publishSeq.incrementAndGet()
@@ -359,26 +416,11 @@ object QuickAddNotificationManager {
     }
 
     val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val existing = manager.getNotificationChannel(CHANNEL_ID)
-      if (existing == null) {
-        val channel = NotificationChannel(
-          CHANNEL_ID,
-          "Acceso rápido de registro",
-          NotificationManager.IMPORTANCE_LOW
-        ).apply {
-          description = "Barra silenciosa con saldo, respuesta rápida en línea y formulario flotante"
-          setSound(null, null)
-          enableVibration(false)
-          setShowBadge(false)
-        }
-        manager.createNotificationChannel(channel)
-      } else if (existing.importance == NotificationManager.IMPORTANCE_NONE) {
-        val channelBlockedMsg =
-          "El canal de notificación 'Acceso rápido de registro' está desactivado en los ajustes del sistema."
-        reportBlockedAndNotifyUser(appContext, channelBlockedMsg, showToastToUser = false)
-        return null
-      }
+    if (!ensureChannelExists(appContext)) {
+      val channelBlockedMsg =
+        "El canal de notificación 'Acceso rápido de registro' está desactivado en los ajustes del sistema."
+      reportBlockedAndNotifyUser(appContext, channelBlockedMsg, showToastToUser = false)
+      return null
     }
 
     val biometricEnabled = try {

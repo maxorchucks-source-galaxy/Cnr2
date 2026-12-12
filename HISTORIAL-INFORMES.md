@@ -985,3 +985,21 @@ Configuration cache entry reused.
 - **Resumen:** Reemplazo del botón simple de agregar por un `ExtendedFloatingActionButton` abajo a la derecha con color de acento (`primary` / `onPrimary`), ícono `+` y etiqueta dinámica `"Añadir preventa"` / `"Añadir deseo"`; botón `"Exportar a Excel"` conectado vía SAF (`CreateDocument` con tipo `.xlsx`, `preventas_y_deseos_YYYY-MM-DD.xlsx`) y nuevo `WishlistExcelExporter` con Apache POI (`poi-ooxml:3.17` + `xmlbeans:3.1.0` compatible con `minSdk = 24` y R8 release) generando hojas `"Preventas"` y `"Deseos"` con título/fecha, encabezados en negrita con fondo de color, filas alternadas, anchos automáticos, nota `"Sin registros"` en listas vacías y fila final de totales.
 - **Verificación acotada (`PhaseRonda629Ronda4Test` + `PhaseRonda629Ronda4TestUi`):** **`3` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas)** + `compile_applet` exitoso + `minifyReleaseWithR8` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §13.
 
+---
+
+## 15. Corrección de bugs (`v6.2.9` / `code 19`) — Respaldo automático, FGS acceso rápido, calendarios globales y Excel release (`poi-ooxml 5.2.5`)
+
+- **Versión:** `versionCode = 19`, `versionName = "6.2.9"` (`CURRENT_VERSION = 8` sin migración de BD ni cambios de respaldo `BackupBundleV3`; `minSdk = 26` por requisito D8 de `MethodHandle.invoke` en `poi:5.2.5` y `log4j-api:2.21.1`).
+- **Resumen:** Política `KEEP` al sincronizar respaldo automático + `flex = 1h` + guardia de intervalo en `AutoBackupWorker` + preservación de `lastBackupAtMs` solo en éxito y trazabilidad en depuración MediaStore; `QuickAddForegroundService` (`specialUse`, `START_STICKY`) propietario de la notificación `9901` para evitar cierres de MIUI/HyperOS (con recomendación de batería `"Sin restricciones"` en Xiaomi/POCO); auditoría y reemplazo completo de todos los `OutlinedTextField` de fechas (`WishlistScreen`, `AccountFormDialog`, `PayCardDialog`, `GoalFormDialog`) por `FlujoDatePickerField` (`allowClear = true` en fechas opcionales); y exportación `.xlsx` release corregida con `poi-ooxml:5.2.5`, `xmlbeans:5.1.1`, `stax-api:1.0.1` y reglas `-keep` R8 para `org.apache.poi.**` y `javax.xml.stream.**`.
+- **Verificación acotada (`PhaseCorreccionBugs629Test` + `PhaseCorreccionBugs629TestUi`):** **`8` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas)** + `compile_applet` exitoso + `minifyReleaseWithR8` exitoso. Ver detalle completo, archivos tocados y checklist manual en `INFORME-CORRECCIONES.md` §14.
+
+---
+
+## 16. Corrección Widget de Movimiento Rápido (`v6.2.10` / `code 20`) — Fin de `LeftCompositionCancellationException`
+
+- **Versión:** `versionCode = 20`, `versionName = "6.2.10"` (`CURRENT_VERSION = 8` sin migración de BD ni cambios de respaldo).
+- **Resumen:** Reemplazado `rememberCoroutineScope()` por `lifecycleScope` en `QuickMovementWidgetActivity`, encapsulada la transacción en `saveQuickMovementFromWidget` con `withContext(Dispatchers.IO + NonCancellable)`, añadido `isSaving` / `dismissOnSave = false` en `MovementFormDialog` (`"Guardando..."`, cierre bloqueado mediante `dismissEnabled` en `FlujoSafeModalDialog`, `BackHandler` y `setFinishOnTouchOutside`), cerrando la `Activity` únicamente tras confirmar el guardado exitoso en Room y actualizar widgets/notificación.
+- **Verificación acotada (`PhaseCorreccionWidget630Test`):** **`5` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `11.882s`)** + `compile_applet` exitoso + `minifyReleaseWithR8` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §15.
+
+
+

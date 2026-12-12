@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.biometric.BiometricManager
@@ -34,7 +35,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,10 +46,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
 import com.example.MainActivity
 import com.example.data.local.AccountCategoryEntity
 import com.example.data.local.AccountEntity
 import com.example.data.local.AccountingValidationException
+import com.example.data.local.FlujoControlDao
 import com.example.data.local.FlujoControlDatabase
 import com.example.data.local.MovementEntity
 import com.example.data.security.AiCredentialsRepository
@@ -61,6 +63,7 @@ import com.example.domain.MovementType
 import com.example.ui.components.MovementFormDialog
 import com.example.ui.theme.MyApplicationTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -111,9 +114,14 @@ class QuickMovementWidgetActivity : FragmentActivity() {
       var accounts by remember { mutableStateOf<List<AccountEntity>>(emptyList()) }
       var categories by remember { mutableStateOf<List<AccountCategoryEntity>>(emptyList()) }
       var isLoadingDb by remember { mutableStateOf(true) }
-      val scope = rememberCoroutineScope()
+      var isSaving by remember { mutableStateOf(false) }
       var isUnlocked by remember { mutableStateOf(!biometricEnabled) }
       var cancelCount by remember { mutableIntStateOf(0) }
+
+      LaunchedEffect(isSaving) {
+        setFinishOnTouchOutside(!isSaving)
+      }
+      BackHandler(enabled = isSaving) {}
 
       LaunchedEffect(dao) {
         if (dao != null) {
@@ -168,7 +176,7 @@ class QuickMovementWidgetActivity : FragmentActivity() {
       }
 
       MyApplicationTheme(darkTheme = true) {
-        val outerTapDismissEnabled = isUnlocked && (dao == null || accounts.isEmpty())
+        val outerTapDismissEnabled = !isSaving && isUnlocked && (dao == null || accounts.isEmpty())
         Box(
           modifier = Modifier
             .fillMaxSize()
@@ -300,8 +308,11 @@ class QuickMovementWidgetActivity : FragmentActivity() {
                 accountCategories = categories,
                 initialType = initialType,
                 dimAmount = 0f,
-                onDismiss = { finish() },
+                isSaving = isSaving,
+                dismissOnSave = false,
+                onDismiss = { if (!isSaving) finish() },
                 onSaveMovement = { date, type, amount, accountId, toAccountId, title, category ->
+                  if (isSaving) return@MovementFormDialog
                   val validType = MovementType.fromRaw(type)
                   if (validType == null ||
                     !FinancialValidation.isValidIsoDate(date) ||
@@ -316,28 +327,23 @@ class QuickMovementWidgetActivity : FragmentActivity() {
                     return@MovementFormDialog
                   }
 
-                  scope.launch(Dispatchers.IO) {
-                    try {
-                      val allowOverdraft = prefs.getBoolean("allow_overdraft", false)
-                      val mov = MovementEntity(
-                        id = FinancialEngine.uid(),
-                        date = date.ifBlank { FinancialEngine.todayISO() },
-                        type = validType.name,
-                        amount = amount,
-                        accountId = accountId,
-                        toAccountId = toAccountId?.takeIf { it.isNotBlank() },
-                        title = FinancialValidation.sanitizeText(title, 120)
-                          .ifBlank { FinancialEngine.movementTypeLabel(validType.name) },
-                        category = FinancialValidation.sanitizeText(category, 60)
-                          .ifBlank { "Otros gastos" }
-                      )
-                      dao.addMovementTransaction(mov, allowOverdraft = allowOverdraft)
-                      FlujoQuickWidgetProvider.refreshAllWidgets(applicationContext)
-                      if (com.example.QuickAddNotificationManager.isEnabled(applicationContext)) {
-                        com.example.QuickAddNotificationManager.buildAndPublish(applicationContext)
-                      }
-
-                      withContext(Dispatchers.Main) {
+                  isSaving = true
+                  this@QuickMovementWidgetActivity.lifecycleScope.launch {
+                    val result = saveQuickMovementFromWidget(
+                      appContext = applicationContext,
+                      dao = dao,
+                      allowOverdraft = prefs.getBoolean("allow_overdraft", false),
+                      date = date,
+                      type = type,
+                      amount = amount,
+                      accountId = accountId,
+                      toAccountId = toAccountId,
+                      title = title,
+                      category = category
+                    )
+                    isSaving = false
+                    when (result) {
+                      is QuickSaveResult.Success -> {
                         Toast.makeText(
                           applicationContext,
                           "Movimiento guardado en FlujoControl Pro",
@@ -345,21 +351,24 @@ class QuickMovementWidgetActivity : FragmentActivity() {
                         ).show()
                         finish()
                       }
-                    } catch (e: AccountingValidationException) {
-                      AppLogger.w("QuickWidgetActivity", "Validación contable al guardar desde widget", e)
-                      withContext(Dispatchers.Main) {
+                      is QuickSaveResult.InvalidInput -> {
                         Toast.makeText(
                           applicationContext,
-                          e.message ?: "No se pudo registrar el movimiento por validación contable.",
+                          result.message,
+                          Toast.LENGTH_SHORT
+                        ).show()
+                      }
+                      is QuickSaveResult.ValidationError -> {
+                        Toast.makeText(
+                          applicationContext,
+                          result.message,
                           Toast.LENGTH_LONG
                         ).show()
                       }
-                    } catch (e: Exception) {
-                      AppLogger.e("QuickWidgetActivity", "Error inesperado al guardar movimiento rápido", e)
-                      withContext(Dispatchers.Main) {
+                      is QuickSaveResult.UnexpectedError -> {
                         Toast.makeText(
                           applicationContext,
-                          e.message ?: "Error al guardar el movimiento.",
+                          result.message,
                           Toast.LENGTH_LONG
                         ).show()
                       }
@@ -369,6 +378,80 @@ class QuickMovementWidgetActivity : FragmentActivity() {
               )
             }
           }
+        }
+      }
+    }
+  }
+
+  internal sealed class QuickSaveResult {
+    data object Success : QuickSaveResult()
+    data class InvalidInput(val message: String) : QuickSaveResult()
+    data class ValidationError(val message: String) : QuickSaveResult()
+    data class UnexpectedError(val message: String, val error: Throwable) : QuickSaveResult()
+  }
+
+  companion object {
+    internal suspend fun saveQuickMovementFromWidget(
+      appContext: Context,
+      dao: FlujoControlDao,
+      allowOverdraft: Boolean,
+      date: String,
+      type: String,
+      amount: Double,
+      accountId: String,
+      toAccountId: String?,
+      title: String,
+      category: String,
+      onBeforeTransactionForTest: (suspend () -> Unit)? = null,
+      refreshAfterSave: suspend (Context) -> Unit = { ctx ->
+        FlujoQuickWidgetProvider.refreshAllWidgets(ctx)
+        if (com.example.QuickAddNotificationManager.isEnabled(ctx)) {
+          com.example.QuickAddNotificationManager.buildAndPublish(ctx)
+        }
+      }
+    ): QuickSaveResult {
+      val validType = MovementType.fromRaw(type)
+      if (validType == null ||
+        !FinancialValidation.isValidIsoDate(date) ||
+        !FinancialValidation.isValidAmount(amount, allowZero = false) ||
+        accountId.isBlank()
+      ) {
+        return QuickSaveResult.InvalidInput("Datos del movimiento inválidos")
+      }
+
+      return withContext(Dispatchers.IO + NonCancellable) {
+        try {
+          onBeforeTransactionForTest?.invoke()
+          val mov = MovementEntity(
+            id = FinancialEngine.uid(),
+            date = date.ifBlank { FinancialEngine.todayISO() },
+            type = validType.name,
+            amount = amount,
+            accountId = accountId,
+            toAccountId = toAccountId?.takeIf { it.isNotBlank() },
+            title = FinancialValidation.sanitizeText(title, 120)
+              .ifBlank { FinancialEngine.movementTypeLabel(validType.name) },
+            category = FinancialValidation.sanitizeText(category, 60)
+              .ifBlank { "Otros gastos" }
+          )
+          dao.addMovementTransaction(mov, allowOverdraft = allowOverdraft)
+          runCatching {
+            refreshAfterSave(appContext)
+          }.onFailure { err ->
+            AppLogger.w("QuickWidgetActivity", "Error al refrescar widgets/notificación tras guardar", err)
+          }
+          QuickSaveResult.Success
+        } catch (e: AccountingValidationException) {
+          AppLogger.w("QuickWidgetActivity", "Validación contable al guardar desde widget", e)
+          QuickSaveResult.ValidationError(
+            e.message ?: "No se pudo registrar el movimiento por validación contable."
+          )
+        } catch (e: Exception) {
+          AppLogger.e("QuickWidgetActivity", "Error inesperado al guardar movimiento rápido", e)
+          QuickSaveResult.UnexpectedError(
+            e.message ?: "Error al guardar el movimiento.",
+            e
+          )
         }
       }
     }
