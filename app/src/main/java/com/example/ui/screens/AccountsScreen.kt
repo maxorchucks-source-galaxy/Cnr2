@@ -1135,7 +1135,9 @@ private fun LinkedObligationsBreakdownBox(
           HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
         }
         val isPaid = FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = account)
-        val nextDue = FinancialEngine.nextDueDate(ob)
+        val nextDue = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = account)
+        val daysLeft = FinancialEngine.daysUntil(nextDue)
+        val isOverdue = !isPaid && !ob.isCutoffNotice && daysLeft < 0
         val totalInst = ob.totalInstallments ?: 0
         val paidInst = max(0, ob.paidInstallments ?: 0)
 
@@ -1160,6 +1162,7 @@ private fun LinkedObligationsBreakdownBox(
                   color = when {
                     ob.isCutoffNotice -> AmberAccent.copy(alpha = 0.16f)
                     isPaid -> EmeraldAccent.copy(alpha = 0.16f)
+                    isOverdue -> RoseAccent.copy(alpha = 0.16f)
                     account.type == "CREDIT" && totalInst > 0 -> BluePrimaryDark.copy(alpha = 0.14f)
                     account.type == "CREDIT" -> AmberAccent.copy(alpha = 0.16f)
                     else -> AmberAccent.copy(alpha = 0.16f)
@@ -1182,6 +1185,7 @@ private fun LinkedObligationsBreakdownBox(
                       text = when {
                         ob.isCutoffNotice -> "Informativo"
                         isPaid -> "Cubierto"
+                        isOverdue -> "Atrasado"
                         account.type == "CREDIT" && totalInst > 0 -> "MSI informativo"
                         account.type == "CREDIT" -> "Recordatorio"
                         else -> "Pendiente"
@@ -1192,6 +1196,7 @@ private fun LinkedObligationsBreakdownBox(
                       softWrap = false,
                       color = when {
                         !ob.isCutoffNotice && isPaid -> EmeraldAccent
+                        isOverdue -> RoseAccent
                         account.type == "CREDIT" && totalInst > 0 -> BluePrimaryDark
                         else -> AmberAccent
                       }
@@ -1213,10 +1218,16 @@ private fun LinkedObligationsBreakdownBox(
                 }
                 " • MSI $paidInst/$totalInst (Resta ${FinancialEngine.money0(remainingForItem)})"
               } else ""
+              val shortDue = FinancialEngine.formatShortDayMonth(nextDue).ifBlank { nextDue }
               Text(
-                text = "${FinancialEngine.frequencyLabel(ob.frequency)} • Próx: $nextDue$msiInfo",
+                text = if (isOverdue) {
+                  "${FinancialEngine.frequencyLabel(ob.frequency)} • Vencido el $shortDue ($nextDue)$msiInfo"
+                } else {
+                  "${FinancialEngine.frequencyLabel(ob.frequency)} • Próx: $nextDue$msiInfo"
+                },
                 fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                fontWeight = if (isOverdue) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (isOverdue) RoseAccent else MaterialTheme.colorScheme.onSurfaceVariant
               )
             }
             Row(

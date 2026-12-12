@@ -338,6 +338,12 @@ interface FlujoControlDao {
   @Query("SELECT * FROM wishlist")
   suspend fun getAllWishlistList(): List<WishlistEntity>
 
+  @Query("SELECT DISTINCT store FROM wishlist WHERE TRIM(store) != '' ORDER BY store ASC")
+  fun getDistinctWishlistStoresFlow(): Flow<List<String>>
+
+  @Query("SELECT DISTINCT store FROM wishlist WHERE TRIM(store) != '' ORDER BY store ASC")
+  suspend fun getDistinctWishlistStoresList(): List<String>
+
   suspend fun getAllWishlistSnapshot(): List<WishlistEntity> = getAllWishlistList()
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -1684,7 +1690,7 @@ interface FlujoControlDao {
       .sortedWith(
         compareBy<ObligationEntity>(
           { FinancialEngine.isObligationPaidThisPeriod(it, normalizedDate, debtAcc) },
-          { FinancialEngine.nextDueDate(it, normalizedDate) },
+          { FinancialEngine.nextUnpaidDueDateIso(it, normalizedDate, debtAcc) },
           { it.amountCents != amountCents },
           { it.id }
         )
@@ -1766,7 +1772,7 @@ interface FlujoControlDao {
         }
         .sortedWith(
           compareBy<ObligationEntity>(
-            { FinancialEngine.nextDueDate(it, referenceDateIso) },
+            { FinancialEngine.nextUnpaidDueDateIso(it, referenceDateIso, acc) },
             { it.id }
           )
         )

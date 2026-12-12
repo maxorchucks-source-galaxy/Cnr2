@@ -449,13 +449,17 @@ fun ObligationsScreen(
     }
 
     items(filteredObligations, key = { it.id }) { ob ->
-      val due = FinancialEngine.nextDueDate(ob)
-      val days = FinancialEngine.daysUntil(due)
       val linkedAccount = ob.linkedAccountId?.let { accMap[it] }
+      val due = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = linkedAccount)
+      val days = FinancialEngine.daysUntil(due)
       val paidThisPeriod = FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = linkedAccount)
+      val isOverdue = !paidThisPeriod && !ob.isCutoffNotice && days < 0
 
       FlujoAmoledCard(
-        borderColor = linkedAccount?.let { FinancialEngine.parseHexColor(it.color).copy(alpha = 0.45f) }
+        borderColor = when {
+          isOverdue -> RoseAccent.copy(alpha = 0.75f)
+          else -> linkedAccount?.let { FinancialEngine.parseHexColor(it.color).copy(alpha = 0.45f) }
+        }
       ) {
         Column(
           verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -528,10 +532,16 @@ fun ObligationsScreen(
                   modifier = Modifier.size(14.dp),
                   tint = MaterialTheme.colorScheme.primary
                 )
+                val shortDue = FinancialEngine.formatShortDayMonth(due).ifBlank { due }
                 Text(
-                  text = "$catLabel • ${FinancialEngine.frequencyLabel(ob.frequency)} • Próximo: $due",
+                  text = if (isOverdue) {
+                    "$catLabel • ${FinancialEngine.frequencyLabel(ob.frequency)} • Vencido el $shortDue ($due)"
+                  } else {
+                    "$catLabel • ${FinancialEngine.frequencyLabel(ob.frequency)} • Próximo: $due"
+                  },
                   fontSize = 11.sp,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant
+                  fontWeight = if (isOverdue) FontWeight.SemiBold else FontWeight.Normal,
+                  color = if (isOverdue) RoseAccent else MaterialTheme.colorScheme.onSurfaceVariant
                 )
               }
 
@@ -641,7 +651,7 @@ fun ObligationsScreen(
                 Spacer(modifier = Modifier.height(4.dp))
                 val statusText = when {
                   paidThisPeriod -> "Cubierto este periodo"
-                  days < 0 -> "Vencido hace ${-days}d"
+                  days < 0 -> "Atrasado • hace ${-days}d"
                   days == 0 -> "Vence hoy"
                   else -> "En $days días"
                 }
@@ -651,7 +661,12 @@ fun ObligationsScreen(
                   days <= 3 -> AmberAccent
                   else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
-                Text(statusText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = statusColor)
+                Text(
+                  text = statusText,
+                  fontSize = 11.sp,
+                  fontWeight = if (days < 0 && !paidThisPeriod) FontWeight.Bold else FontWeight.SemiBold,
+                  color = statusColor
+                )
               }
             }
           }
@@ -771,20 +786,37 @@ fun ObligationsScreen(
                 }
               }
             } else if (!paidThisPeriod) {
-              Button(
-                onClick = { onConfirmObligation(ob) },
-                colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
-                modifier = Modifier
-                  .height(34.dp)
-                  .testTag("confirm_obligation_${ob.id}")
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
               ) {
-                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                  text = if (linkedAccount != null) "Confirmar en ${linkedAccount.name}" else "Confirmar ahora",
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.Bold
-                )
+                Button(
+                  onClick = { onConfirmObligation(ob) },
+                  colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
+                  modifier = Modifier
+                    .height(34.dp)
+                    .testTag("confirm_obligation_${ob.id}")
+                ) {
+                  Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text(
+                    text = if (linkedAccount != null) "Confirmar en ${linkedAccount.name}" else "Confirmar ahora",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                }
+                if (linkedAccount != null && linkedAccount.isDebtType && linkedAccount.type != "CREDIT") {
+                  OutlinedButton(
+                    onClick = { onPayDebtAccount(linkedAccount) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier
+                      .height(34.dp)
+                      .testTag("abonar_obligation_${ob.id}")
+                  ) {
+                    Text("Abonar", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                  }
+                }
               }
             } else {
               Text(

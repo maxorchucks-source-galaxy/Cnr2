@@ -48,6 +48,7 @@ import com.example.domain.FinancialEnums
 import com.example.domain.FinancialMetrics
 import com.example.domain.HtmlReportGenerator
 import com.example.domain.WishlistExcelExporter
+import com.example.domain.WishlistStoreAutocomplete
 import com.example.domain.toCents
 import com.example.widget.FlujoQuickWidgetProvider
 import com.example.widget.WidgetPreferences
@@ -210,6 +211,7 @@ data class FlujoUiState(
   val budgets: List<BudgetEntity> = emptyList(),
   val goals: List<GoalEntity> = emptyList(),
   val wishlist: List<WishlistEntity> = emptyList(),
+  val wishlistStores: List<String> = emptyList(),
   val metrics: FinancialMetrics = FinancialMetrics(),
   val advice: List<AdviceItem> = emptyList(),
   val aiContextPreview: String = "",
@@ -583,9 +585,9 @@ class MainViewModel(
   private val coreFinancialSnapshotFlow = combine(
     dbBundleFlow,
     dao.getAllGoals(),
-    dao.getAllWishlist(),
+    dao.getAllWishlist().combine(dao.getDistinctWishlistStoresFlow()) { items, stores -> items to stores },
     dao.getPendingPartialReceiptsFlow()
-  ) { partial, goals, wishlist, pendingPartials ->
+  ) { partial, goals, (wishlist, rawStores), pendingPartials ->
     metricsComputationCount.incrementAndGet()
     val metrics = FinancialEngine.computeMetrics(
       accounts = partial.accounts,
@@ -609,6 +611,7 @@ class MainViewModel(
       budgets = partial.budgets,
       goals = goals,
       wishlist = wishlist,
+      wishlistStores = WishlistStoreAutocomplete.canonicalDistinctStores(rawStores),
       metrics = metrics,
       advice = advice,
       pendingPartialReceipts = pendingPartials
@@ -730,6 +733,7 @@ class MainViewModel(
       budgets = snapshot.budgets,
       goals = snapshot.goals,
       wishlist = snapshot.wishlist,
+      wishlistStores = snapshot.wishlistStores,
       metrics = snapshot.metrics,
       advice = snapshot.advice,
       aiContextPreview = aiContext,
@@ -825,6 +829,7 @@ class MainViewModel(
     val budgets: List<BudgetEntity>,
     val goals: List<GoalEntity>,
     val wishlist: List<WishlistEntity>,
+    val wishlistStores: List<String> = emptyList(),
     val metrics: FinancialMetrics,
     val advice: List<AdviceItem>,
     val pendingPartialReceipts: List<CreditCardPaymentReceiptEntity> = emptyList()
@@ -2366,7 +2371,14 @@ class MainViewModel(
           val resolvedPeriodKey = if (linkedDebtAcc?.type == "CREDIT") {
             FinancialEngine.creditStatementCycleKey(linkedDebtAcc, obligation, date)
           } else {
-            FinancialEngine.periodKey(obligation, date)
+            val unpaidDueIso = FinancialEngine.nextUnpaidDueDateIso(obligation, date, linkedDebtAcc)
+            val unpaidDueDate = FinancialEngine.parseIsoDateOrNull(unpaidDueIso)
+            val payLocalDate = FinancialEngine.parseIsoDateOrNull(date) ?: FinancialEngine.todayLocalDate()
+            if (unpaidDueDate != null && unpaidDueDate.isBefore(payLocalDate)) {
+              FinancialEngine.periodKey(obligation, unpaidDueIso)
+            } else {
+              FinancialEngine.periodKeyForPayment(obligation, date, linkedDebtAcc?.cutoffDay)
+            }
           }
 
           val updatedOb = obligation.copy(
@@ -2528,7 +2540,17 @@ class MainViewModel(
           showError("El precio del deseo o preventa no puede ser negativo.")
           return@launch
         }
-        dao.upsertWishlistItem(item)
+        val normalizedItem = withContext(Dispatchers.IO) {
+          val existingStores = dao.getDistinctWishlistStoresList()
+          val normalizedStore = WishlistStoreAutocomplete.normalizeStoreName(item.store, existingStores)
+          val sanitized = item.copy(
+            title = item.title.trim(),
+            store = normalizedStore
+          )
+          dao.upsertWishlistItem(sanitized)
+          sanitized
+        }
+        AppLogger.d("Wishlist", "Guardado registro ${normalizedItem.id} en tienda='${normalizedItem.store}'")
         showToast("Preventa / deseo guardado")
       } catch (e: Exception) {
         showError(e.message ?: "Error al guardar preventa / deseo.")
@@ -2735,39 +2757,68 @@ class MainViewModel(
     }
   }
 
+  private suspend fun loadCopilotSessionExportData(
+    sessionId: String
+  ): Triple<String, Long, List<BackupAndAiHelper.CopilotExportMessage>> {
+    val session = if (sessionId.isNotBlank()) dao.getCopilotSessionById(sessionId) else null
+    val storedMsgs = if (sessionId.isNotBlank()) dao.getCopilotMessagesForSessionList(sessionId) else emptyList()
+    val exportMessages = if (storedMsgs.isNotEmpty()) {
+      storedMsgs.map {
+        BackupAndAiHelper.CopilotExportMessage(
+          role = it.role,
+          timestamp = it.timestamp,
+          text = it.text
+        )
+      }
+    } else if (sessionId == _activeCopilotSessionId.value || sessionId.isBlank()) {
+      _copilotMessages.value.map {
+        BackupAndAiHelper.CopilotExportMessage(
+          role = it.role,
+          timestamp = it.timestamp,
+          text = it.text
+        )
+      }
+    } else {
+      emptyList()
+    }
+    return Triple(
+      session?.title ?: "Copiloto IA",
+      session?.updatedAt ?: System.currentTimeMillis(),
+      exportMessages
+    )
+  }
+
   fun exportCopilotSessionText(
     sessionId: String,
     onReady: (fileName: String, content: String) -> Unit
   ) {
     viewModelScope.launch {
       val (fileName, content) = withContext(Dispatchers.IO) {
-        val session = dao.getCopilotSessionById(sessionId)
-        val storedMsgs = dao.getCopilotMessagesForSessionList(sessionId)
-        val exportMessages = if (storedMsgs.isNotEmpty()) {
-          storedMsgs.map {
-            BackupAndAiHelper.CopilotExportMessage(
-              role = it.role,
-              timestamp = it.timestamp,
-              text = it.text
-            )
-          }
-        } else if (sessionId == _activeCopilotSessionId.value) {
-          _copilotMessages.value.map {
-            BackupAndAiHelper.CopilotExportMessage(
-              role = it.role,
-              timestamp = it.timestamp,
-              text = it.text
-            )
-          }
-        } else {
-          emptyList()
-        }
+        val (title, exportedAt, exportMessages) = loadCopilotSessionExportData(sessionId)
         val formatted = BackupAndAiHelper.formatCopilotSessionAsPlainText(
-          title = session?.title ?: "Copiloto IA",
-          exportedAtMillis = session?.updatedAt ?: System.currentTimeMillis(),
+          title = title,
+          exportedAtMillis = exportedAt,
           messages = exportMessages
         )
         "chat_copilot_${FinancialEngine.todayISO()}.txt" to formatted
+      }
+      onReady(fileName, content)
+    }
+  }
+
+  fun exportCopilotSessionHtml(
+    sessionId: String,
+    onReady: (fileName: String, content: String) -> Unit
+  ) {
+    viewModelScope.launch {
+      val (fileName, content) = withContext(Dispatchers.IO) {
+        val (title, exportedAt, exportMessages) = loadCopilotSessionExportData(sessionId)
+        val formatted = BackupAndAiHelper.formatCopilotSessionAsHtml(
+          title = title,
+          exportedAtMillis = exportedAt,
+          messages = exportMessages
+        )
+        "chat_copilot_${FinancialEngine.todayISO()}.html" to formatted
       }
       onReady(fileName, content)
     }
@@ -3825,7 +3876,8 @@ class MainViewModel(
     periodLabel: String,
     startDate: String,
     endDate: String,
-    selectedAccountId: String
+    selectedAccountId: String,
+    customHorizonMonths: Int? = null
   ): String {
     val s = uiState.value
     val selectedAccName = if (selectedAccountId == "ALL") {
@@ -3847,7 +3899,9 @@ class MainViewModel(
       accounts = s.accounts,
       movements = filteredMovs,
       metrics = s.metrics,
-      advice = s.advice
+      advice = s.advice,
+      obligations = s.obligations,
+      customHorizonMonths = customHorizonMonths
     )
   }
 
@@ -3856,12 +3910,13 @@ class MainViewModel(
     startDate: String,
     endDate: String,
     selectedAccountId: String,
+    customHorizonMonths: Int? = null,
     onReady: (String) -> Unit
   ) {
     viewModelScope.launch {
       try {
         val html = withContext(Dispatchers.Default) {
-          buildInteractiveHtmlReport(periodLabel, startDate, endDate, selectedAccountId)
+          buildInteractiveHtmlReport(periodLabel, startDate, endDate, selectedAccountId, customHorizonMonths)
         }
         AppLogger.i("ExportAsync", "Reporte HTML generado correctamente (${html.length} caracteres)")
         onReady(html)

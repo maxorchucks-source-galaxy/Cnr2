@@ -344,13 +344,38 @@ fun CreditCardVisual(
         // Auditoría de producción (Bloque 3.2): Estado de cuenta actual vs Próximo estado de cuenta
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
           if (summary.paymentNoInterestCents > 0L) {
+            val dueDaysLeft = if (summary.currentPaymentDueDateIso.isNotBlank()) {
+              FinancialEngine.daysUntil(summary.currentPaymentDueDateIso)
+            } else 0
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Text(
-                text = "Pago para no generar intereses",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = onCardMuted
-              )
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                Text(
+                  text = "Pago para no generar intereses",
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  color = onCardMuted
+                )
+                if (dueDaysLeft < 0) {
+                  val dueShort = FinancialEngine.formatShortDayMonth(summary.currentPaymentDueDateIso)
+                    .ifBlank { summary.currentPaymentDueDateIso }
+                  Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = RoseAccent.copy(alpha = 0.25f),
+                    border = BorderStroke(1.dp, RoseAccent.copy(alpha = 0.7f))
+                  ) {
+                    Text(
+                      text = "Atrasado ($dueShort)",
+                      fontSize = 10.sp,
+                      fontWeight = FontWeight.Bold,
+                      color = onCard,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                  }
+                }
+              }
               Text(
                 text = FinancialEngine.money(noInterestPesos),
                 fontSize = 25.sp,

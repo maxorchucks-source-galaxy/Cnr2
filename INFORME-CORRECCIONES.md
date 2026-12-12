@@ -861,5 +861,314 @@ Configuration cache entry reused.
 2. **Toque fuera o botón Atrás mientras guarda:** Introduce un movimiento desde el widget, pulsa **Guardar movimiento** y enseguida toca fuera del cuadro o presiona el botón **Atrás**; mientras dice `"Guardando..."` no debe cerrarse ni cancelarse el guardado.
 3. **Validación sin cierre:** Si intentas registrar un gasto mayor al saldo disponible (sin sobregiro), debe mostrar el aviso y mantener abierto el diálogo para corregir el monto.
 
+---
+
+## 16. Corrección Mensualidad Vencida Sin Pagar (`v6.2.11` / `versionCode 21`, BD `v8`)
+
+### 16.1 Causa raíz identificada y solución exacta
+
+- **Causa raíz en el código:**
+  1. `FinancialEngine.nextDueDate(...)` y `nextUnpaidDueDateIso(...)` saltaban al mes o semana siguiente en cuanto la fecha de referencia superaba el día de vencimiento (`candidate.isBefore(today)` / `startAnchor`), aunque `lastPaidKey` siguiera vacío o cubriera únicamente periodos anteriores. Así, una obligación del día 11 sin pagar desaparecía como pendiente desde el día 12 y dejaba de figurar en `overdue`.
+  2. `MainViewModel.confirmObligation(...)` resolvía el periodo pagado tomando la fecha del movimiento (`date`), por lo que al pagar un vencimiento atrasado cerca de cambio de mes/semana podía asignar la clave del periodo siguiente o dejar desfasado el ancla.
+  3. `ReminderNotificationWorker` (`executeDailyPeriodicCheck`, `markAndCheckShouldNotifyThisPeriod`) y las pantallas/widgets usaban `nextDueDate(...)` en lugar de `nextUnpaidDueDateIso(...)`, ocultando los atrasos.
+- **Solución aplicada (`6.2.11` / `versionCode 21`, BD `v8` intacta sin migración ni cambios de saldo/MSI/temas/IA):**
+  1. **`FinancialEngine.kt`:**
+     - `nextUnpaidDueDateIso(ob, referenceDateIso, cardAccount)` se expone como `fun` pública y ancla el cálculo en `lastPaidKey` o el periodo/ciclo vencido actual (`WEEKLY`, `BIMONTHLY`, `MONTHLY`, `ONCE`) hasta confirmar el pago del periodo vencido; solo avanza al siguiente periodo una vez cubierto `periodKey`.
+     - `nextDueDate(...)` se preserva intacta para programación futura de calendario (`nextReminderDelaySeconds`).
+     - `dueDateForPaymentPeriodKey(...)` / `periodKeyForPayment(...)` se preservan sin cambios.
+     - `computeMetrics(..., referenceDateIso)` calcula `activeObs` con `nextUnpaidDueDateIso(...)`, poblando correctamente `overdue` (`!paid && !isCutoffNotice && days < 0`) y `next14`.
+  2. **`MainViewModel.kt` y `FlujoControlDao.kt`:**
+     - En `confirmObligation(...)` (no-`CREDIT`), cuando `nextUnpaidDueDateIso(ob, date, linkedDebtAcc) < date`, se registra `periodKey(ob, unpaidDueIso)` para cubrir exactamente el periodo vencido (p. ej. `M-2026-12` al pagar el 12 un vencimiento del 11) y avanzar de inmediato al `2027-01-11`.
+     - `FlujoControlDao` (`payNonCreditDebtAccountTransaction` y `reconcilePendingNonCreditObligationsTransaction`) ordena cuotas pendientes con `nextUnpaidDueDateIso`.
+  3. **UI, widget y recordatorios:**
+     - `AccountsScreen.kt`, `ObligationsScreen.kt` y `DashboardScreen.kt` usan `nextUnpaidDueDateIso`, muestran badge/texto `"Atrasado"` y `"Vencido el ..."` en `RoseAccent`, `dashboard_overdue_banner` en Inicio, y mantienen activos los botones `"Confirmar"` / `"Abonar"` hasta cubrir el periodo (y `"Ciclo atrasado: venció el ..."` / `"Atrasado"` en `PayCardDialog` y `CreditCardVisual` si una tarjeta `CREDIT` tiene saldo exigible vencido).
+     - `FlujoQuickWidgetProvider.kt`, `ReminderNotificationWorker.kt` y `NotificationReceiver.kt` usan `nextUnpaidDueDateIso`, incluyen vencidos impagos en la revisión diaria y deduplican por `"${periodKey}_${unpaidDue}"`.
+
+### 16.2 Lista de archivos modificados / agregados
+
+- `app/build.gradle.kts` (`versionCode = 21`, `versionName = "6.2.11"`)
+- `app/src/main/java/com/example/domain/FinancialEngine.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/data/local/FlujoControlDao.kt`
+- `app/src/main/java/com/example/ui/screens/AccountsScreen.kt`
+- `app/src/main/java/com/example/ui/screens/ObligationsScreen.kt`
+- `app/src/main/java/com/example/ui/screens/DashboardScreen.kt`
+- `app/src/main/java/com/example/ui/components/Dialogs.kt`
+- `app/src/main/java/com/example/ui/components/AccountCarouselComponents.kt`
+- `app/src/main/java/com/example/widget/FlujoQuickWidgetProvider.kt`
+- `app/src/main/java/com/example/ReminderNotificationWorker.kt`
+- `app/src/main/java/com/example/NotificationReceiver.kt`
+- `app/src/test/java/com/example/PhaseCorreccionVencidos631Test.kt` *(nuevo)*
+- `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md`
+
+### 16.3 Verificación acotada y compilación debug + release R8
+
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Minificación release R8 (`./gradlew :app:minifyReleaseWithR8 --console=plain`):** `BUILD SUCCESSFUL in 5m 37s`.
+- **Pruebas acotadas ejecutadas (`./gradlew :app:testDebugUnitTest --tests "*PhaseCorreccionVencidos631Test*" --console=plain`):**
+
+```text
+Reusing configuration cache.
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+w: file:///app/applet/app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt:111:68 'val fontIndexAsInt: Int' is deprecated. Deprecated in Java.
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 52s
+32 actionable tasks: 4 executed, 28 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`TEST-com.example.PhaseCorreccionVencidos631Test.xml`):** **`7` tests (`0` failures, `0` errors, `0` skipped, `15.092s`)**:
+  - `vencido_01_monthlyDue11_unpaidOnDec12AndDec28_showsDec11_andAdvancesAfterPayment` (`0.094s`)
+  - `vencido_02_weeklyDueMonday_unpaidOnTuesdayAndSunday_showsMissedMonday_andAdvancesAfterPayment` (`0.126s`)
+  - `vencido_03_bimonthlyUnpaidPastDue_staysOnUnpaidBimester_andAdvancesAfterPayment` (`0.084s`)
+  - `vencido_04_computeMetrics_putsUnpaidPastMonthlyIntoOverdueAndNext14_andClearsWhenPaid` (`0.106s`)
+  - `vencido_05_confirmObligationOnDec12_forDec11Due_recordsM202612AndAdvancesToJan11` (`8.616s`)
+  - `vencido_06_onceUnpaidPastDue_staysOverdueAndPendingUntilDone` (`0.098s`)
+  - `vencido_07_reminderDedup_uiOverdueVisibility_andVersionMetadata` (`1.877s`)
+
+### 16.4 Qué debe probar el usuario en el teléfono
+
+1. **Obligación mensual vencida de ayer:** Crea un gasto fijo o cuota mensual con día de vencimiento igual a ayer (sin marcarla como pagada) y verifica que en **Inicio** (banner y `Próximos 14 días`), **Pagos programados** y **Cuentas y préstamos** aparezca como **Atrasado / Vencido el <día de ayer>** con el botón **Confirmar** (y **Abonar** si aplica) disponible.
+2. **Confirmar el pago atrasado:** Pulsa **Confirmar** (o abona la cuota) hoy y verifica que se registre el movimiento en la fecha de hoy, desaparezca la alerta de atraso y el próximo vencimiento avance exactamente al mes siguiente (sin saltarse ni duplicarse).
+3. **Caso semanal:** Repite con una obligación semanal del día anterior y comprueba que sigue mostrando la fecha vencida hasta confirmarla y luego avanza a la semana siguiente.
+
+---
+
+## 17. Ronda 5 — Copiloto: exportar chats en HTML como un chat real (`v6.2.12` / `versionCode 22`, BD `v8`)
+
+### 17.1 Cambios implementados por punto
+
+1. **`BackupAndAiHelper.formatCopilotSessionAsHtml(title, exportedAtMillis, messages)` (`BackupAndAiHelper.kt`):**
+   - Genera un documento HTML5 autocontenido con CSS en línea (cero recursos externos, `Content-Security-Policy` restrictiva `default-src 'none'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none';`, sin etiquetas `<script>`).
+   - Encabezado oscuro con marca (`FlujoControl Pro • Copiloto IA`), título del chat, fecha de exportación y conteo de mensajes.
+   - Diseño estilo conversación real: mensajes del usuario alineados a la derecha en burbuja con color de acento (`user-row` / `user-bubble`, etiqueta **`Tú`** y hora), mensajes del asistente a la izquierda en burbuja neutra (`assistant-row` / `assistant-bubble`, etiqueta **`Copiloto`** y hora), respetando saltos de línea (`white-space: pre-wrap`) y estilos `@media print` para navegador móvil e impresión.
+   - Todo texto de título, fecha, hora y mensaje se escapa con `HtmlReportGenerator.escapeHtml(...)` para neutralizar `<script>`, `<img>` o cualquier inyección HTML.
+   - Si el chat está vacío (`messages.isEmpty()`), exporta un documento HTML válido con encabezado y la nota **`"Sin mensajes"`**.
+2. **`MainViewModel.exportCopilotSessionHtml(sessionId, onReady)` (`MainViewModel.kt`):**
+   - Extraído `loadCopilotSessionExportData(sessionId)` compartido con `exportCopilotSessionText`, leyendo la sesión y mensajes desde Room (o desde `_copilotMessages` en memoria si es la sesión activa sin persistir).
+   - Entrega `chat_copilot_YYYY-MM-DD.html` conservando intacto `exportCopilotSessionText` (`chat_copilot_YYYY-MM-DD.txt`) y el flujo SAF `CreateDocument` (`text/html` en `createHtmlDocumentLauncher`) / compartir (`MainActivity.kt`).
+3. **UI del Copiloto (`AiCopilotScreen.kt` y `MainActivity.kt`):**
+   - **Chat abierto:** botón **`Exportar`** (`copilot_active_export_button`) en la barra superior de acciones con menú **`"Exportar como HTML"`**, **`"Compartir HTML"`**, **`"Exportar como texto"`** y **`"Compartir texto"`**.
+   - **Lista de chats guardados (`CopilotSessionsDialog`):** en el menú de cada sesión (`export_session_${session.id}`) se muestran **`"Exportar como HTML"`** y **`"Compartir HTML"`** junto a **`"Exportar como texto"`** y **`"Compartir texto"`**.
+4. **Versión y BD (`app/build.gradle.kts`):**
+   - Subido a **`versionCode = 22`** y **`versionName = "6.2.12"`**.
+   - Base de datos Room intacta en **`CURRENT_VERSION = 8`** sin migraciones ni cambios en modelos IA, contexto, adjuntos, teclado, matemática financiera ni respaldo.
+
+### 17.2 Lista de archivos modificados / agregados
+
+- `app/build.gradle.kts` (`versionCode = 22`, `versionName = "6.2.12"`)
+- `app/src/main/java/com/example/domain/BackupAndAiHelper.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/ui/screens/AiCopilotScreen.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/src/test/java/com/example/PhaseRonda632CopilotHtmlTest.kt` *(nuevo)*
+- `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md`
+
+### 17.3 Verificación acotada y compilación
+
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Pruebas acotadas ejecutadas (`./gradlew testDebugUnitTest --tests "*PhaseRonda632CopilotHtmlTest*" --console=plain`):**
+
+```text
+Reusing configuration cache.
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+w: file:///app/applet/app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt:111:68 'val fontIndexAsInt: Int' is deprecated. Deprecated in Java.
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 55s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`TEST-com.example.PhaseRonda632CopilotHtmlTest.xml`):** **`6` tests (`0` failures, `0` errors, `0` skipped, `14.898s`)**:
+  - `ronda5_01_htmlContainsTitleExportDateAndMultilineMessages` (`0.102s`)
+  - `ronda5_02_userAndCopilotHaveDistinctBubbleStylesAndTimestamps` (`0.177s`)
+  - `ronda5_03_scriptTagsAndHtmlInjectionAreEscapedSafely` (`0.094s`)
+  - `ronda5_04_emptyChatProducesValidHtmlWithSinMensajesNote` (`0.089s`)
+  - `ronda5_05_viewModelExportCopilotSessionHtml_andTextExportBothWork` (`10.289s`)
+  - `ronda5_06_uiExposesHtmlAlongsideTextInOpenChatAndSavedSessions_andVersionIs22Db8` (`3.638s`)
+
+### 17.4 Qué debe probar el usuario en el teléfono
+
+1. Abre una conversación en **Copiloto IA**, toca **Exportar → Exportar como HTML**, guarda `chat_copilot_YYYY-MM-DD.html` y ábrelo en el navegador del teléfono comprobando encabezado con título y fecha, burbujas del usuario a la derecha (`Tú`), burbujas del Copiloto a la izquierda (`Copiloto`), horas y saltos de línea.
+2. Abre **Chats guardados**, toca el ícono de compartir/exportar de un chat guardado y verifica que aparezca **Exportar como HTML** (y **Compartir HTML**) junto a **Exportar como texto**, y que la exportación HTML genere el archivo `.html` correctamente.
+
+---
+
+## 18. Ronda 6 — Reporte HTML de Gráficas con datos (`v6.2.13` / `versionCode 23`, BD `v8`)
+
+### 18.1 Cambios implementados por punto
+
+1. **Gráfica de barras con eje Y, rejilla y cantidades sobre barras (`HtmlReportGenerator.kt` — `drawBarChart`, `computeNiceScale`, `fmtCompact`):**
+   - Eje Y izquierdo con pasos redondos calculados automáticamente (`computeNiceScale`) y líneas de rejilla horizontales con formato compacto (`$0`, `$5 mil`, `$10 mil`, `$15 mil`, `$1.5 M`).
+   - Etiquetas de cantidad compacta encima de cada barra de ingresos y gastos (`fmtCompact(b.inc)`, `fmtCompact(b.exp)`), más fechas/meses en el eje X.
+2. **Gráfica de dona con porcentajes al 100.0% y montos (`HtmlReportGenerator.kt` — `computeDonutSlices`, `computePercentTenths`, `drawDonutChart`):**
+   - Algoritmo de residuo mayor en décimas (`1000` décimas) garantizando suma exacta a `100.0%` en cualquier combinación de categorías.
+   - Leyenda `#donutLegend` con punto de color, nombre de categoría, porcentaje y cantidad (`pctLabel + " • " + fmtMoney(val)`), además de etiquetas dentro de las rebanadas amplias (`slice >= 0.45 rad`) y total al centro; se mantiene el selector `Ver Gastos` / `Ver Ingresos` (`#donutMode`).
+3. **Gráfica de líneas completa con series por categoría, leyenda inferior y tooltip (`HtmlReportGenerator.kt` — `buildExpenseCategoryLineSeries`, `drawLineChart`, `handleLinePointer`):**
+   - Eje X con fechas/meses, eje Y con pasos redondos y rejilla.
+   - Mantiene las series de **Ingresos**, **Gastos** y **Balance Neto** y agrega una línea de color por cada categoría de gasto visible.
+   - Leyenda `#lineLegend` colocada **debajo** de la gráfica con punto de color y nombre completo (sin superponer texto sobre líneas).
+   - Interacción por cursor o toque (`mousemove` / `click` / `touchstart`) mostrando en `#lineTooltip` **Fecha**, **Categoría** y **Cantidad**, y resaltando el punto tocado.
+4. **Filtro personalizable de categorías y fila de totales (`HtmlReportGenerator.kt` — `#categoryFilterList`, `updateReport`, `#catTableFoot`):**
+   - Tarjeta de filtro con botones **`"Seleccionar todas"`**, **`"Ninguna"`** y casillas por cada categoría presente en los movimientos; al marcar o desmarcar se recalculan KPIs, barras, dona, línea, desglose por categoría e historial.
+   - Agregada fila final `tfoot#catTableFoot` en **Desglose Analítico por Categoría** con el conteo de categorías, monto total y `100.0%`.
+   - Conservada construcción DOM segura (`createElement`/`textContent`/`replaceChildren`, cero `tr.innerHTML`), política CSP y escape de HTML.
+5. **Proyecciones a 1, 2 y 5 años + horizonte personalizado + resta exclusiva de obligaciones pendientes (`HtmlReportGenerator.kt`, `ChartsScreen.kt`, `MainViewModel.kt`, `MainActivity.kt`):**
+   - Agregadas filas **12 Meses (1 año)**, **24 Meses (2 años)** y **60 Meses (5 años)** tras **Actual (Hoy)**, **Fin de mes (14 días)**, **3 Meses** y **6 Meses**, usando la base `liquidez + (ingreso mensual - gasto mensual) * meses` con etiqueta clara `"Flujo mensual constante menos pagos programados pendientes en el horizonte"`.
+   - Agregado diálogo `FlujoSafeModalDialog` en `ChartsScreen.kt` al pulsar **Reporte Interactivo (.html)** o **Compartir HTML** con campo opcional **"Horizonte personalizado (meses, opcional)"** (`1..600`), agregando una fila `Proyección a N Meses (Personalizado)` cuando el usuario ingresa un horizonte.
+   - `HtmlReportGenerator.buildLiquidityProjections(...)` descuenta **únicamente** pagos programados pendientes no completados, que no sean aviso de corte ni ingreso (`!done && !isCutoffNotice && type != "INCOME"`) ni estén pagados en el periodo actual (`!isObligationPaidThisPeriod`), cuyo `nextUnpaidDueDateIso` caiga dentro del horizonte (`<= refDate.plusMonths(months)`).
+6. **Versión y BD (`app/build.gradle.kts`):**
+   - Subido a **`versionCode = 23`** y **`versionName = "6.2.13"`**.
+   - Base de datos Room intacta en **`CURRENT_VERSION = 8`** sin migraciones ni cambios en matemática de saldos, MSI, pagos ni respaldo.
+
+### 18.2 Lista de archivos modificados / agregados
+
+- `app/build.gradle.kts` (`versionCode = 23`, `versionName = "6.2.13"`)
+- `app/src/main/java/com/example/domain/HtmlReportGenerator.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/ui/screens/ChartsScreen.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/src/test/java/com/example/PhaseRonda633GraficasHtmlTest.kt` *(nuevo)*
+- `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md`
+
+### 18.3 Verificación acotada y compilación
+
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Pruebas acotadas ejecutadas (`./gradlew testDebugUnitTest --tests "*PhaseRonda633GraficasHtmlTest*" --console=plain`):**
+
+```text
+Reusing configuration cache.
+> Task :app:preBuild UP-TO-DATE
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:kspDebugKotlin UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :app:mergeDebugAssets UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:processDebugNavigationResources UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:compileDebugNavigationResources UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:generateDebugRFile UP-TO-DATE
+> Task :app:processDebugUnitTestManifest UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+> Task :app:packageDebugUnitTestForUnitTest UP-TO-DATE
+> Task :app:generateDebugUnitTestConfig UP-TO-DATE
+> Task :app:compileDebugKotlin
+> Task :app:processDebugJavaRes UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToRuntimeJar
+> Task :app:bundleDebugClassesToCompileJar
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+w: file:///app/applet/app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt:111:68 'val fontIndexAsInt: Int' is deprecated. Deprecated in Java.
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 2m 26s
+32 actionable tasks: 7 executed, 25 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`TEST-com.example.PhaseRonda633GraficasHtmlTest.xml`):** **`5` tests (`0` failures, `0` errors, `0` skipped, `9.83s`)**:
+  - `r6_01_barChartNiceYAxisScaleAndHtmlBarDataHelpers` (`0.122s`)
+  - `r6_02_donutSlicesAlwaysSumTo100PercentAndShowAmounts` (`6.139s`)
+  - `r6_03_expenseCategoryLineSeriesTracksExactPointsAndHtmlHasBottomLegendAndTooltip` (`0.12s`)
+  - `r6_04_projectionsInclude1_2_5Years_customHorizon_andSubtractOnlyUnpaidHorizonObligations` (`0.127s`)
+  - `r6_05_categoryFilterRecalculatesTotals_tableFootPresent_exportDialogAcceptsHorizon_andVersion23Db8` (`2.892s`)
+
+### 18.4 Qué debe probar el usuario en el teléfono
+
+1. Entra a **Gráficos**, toca **Reporte Interactivo (.html)**, escribe opcionalmente un horizonte personalizado (ej. `18` meses) y genera el archivo `.html`.
+2. Ábrelo en Chrome móvil y verifica:
+   - **Barras:** eje Y con montos redondos y cantidades compactas visibles encima de cada barra.
+   - **Dona:** porcentajes que suman `100.0%` + montos en la leyenda inferior/lateral y dentro de las rebanadas grandes, además del cambio entre Gastos e Ingresos.
+   - **Línea de evolución:** fechas en eje X, cantidades en eje Y, líneas por categoría de gasto, leyenda completa debajo y tooltip con **Fecha / Categoría / Cantidad** al tocar un punto.
+   - **Filtro de categorías y tabla:** desmarca y vuelve a marcar categorías para ver recalcular las gráficas, los KPIs y la fila de **Total** al pie de *Desglose Analítico por Categoría*.
+   - **Proyecciones:** revisa las filas a **12 meses (1 año)**, **24 meses (2 años)**, **60 meses (5 años)** y tu horizonte personalizado (si ingresaste uno), validando que solo descuenten obligaciones pendientes sin pagar dentro del horizonte.
+
+---
+
+## 19. Ronda 7 — Preventas y deseos: tiendas con autocompletado (`v6.2.14` / `versionCode 24`, BD `v8`)
+
+### 19.1 Cambios implementados por punto
+
+1. **Autocompletado en "Tienda / Vendedor" (`WishlistScreen.kt` — `WishlistFormDialog`, `WishlistStoreAutocomplete.filterSuggestions`):**
+   - Al escribir en `Tienda / Vendedor` (`wishlist_store_input`), se despliega una lista con hasta **8 sugerencias** ordenadas alfabéticamente que coinciden al inicio o dentro del nombre sin distinción de mayúsculas/minúsculas.
+   - Al tocar una sugerencia (`wishlist_store_suggestion_0..N`), el campo se llena con la ortografía y mayúsculas exactas guardadas y se cierra el desplegable.
+2. **Fuente de sugerencias desde la tabla existente (`FlujoControlDao.kt` y `MainViewModel.kt`):**
+   - Agregadas las consultas `@Query("SELECT DISTINCT store FROM wishlist WHERE TRIM(store) != '' ORDER BY store ASC")` (`getDistinctWishlistStoresFlow()` y `getDistinctWishlistStoresList()`) en `FlujoControlDao.kt`, expuestas en `FlujoUiState.wishlistStores`.
+   - **Sin tabla nueva de tiendas** y sin cambios en esquema de BD (`CURRENT_VERSION = 8`).
+3. **Tiendas nuevas y normalización al guardar (`WishlistStoreAutocomplete.kt`, `MainViewModel.saveWishlistItem`, `WishlistScreen.kt`):**
+   - `WishlistStoreAutocomplete.normalizeStoreName(rawStore, existingStores)` recorta espacios; si coincide sin distinción de mayúsculas con una tienda existente conserva exactamente el nombre guardado (`"  amiami "` → `"Amiami"`); si es nueva, la guarda recortada tal como se escribió (`"  Mandarake  "` → `"Mandarake"`).
+   - Aplicado tanto al crear como al editar registros en `WishlistFormDialog` y reforzado en `MainViewModel.saveWishlistItem`.
+4. **Exportador de Excel y resto del formulario intactos:**
+   - `WishlistExcelExporter.kt` no fue modificado; al guardar los nombres normalizados, las filas de **Tienda / Vendedor** salen consistentes y con el mismo nombre exacto.
+   - Conservados sin cambios el título, moneda, precio, equivalente MXN, fechas con selector de calendario, enlace, notas, estado y matemática financiera.
+5. **Versión y BD (`app/build.gradle.kts`):**
+   - Subido a **`versionCode = 24`** y **`versionName = "6.2.14"`**.
+   - Base de datos Room intacta en **`CURRENT_VERSION = 8`**, sin migraciones ni tablas adicionales.
+
+### 19.2 Lista de archivos modificados / agregados
+
+- `app/build.gradle.kts` (`versionCode = 24`, `versionName = "6.2.14"`)
+- `app/src/main/java/com/example/domain/WishlistStoreAutocomplete.kt` *(nuevo)*
+- `app/src/main/java/com/example/data/local/FlujoControlDao.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`
+- `app/src/test/java/com/example/PhaseRonda634TiendasAutocompleteTest.kt` *(nuevo)*
+- `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md`
+
+### 19.3 Verificación acotada y compilación
+
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Pruebas acotadas ejecutadas (`./gradlew testDebugUnitTest --tests "*PhaseRonda634TiendasAutocompleteTest*" --console=plain`):**
+
+```text
+> Task :app:compileDebugKotlin
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+w: file:///app/applet/app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt:111:68 'val fontIndexAsInt: Int' is deprecated. Deprecated in Java.
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 2m 49s
+32 actionable tasks: 17 executed, 15 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`TEST-com.example.PhaseRonda634TiendasAutocompleteTest.xml`):** **`5` tests (`0` failures, `0` errors, `0` skipped, `16.304s`)**:
+  - `r7_01_daoDistinctWishlistStores_returnsUniqueNonEmptySortedStores` (`0.171s`)
+  - `r7_02_autocompleteFiltering_caseInsensitivePrefixAndSubstringMax8Sorted` (`0.12s`)
+  - `r7_03_normalizationOnSaveCreateAndEdit_preservesExistingCasingAndTrimsNew` (`10.733s`)
+  - `r7_04_excelExport_outputsExactConsistentStoreNameWithoutTouchingExporter` (`1.545s`)
+  - `r7_05_uiAutocompleteDropdownSelectsExactStore_savesNormalized_andVersion24Db8` (`3.291s`)
+
+### 19.4 Qué debe probar el usuario en el teléfono
+
+1. Entra a **Preventas y deseos**, toca **Añadir preventa** (o **Añadir deseo**) y escribe `"ami"` en **Tienda / Vendedor**: debe desplegarse `"Amiami"` (si ya existe) como sugerencia.
+2. Toca la sugerencia `"Amiami"` y comprueba que el campo se rellena y se guarda exactamente como `"Amiami"`.
+3. Crea otro registro escribiendo una tienda nueva (ej. `"  Mandarake  "`), guárdalo y al abrir un nuevo formulario comprueba que al escribir `"man"` ya aparece `"Mandarake"` como sugerencia.
+4. Crea otro registro escribiendo `"amiami"` en minúsculas, luego toca **Exportar a Excel**, abre el `.xlsx` y verifica que en todas las filas de esa tienda aparece exactamente `"Amiami"` en **Tienda / Vendedor**.
+
 
 

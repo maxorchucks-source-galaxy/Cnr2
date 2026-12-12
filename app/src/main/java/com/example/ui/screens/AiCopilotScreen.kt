@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
@@ -155,7 +156,9 @@ fun AiCopilotScreen(
   onDeleteSession: (String) -> Unit = {},
   onSendMessageWithAttachment: ((String, Uri?, String?, String?) -> Unit)? = null,
   onExportSessionSave: ((String) -> Unit)? = null,
-  onExportSessionShare: ((String) -> Unit)? = null
+  onExportSessionShare: ((String) -> Unit)? = null,
+  onExportSessionHtmlSave: ((String) -> Unit)? = null,
+  onExportSessionHtmlShare: ((String) -> Unit)? = null
 ) {
   var inputText by rememberSaveable { mutableStateOf("") }
   var attachedImageUri by remember { mutableStateOf<Uri?>(null) }
@@ -167,6 +170,7 @@ fun AiCopilotScreen(
   var headerExpanded by rememberSaveable { mutableStateOf(false) }
   var showSessionsDialog by rememberSaveable { mutableStateOf(false) }
   var showTokenModeMenu by remember { mutableStateOf(false) }
+  var showActiveExportMenu by remember { mutableStateOf(false) }
   var renamingSession by remember { mutableStateOf<CopilotSessionEntity?>(null) }
   var renameDraft by remember { mutableStateOf("") }
   var pendingConsentPrompt by remember { mutableStateOf<PendingCopilotPrompt?>(null) }
@@ -556,6 +560,70 @@ fun AiCopilotScreen(
             Icon(Icons.Filled.Visibility, contentDescription = null, modifier = Modifier.size(14.dp))
             Spacer(modifier = Modifier.width(4.dp))
             Text("Ver contexto", fontSize = 11.sp)
+          }
+
+          Box {
+            val activeSessionIdForExport = state.activeCopilotSessionId.orEmpty()
+            OutlinedButton(
+              onClick = { showActiveExportMenu = true },
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              modifier = Modifier
+                .heightIn(min = 38.dp)
+                .testTag("copilot_active_export_button")
+            ) {
+              Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(14.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Exportar", fontSize = 11.sp)
+            }
+            DropdownMenu(
+              expanded = showActiveExportMenu,
+              onDismissRequest = { showActiveExportMenu = false }
+            ) {
+              DropdownMenuItem(
+                text = { Text("Exportar como HTML", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                leadingIcon = {
+                  Icon(Icons.Filled.Code, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                },
+                onClick = {
+                  showActiveExportMenu = false
+                  onExportSessionHtmlSave?.invoke(activeSessionIdForExport)
+                },
+                modifier = Modifier.testTag("copilot_active_export_html_save")
+              )
+              DropdownMenuItem(
+                text = { Text("Compartir HTML", fontSize = 12.sp) },
+                leadingIcon = {
+                  Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                },
+                onClick = {
+                  showActiveExportMenu = false
+                  onExportSessionHtmlShare?.invoke(activeSessionIdForExport)
+                },
+                modifier = Modifier.testTag("copilot_active_export_html_share")
+              )
+              DropdownMenuItem(
+                text = { Text("Exportar como texto", fontSize = 12.sp) },
+                leadingIcon = {
+                  Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                },
+                onClick = {
+                  showActiveExportMenu = false
+                  onExportSessionSave?.invoke(activeSessionIdForExport)
+                },
+                modifier = Modifier.testTag("copilot_active_export_text_save")
+              )
+              DropdownMenuItem(
+                text = { Text("Compartir texto", fontSize = 12.sp) },
+                leadingIcon = {
+                  Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                },
+                onClick = {
+                  showActiveExportMenu = false
+                  onExportSessionShare?.invoke(activeSessionIdForExport)
+                },
+                modifier = Modifier.testTag("copilot_active_export_text_share")
+              )
+            }
           }
         }
 
@@ -1032,6 +1100,12 @@ fun AiCopilotScreen(
       },
       onExportSessionShare = { sid ->
         onExportSessionShare?.invoke(sid)
+      },
+      onExportSessionHtmlSave = { sid ->
+        onExportSessionHtmlSave?.invoke(sid)
+      },
+      onExportSessionHtmlShare = { sid ->
+        onExportSessionHtmlShare?.invoke(sid)
       }
     )
   }
@@ -1276,7 +1350,9 @@ private fun CopilotSessionsDialog(
   onRequestRename: (CopilotSessionEntity) -> Unit,
   onDeleteSession: (String) -> Unit,
   onExportSessionSave: (String) -> Unit,
-  onExportSessionShare: (String) -> Unit
+  onExportSessionShare: (String) -> Unit,
+  onExportSessionHtmlSave: (String) -> Unit = {},
+  onExportSessionHtmlShare: (String) -> Unit = {}
 ) {
   val dateFmt = remember { SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()) }
 
@@ -1372,24 +1448,48 @@ private fun CopilotSessionsDialog(
                       onDismissRequest = { showExportMenu = false }
                     ) {
                       DropdownMenuItem(
-                        text = { Text("Guardar .txt", fontSize = 12.sp) },
+                        text = { Text("Exportar como HTML", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
                         leadingIcon = {
-                          Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                          Icon(Icons.Filled.Code, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                        },
+                        onClick = {
+                          showExportMenu = false
+                          onExportSessionHtmlSave(session.id)
+                        },
+                        modifier = Modifier.testTag("export_session_html_save_${session.id}")
+                      )
+                      DropdownMenuItem(
+                        text = { Text("Compartir HTML", fontSize = 12.sp) },
+                        leadingIcon = {
+                          Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                        },
+                        onClick = {
+                          showExportMenu = false
+                          onExportSessionHtmlShare(session.id)
+                        },
+                        modifier = Modifier.testTag("export_session_html_share_${session.id}")
+                      )
+                      DropdownMenuItem(
+                        text = { Text("Exportar como texto", fontSize = 12.sp) },
+                        leadingIcon = {
+                          Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(16.dp))
                         },
                         onClick = {
                           showExportMenu = false
                           onExportSessionSave(session.id)
-                        }
+                        },
+                        modifier = Modifier.testTag("export_session_text_save_${session.id}")
                       )
                       DropdownMenuItem(
-                        text = { Text("Compartir", fontSize = 12.sp) },
+                        text = { Text("Compartir texto", fontSize = 12.sp) },
                         leadingIcon = {
                           Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         },
                         onClick = {
                           showExportMenu = false
                           onExportSessionShare(session.id)
-                        }
+                        },
+                        modifier = Modifier.testTag("export_session_text_share_${session.id}")
                       )
                     }
                   }

@@ -1001,5 +1001,37 @@ Configuration cache entry reused.
 - **Resumen:** Reemplazado `rememberCoroutineScope()` por `lifecycleScope` en `QuickMovementWidgetActivity`, encapsulada la transacción en `saveQuickMovementFromWidget` con `withContext(Dispatchers.IO + NonCancellable)`, añadido `isSaving` / `dismissOnSave = false` en `MovementFormDialog` (`"Guardando..."`, cierre bloqueado mediante `dismissEnabled` en `FlujoSafeModalDialog`, `BackHandler` y `setFinishOnTouchOutside`), cerrando la `Activity` únicamente tras confirmar el guardado exitoso en Room y actualizar widgets/notificación.
 - **Verificación acotada (`PhaseCorreccionWidget630Test`):** **`5` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `11.882s`)** + `compile_applet` exitoso + `minifyReleaseWithR8` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §15.
 
+---
+
+## 17. Corrección Mensualidad Vencida Sin Pagar (`v6.2.11` / `code 21`)
+
+- **Versión:** `versionCode = 21`, `versionName = "6.2.11"` (`CURRENT_VERSION = 8` sin migración de BD ni cambios de respaldo ni de matemática de saldos/MSI/tarjetas).
+- **Resumen:** `FinancialEngine.nextUnpaidDueDateIso` hecho público y corregido para anclar vencimientos `WEEKLY`, `BIMONTHLY`, `MONTHLY` y `ONCE` en el periodo impago más antiguo hasta que `lastPaidKey` lo cubra; `computeMetrics` alimenta `overdue` y `next14` con `nextUnpaidDueDateIso`; `MainViewModel.confirmObligation` registra el `periodKey` del periodo vencido cuando se paga tarde; `FlujoControlDao` ordena cuotas con `nextUnpaidDueDateIso`; `AccountsScreen`, `ObligationsScreen`, `DashboardScreen`, `PayCardDialog`, `CreditCardVisual`, widget y `ReminderNotificationWorker` visibilizan atrasos (`"Atrasado"`, `"Vencido el ..."`, `"Confirmar"` / `"Abonar"`) y deduplican recordatorios por periodo+fecha vencida.
+- **Verificación acotada (`PhaseCorreccionVencidos631Test`):** **`7` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `15.092s`)** + `compile_applet` exitoso + `minifyReleaseWithR8` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §16.
+
+---
+
+## 18. Ronda 5 — Copiloto: exportar chats en HTML como un chat real (`v6.2.12` / `code 22`)
+
+- **Versión:** `versionCode = 22`, `versionName = "6.2.12"` (`CURRENT_VERSION = 8` sin migración de BD ni cambios en modelos IA, contexto, adjuntos, teclado, matemática financiera ni respaldo).
+- **Resumen:** Agregado `BackupAndAiHelper.formatCopilotSessionAsHtml` (HTML autocontenido con CSP sin scripts, escape HTML completo vía `HtmlReportGenerator.escapeHtml`, burbujas usuario derecha / Copiloto izquierda con hora, saltos de línea, estilos móviles/impresión y nota `"Sin mensajes"` en chats vacíos); añadido `MainViewModel.exportCopilotSessionHtml` paralelo a `exportCopilotSessionText` generando `chat_copilot_YYYY-MM-DD.html` vía SAF `CreateDocument` (`text/html`) y compartir; añadidas opciones `"Exportar como HTML"` junto a `"Exportar como texto"` tanto en el chat abierto como en **Chats guardados**.
+- **Verificación acotada (`PhaseRonda632CopilotHtmlTest`):** **`6` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `14.898s`)** + `compile_applet` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §17.
+
+---
+
+## 19. Ronda 6 — Reporte HTML de Gráficas con datos (`v6.2.13` / `code 23`)
+
+- **Versión:** `versionCode = 23`, `versionName = "6.2.13"` (`CURRENT_VERSION = 8` sin migración de BD ni cambios en matemática de saldos, MSI, pagos ni respaldo).
+- **Resumen:** Actualización de `HtmlReportGenerator.generateExecutiveHtmlReport` y helpers Kotlin (`computeDonutSlices`, `filterMovementsForReport`, `buildExpenseCategoryLineSeries`, `buildLiquidityProjections`) para incorporar eje Y en pasos redondos y etiquetas compactas sobre barras (`drawBarChart`), dona con porcentajes al `100.0%` + montos en leyenda y rebanadas amplias (`drawDonutChart`), gráfica de líneas multicategoría con ejes X/Y, leyenda inferior y tooltip táctil Fecha/Categoría/Cantidad (`drawLineChart` + `handleLinePointer`), filtro interactivo de categorías con recalculo integral y fila de totales (`#catTableFoot`), proyecciones a **1, 2 y 5 años** + horizonte personalizado desde el diálogo de exportación en `ChartsScreen` (`MainViewModel.exportHtmlReportAsync`, `MainActivity`), descontando únicamente obligaciones pendientes no pagadas dentro de cada horizonte.
+- **Verificación acotada (`PhaseRonda633GraficasHtmlTest`):** **`5` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `9.83s`)** + `compile_applet` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §18.
+
+---
+
+## 20. Ronda 7 — Preventas y deseos: tiendas con autocompletado (`v6.2.14` / `code 24`)
+
+- **Versión:** `versionCode = 24`, `versionName = "6.2.14"` (`CURRENT_VERSION = 8` sin migración ni tabla nueva de tiendas, sin tocar `WishlistExcelExporter` ni matemática financiera).
+- **Resumen:** Consultas `getDistinctWishlistStoresFlow()` / `getDistinctWishlistStoresList()` sobre `wishlist` en `FlujoControlDao` (`SELECT DISTINCT store FROM wishlist WHERE TRIM(store) != '' ORDER BY store ASC`), expuestas en `FlujoUiState.wishlistStores`; helper puro `WishlistStoreAutocomplete` (máximo 8 sugerencias ordenadas alfabéticamente con búsqueda por prefijo o subcadena sin distinción de mayúsculas, más normalización `normalizeStoreName` al crear/editar preservando la ortografía existente); desplegable de autocompletado en `WishlistFormDialog` (`WishlistScreen.kt`) y normalización previa al guardado en `MainViewModel.saveWishlistItem`.
+- **Verificación acotada (`PhaseRonda634TiendasAutocompleteTest`):** **`5` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `16.304s`)** + `compile_applet` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §19.
+
 
 

@@ -183,9 +183,10 @@ class ReminderNotificationWorker(
     }
 
     val dueSoon = activeReminders.filter { ob ->
-      val dueStr = FinancialEngine.nextDueDate(ob)
+      val linkedAcc = ob.linkedAccountId?.let { accountsMap[it] }
+      val dueStr = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = linkedAcc)
       val daysLeft = FinancialEngine.daysUntil(dueStr)
-      daysLeft in 0..ob.reminderDaysBefore.coerceIn(0, 30)
+      (!ob.isCutoffNotice && daysLeft < 0) || (daysLeft in 0..ob.reminderDaysBefore.coerceIn(0, 30))
     }
 
     if (dueSoon.isNotEmpty()) {
@@ -195,12 +196,20 @@ class ReminderNotificationWorker(
       if (lastDigestDate != todayIso) {
         val hideAmounts = isHideNotificationAmountsEnabled(applicationContext)
         val totalDue = dueSoon.filterNot { it.isCutoffNotice }.sumOf { it.amount }
-        val names = dueSoon.take(3).joinToString(", ") { "${it.title} (${FinancialEngine.nextDueDate(it)})" }
+        val overdueCount = dueSoon.count { ob ->
+          !ob.isCutoffNotice && FinancialEngine.daysUntil(
+            FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = ob.linkedAccountId?.let { accountsMap[it] })
+          ) < 0
+        }
+        val names = dueSoon.take(3).joinToString(", ") { ob ->
+          val dueIso = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = ob.linkedAccountId?.let { accountsMap[it] })
+          "${ob.title} ($dueIso)"
+        }
         val firstOb = dueSoon.first()
-        val title = if (dueSoon.size == 1) {
-          NotificationReceiver.buildTitleForObligation(firstOb)
-        } else {
-          "Revisión diaria: ${dueSoon.size} compromisos próximos"
+        val title = when {
+          dueSoon.size == 1 -> NotificationReceiver.buildTitleForObligation(firstOb)
+          overdueCount > 0 -> "Revisión diaria: $overdueCount vencido(s) (${dueSoon.size} por atender)"
+          else -> "Revisión diaria: ${dueSoon.size} compromisos próximos"
         }
         val msg = when {
           dueSoon.size == 1 -> NotificationReceiver.buildMessageForObligation(
@@ -208,8 +217,8 @@ class ReminderNotificationWorker(
             hideAmounts = hideAmounts,
             paymentDueDay = firstOb.linkedAccountId?.let { accountsMap[it]?.paymentDueDay }
           )
-          hideAmounts -> "Tienes ${dueSoon.size} compromiso(s) próximos por revisar: $names"
-          else -> "Tienes ${dueSoon.size} aviso(s)/pago(s) próximos (${FinancialEngine.money(totalDue)}): $names"
+          hideAmounts -> "Tienes ${dueSoon.size} compromiso(s) pendientes por revisar: $names"
+          else -> "Tienes ${dueSoon.size} aviso(s)/pago(s) pendientes (${FinancialEngine.money(totalDue)}): $names"
         }
         val singleKind = if (dueSoon.size == 1) NotificationLogTracker.kindForObligation(firstOb) else "DIGEST"
         val logId = NotificationLogTracker.recordSent(
@@ -299,7 +308,8 @@ class ReminderNotificationWorker(
     @Synchronized
     fun markAndCheckShouldNotifyThisPeriod(context: Context, ob: ObligationEntity): Boolean {
       val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-      val periodKey = "${FinancialEngine.periodKey(ob)}_${FinancialEngine.nextDueDate(ob)}"
+      val unpaidDue = FinancialEngine.nextUnpaidDueDateIso(ob)
+      val periodKey = "${FinancialEngine.periodKey(ob, unpaidDue)}_$unpaidDue"
       val prefKey = "$PREF_LAST_NOTIFIED_PERIOD_PREFIX${ob.id}"
       val lastNotified = prefs.getString(prefKey, null)
       if (lastNotified == periodKey) {

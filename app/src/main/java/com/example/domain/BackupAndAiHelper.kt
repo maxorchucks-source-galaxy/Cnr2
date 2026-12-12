@@ -1198,6 +1198,207 @@ object BackupAndAiHelper {
       }
     }.trimEnd()
   }
+
+  fun formatCopilotSessionAsHtml(
+    title: String,
+    exportedAtMillis: Long,
+    messages: List<CopilotExportMessage>
+  ): String {
+    val dateFmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+    val safeTitle = HtmlReportGenerator.escapeHtml(title.trim().ifBlank { "Conversación Copiloto IA" })
+    val safeDateText = HtmlReportGenerator.escapeHtml(dateFmt.format(java.util.Date(exportedAtMillis)))
+    val countLabel = if (messages.size == 1) "1 mensaje" else "${messages.size} mensajes"
+
+    val messagesHtml = if (messages.isEmpty()) {
+      """<div class="empty-note">Sin mensajes</div>"""
+    } else {
+      buildString {
+        messages.forEach { msg ->
+          val isUser = msg.role == "user"
+          val rowClass = if (isUser) "msg-row user-row" else "msg-row assistant-row"
+          val bubbleClass = if (isUser) "bubble user-bubble" else "bubble assistant-bubble"
+          val roleLabel = if (isUser) "Tú" else "Copiloto"
+          val safeTime = HtmlReportGenerator.escapeHtml(msg.timestamp.trim())
+          val safeText = HtmlReportGenerator.escapeHtml(msg.text.trim())
+          append(
+            """
+            <div class="$rowClass">
+              <article class="$bubbleClass">
+                <header class="bubble-meta">
+                  <span class="role-label">$roleLabel</span>
+                  <time class="msg-time">$safeTime</time>
+                </header>
+                <div class="bubble-body">$safeText</div>
+              </article>
+            </div>
+            """.trimIndent()
+          )
+          appendLine()
+        }
+      }.trimEnd()
+    }
+
+    return """
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+  <meta name="referrer" content="no-referrer" />
+  <title>$safeTitle — Copiloto IA</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #F8FAFC;
+      color: #0F172A;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.5;
+      padding: 16px;
+    }
+    .chat-container {
+      max-width: 760px;
+      margin: 0 auto;
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 18px;
+      overflow: hidden;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+    }
+    .chat-header {
+      background: linear-gradient(135deg, #0F172A, #1E293B);
+      color: #FFFFFF;
+      padding: 18px 20px;
+      border-bottom: 1px solid #334155;
+    }
+    .brand-tag {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #93C5FD;
+      margin-bottom: 4px;
+    }
+    .chat-title {
+      font-size: 20px;
+      font-weight: 800;
+      line-height: 1.25;
+      word-break: break-word;
+    }
+    .chat-meta {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #CBD5E1;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .chat-thread {
+      padding: 18px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: #F8FAFC;
+    }
+    .msg-row {
+      display: flex;
+      width: 100%;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .user-row {
+      justify-content: flex-end;
+    }
+    .assistant-row {
+      justify-content: flex-start;
+    }
+    .bubble {
+      max-width: 82%;
+      padding: 10px 14px;
+      border-radius: 18px;
+      font-size: 14.5px;
+      line-height: 1.5;
+    }
+    .user-bubble {
+      background: #2563EB;
+      color: #FFFFFF;
+      border-bottom-right-radius: 4px;
+    }
+    .assistant-bubble {
+      background: #FFFFFF;
+      color: #0F172A;
+      border: 1px solid #CBD5E1;
+      border-bottom-left-radius: 4px;
+    }
+    .bubble-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      font-size: 11px;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .user-bubble .bubble-meta {
+      color: rgba(255, 255, 255, 0.85);
+    }
+    .assistant-bubble .bubble-meta {
+      color: #475569;
+    }
+    .msg-time {
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .bubble-body {
+      white-space: pre-wrap;
+      word-wrap: break-word;
+      overflow-wrap: anywhere;
+    }
+    .empty-note {
+      text-align: center;
+      color: #64748B;
+      font-size: 14px;
+      padding: 28px 12px;
+      background: #FFFFFF;
+      border: 1px dashed #CBD5E1;
+      border-radius: 12px;
+    }
+    @media print {
+      body {
+        background: #FFFFFF;
+        padding: 0;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .chat-container {
+        border: none;
+        box-shadow: none;
+        max-width: 100%;
+      }
+      .chat-thread {
+        background: #FFFFFF;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="chat-container">
+    <header class="chat-header">
+      <div class="brand-tag">FlujoControl Pro • Copiloto IA</div>
+      <h1 class="chat-title">$safeTitle</h1>
+      <div class="chat-meta">
+        <span>Exportado: $safeDateText</span>
+        <span>$countLabel</span>
+      </div>
+    </header>
+    <section class="chat-thread" aria-label="Mensajes del chat">
+      $messagesHtml
+    </section>
+  </main>
+</body>
+</html>
+    """.trimIndent()
+  }
 }
 
 object CopilotAttachmentHelper {

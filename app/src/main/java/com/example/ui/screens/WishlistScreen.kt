@@ -77,6 +77,7 @@ import com.example.data.local.WishlistEntity
 import com.example.data.security.SafeUrlOpener
 import com.example.domain.FinancialEngine
 import com.example.domain.Money
+import com.example.domain.WishlistStoreAutocomplete
 import com.example.ui.components.FlujoAccountDropdownSelector
 import com.example.ui.components.FlujoAmoledCard
 import com.example.ui.components.FlujoDatePickerField
@@ -647,10 +648,17 @@ fun WishlistScreen(
     }
   }
 
+  val availableStores = remember(state.wishlistStores, state.wishlist) {
+    WishlistStoreAutocomplete.canonicalDistinctStores(
+      state.wishlistStores + state.wishlist.map { it.store }
+    )
+  }
+
   if (showFormDialog) {
     WishlistFormDialog(
       initialItem = editingItem,
       defaultType = activeSubTab,
+      existingStores = availableStores,
       onConvertToMxn = onConvertToMxn,
       onDismiss = { showFormDialog = false },
       onSave = { saved ->
@@ -700,6 +708,7 @@ private fun CurrencyRateBadge(
 private fun WishlistFormDialog(
   initialItem: WishlistEntity?,
   defaultType: String,
+  existingStores: List<String>,
   onConvertToMxn: (Double, String) -> Double,
   onDismiss: () -> Unit,
   onSave: (WishlistEntity) -> Unit
@@ -707,6 +716,7 @@ private fun WishlistFormDialog(
   var type by remember { mutableStateOf(initialItem?.type ?: defaultType) }
   var title by remember { mutableStateOf(initialItem?.title ?: "") }
   var store by remember { mutableStateOf(initialItem?.store ?: "") }
+  var showStoreSuggestions by remember { mutableStateOf(false) }
   var currency by remember { mutableStateOf(initialItem?.currency ?: "MXN") }
   var price by remember { mutableStateOf(initialItem?.price?.toString() ?: "") }
   var preorderDate by remember { mutableStateOf(initialItem?.preorderDate ?: FinancialEngine.todayISO()) }
@@ -716,6 +726,9 @@ private fun WishlistFormDialog(
 
   val numericPrice = Money.parseDecimalInput(price) ?: 0.0
   val previewMxn = runCatching { onConvertToMxn(numericPrice, currency) }.getOrDefault(numericPrice)
+  val storeSuggestions = remember(store, existingStores) {
+    WishlistStoreAutocomplete.filterSuggestions(store, existingStores)
+  }
 
   FlujoSafeModalDialog(
     title = if (initialItem == null) "Nueva Preorden o Deseo" else "Editar registro",
@@ -730,12 +743,13 @@ private fun WishlistFormDialog(
         Button(
           enabled = title.isNotBlank() && numericPrice > 0.0,
           onClick = {
+            val normalizedStore = WishlistStoreAutocomplete.normalizeStoreName(store, existingStores)
             onSave(
               WishlistEntity(
                 id = initialItem?.id ?: FinancialEngine.uid(),
                 type = type,
                 title = title.trim(),
-                store = store.trim(),
+                store = normalizedStore,
                 preorderDate = preorderDate.trim(),
                 releaseDate = releaseDate.trim(),
                 currency = currency,
@@ -774,13 +788,89 @@ private fun WishlistFormDialog(
       singleLine = true
     )
 
-    OutlinedTextField(
-      value = store,
-      onValueChange = { store = it },
-      label = { Text("Tienda (ej. Amazon, AmiAmi, Mercado Libre)") },
+    Column(
       modifier = Modifier.fillMaxWidth(),
-      singleLine = true
-    )
+      verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+      OutlinedTextField(
+        value = store,
+        onValueChange = { raw ->
+          store = raw
+          showStoreSuggestions = raw.isNotBlank()
+        },
+        label = { Text("Tienda / Vendedor (ej. Amazon, AmiAmi)") },
+        trailingIcon = {
+          if (store.isNotEmpty()) {
+            IconButton(
+              onClick = {
+                store = ""
+                showStoreSuggestions = false
+              }
+            ) {
+              Icon(Icons.Default.Close, contentDescription = "Limpiar tienda")
+            }
+          }
+        },
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("wishlist_store_input"),
+        singleLine = true
+      )
+
+      if (showStoreSuggestions && storeSuggestions.isNotEmpty()) {
+        Surface(
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("wishlist_store_suggestions_dropdown"),
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.surfaceVariant,
+          tonalElevation = 4.dp,
+          shadowElevation = 4.dp,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(max = 240.dp)
+              .verticalScroll(rememberScrollState())
+          ) {
+            storeSuggestions.forEachIndexed { idx, suggestion ->
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .clickable {
+                    store = suggestion
+                    showStoreSuggestions = false
+                  }
+                  .padding(horizontal = 12.dp, vertical = 10.dp)
+                  .testTag("wishlist_store_suggestion_$idx"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+              ) {
+                Icon(
+                  imageVector = Icons.Default.ShoppingBag,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(18.dp)
+                )
+                Text(
+                  text = suggestion,
+                  fontSize = 14.sp,
+                  fontWeight = FontWeight.Medium,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  color = MaterialTheme.colorScheme.onSurface
+                )
+              }
+              if (idx < storeSuggestions.lastIndex) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+              }
+            }
+          }
+        }
+      }
+    }
 
     Text("Moneda de origen", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BarChart
@@ -60,11 +61,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -105,6 +108,7 @@ import com.example.domain.MetricsFlowKind
 import com.example.domain.toPesos
 import com.example.ui.components.FlujoAccountDropdownSelector
 import com.example.ui.components.FlujoAmoledCard
+import com.example.ui.components.FlujoSafeModalDialog
 import com.example.ui.components.IconMapper
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.BluePrimaryDark
@@ -147,7 +151,9 @@ fun ChartsScreen(
   onExportHtmlReport: (periodLabel: String, startDate: String, endDate: String, accountId: String) -> Unit,
   onShareHtmlReport: (periodLabel: String, startDate: String, endDate: String, accountId: String) -> Unit = { _, _, _, _ -> },
   onExportCsvReport: (List<MovementEntity>) -> Unit,
-  onShareCsvReport: (List<MovementEntity>) -> Unit = {}
+  onShareCsvReport: (List<MovementEntity>) -> Unit = {},
+  onExportHtmlWithHorizon: ((periodLabel: String, startDate: String, endDate: String, accountId: String, customHorizonMonths: Int?) -> Unit)? = null,
+  onShareHtmlWithHorizon: ((periodLabel: String, startDate: String, endDate: String, accountId: String, customHorizonMonths: Int?) -> Unit)? = null
 ) {
   val todayIso = remember { FinancialEngine.todayISO() }
   val default30DaysAgo = remember {
@@ -186,6 +192,8 @@ fun ChartsScreen(
   var customEnd by remember { mutableStateOf(todayIso) }
   var pickingStartDate by remember { mutableStateOf(false) }
   var pickingEndDate by remember { mutableStateOf(false) }
+  var pendingHtmlExportAction by remember { mutableStateOf<String?>(null) } // "SAVE" | "SHARE"
+  var customHorizonInput by remember { mutableStateOf("") }
 
   // Calculate effective start & end dates for the active period
   val (effectiveStart, effectiveEnd) = remember(selectedPeriod, customStart, customEnd, todayIso) {
@@ -452,7 +460,7 @@ fun ChartsScreen(
           ) {
             Button(
               onClick = {
-                onExportHtmlReport(periodLabel, effectiveStart, effectiveEnd, selectedAccountId)
+                pendingHtmlExportAction = "SAVE"
               },
               colors = ButtonDefaults.buttonColors(
                 containerColor = primaryAccent,
@@ -487,7 +495,7 @@ fun ChartsScreen(
           ) {
             OutlinedButton(
               onClick = {
-                onShareHtmlReport(periodLabel, effectiveStart, effectiveEnd, selectedAccountId)
+                pendingHtmlExportAction = "SHARE"
               },
               modifier = Modifier
                 .weight(1f)
@@ -1831,6 +1839,84 @@ fun ChartsScreen(
       }
     ) {
       DatePicker(state = pickerState)
+    }
+  }
+
+  // HTML Export / Share Dialog with optional Custom Horizon (months)
+  pendingHtmlExportAction?.let { actionMode ->
+    val parsedHorizon = customHorizonInput.trim().toIntOrNull()?.takeIf { it in 1..600 }
+    val horizonInputError = customHorizonInput.isNotBlank() && parsedHorizon == null
+    FlujoSafeModalDialog(
+      title = if (actionMode == "SHARE") "Compartir Reporte HTML" else "Exportar Reporte HTML",
+      subtitle = "Proyecciones a 3, 6 meses, 1, 2 y 5 años descontando pagos programados pendientes",
+      onDismiss = { pendingHtmlExportAction = null },
+      footer = {
+        TextButton(
+          onClick = { pendingHtmlExportAction = null },
+          modifier = Modifier.testTag("cancel_export_html_button")
+        ) {
+          Text("Cancelar")
+        }
+        Button(
+          onClick = {
+            if (!horizonInputError) {
+              val horizonToUse = parsedHorizon
+              val action = actionMode
+              pendingHtmlExportAction = null
+              if (action == "SHARE") {
+                if (onShareHtmlWithHorizon != null) {
+                  onShareHtmlWithHorizon(periodLabel, effectiveStart, effectiveEnd, selectedAccountId, horizonToUse)
+                } else {
+                  onShareHtmlReport(periodLabel, effectiveStart, effectiveEnd, selectedAccountId)
+                }
+              } else {
+                if (onExportHtmlWithHorizon != null) {
+                  onExportHtmlWithHorizon(periodLabel, effectiveStart, effectiveEnd, selectedAccountId, horizonToUse)
+                } else {
+                  onExportHtmlReport(periodLabel, effectiveStart, effectiveEnd, selectedAccountId)
+                }
+              }
+            }
+          },
+          enabled = !horizonInputError,
+          modifier = Modifier.testTag("confirm_export_html_button")
+        ) {
+          Text(if (actionMode == "SHARE") "Compartir" else "Generar HTML", fontWeight = FontWeight.Bold)
+        }
+      }
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("html_export_dialog"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
+        Text(
+          text = "Cada fila descuenta únicamente los pagos programados pendientes cuyo vencimiento cae dentro de ese horizonte.",
+          fontSize = 12.sp,
+          color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedTextField(
+          value = customHorizonInput,
+          onValueChange = { raw ->
+            customHorizonInput = raw.filter { ch -> ch.isDigit() }.take(3)
+          },
+          label = { Text("Horizonte personalizado (meses, opcional)") },
+          placeholder = { Text("Ej. 18") },
+          singleLine = true,
+          isError = horizonInputError,
+          supportingText = {
+            Text(
+              text = if (horizonInputError) "Ingresa entre 1 y 600 meses o deja vacío."
+              else "Opcional: agrega una fila extra en Proyecciones (1 a 600 meses)."
+            )
+          },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("html_export_custom_horizon_input")
+        )
+      }
     }
   }
 

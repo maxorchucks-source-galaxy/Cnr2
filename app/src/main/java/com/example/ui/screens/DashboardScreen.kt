@@ -469,19 +469,41 @@ fun DashboardScreen(
         }
       ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          if (m.next14.isEmpty()) {
+          if (m.overdue.isNotEmpty()) {
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color = RoseAccent.copy(alpha = 0.14f),
+              border = BorderStroke(1.dp, RoseAccent.copy(alpha = 0.7f)),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("dashboard_overdue_banner")
+            ) {
+              Text(
+                text = "Tienes ${m.overdue.size} pago(s) vencido(s) por confirmar",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = RoseAccent,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+              )
+            }
+          }
+          val visibleUpcoming = remember(m.overdue, m.next14) {
+            (m.overdue + m.next14.filter { it.days >= 0 }.take(5)).distinctBy { it.obligation.id }
+          }
+          if (visibleUpcoming.isEmpty()) {
             Text(
               text = "No tienes pagos ni ingresos pendientes para los próximos 14 días.",
               fontSize = 12.sp,
               color = MaterialTheme.colorScheme.onSurfaceVariant
             )
           } else {
-            m.next14.take(5).forEach { item ->
+            visibleUpcoming.forEach { item ->
               val ob = item.obligation
               val linkedAcc = ob.linkedAccountId?.let { accMap[it] }
+              val shortDue = FinancialEngine.formatShortDayMonth(item.due).ifBlank { item.due }
               val daysLabel = when {
-                item.days < 0 -> "Vencido hace ${-item.days}d"
-                item.days == 0 -> "Vence hoy"
+                item.days < 0 -> "Vencido el $shortDue • Atrasado (${-item.days}d)"
+                item.days == 0 -> "Vence hoy ($shortDue)"
                 else -> "En ${item.days} días (${item.due})"
               }
               val badgeColor = when {
@@ -492,8 +514,8 @@ fun DashboardScreen(
 
               Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                color = if (item.days < 0) RoseAccent.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                border = BorderStroke(1.dp, if (item.days < 0) RoseAccent.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outline)
               ) {
                 Row(
                   modifier = Modifier
@@ -504,7 +526,12 @@ fun DashboardScreen(
                 ) {
                   Column(modifier = Modifier.weight(1f)) {
                     Text(ob.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    Text(daysLabel, fontSize = 11.sp, color = badgeColor)
+                    Text(
+                      text = daysLabel,
+                      fontSize = 11.sp,
+                      fontWeight = if (item.days < 0) FontWeight.Bold else FontWeight.Normal,
+                      color = badgeColor
+                    )
                     if (ob.isCutoffNotice && linkedAcc != null) {
                       Text(
                         text = "Solo aviso informativo • Día límite pago: ${linkedAcc.paymentDueDay ?: "-"}",

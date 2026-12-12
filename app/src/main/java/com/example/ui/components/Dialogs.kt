@@ -1150,10 +1150,20 @@ fun PayCardDialog(
     "El pago supera tu deuda total de ${totalDebtCents.formatMxn()}"
   } else null
 
+  val statementDueDaysLeft = if (isCreditCard && statementSummary != null && statementSummary.currentPaymentDueDateIso.isNotBlank()) {
+    FinancialEngine.daysUntil(statementSummary.currentPaymentDueDateIso)
+  } else 0
+  val isCycleOverdue = isCreditCard && statementSummary != null && noInterestCents > 0L && statementDueDaysLeft < 0
+  val cycleDueShortLabel = if (isCreditCard && statementSummary != null) {
+    FinancialEngine.formatShortDayMonth(statementSummary.currentPaymentDueDateIso)
+      .ifBlank { statementSummary.currentPaymentDueDateIso }
+  } else ""
+
   val dialogTitle = if (isCreditCard) "Pagar tarjeta ${debtAccount.name}" else "Abonar a ${debtAccount.name}"
   val dialogSubtitle = if (isCreditCard && statementSummary != null) {
     if (noInterestCents > 0L) {
-      "Sin intereses: ${FinancialEngine.money(noInterestPesos)} (Corte ${FinancialEngine.money(statementSummary.billedRevolving)} + Meses ${FinancialEngine.money(effectiveMsiCents / 100.0)}) • Deuda total: ${FinancialEngine.money(totalDebtPesos)}"
+      val overdueNote = if (isCycleOverdue) " • Ciclo vencido el $cycleDueShortLabel" else ""
+      "Sin intereses: ${FinancialEngine.money(noInterestPesos)} (Corte ${FinancialEngine.money(statementSummary.billedRevolving)} + Meses ${FinancialEngine.money(effectiveMsiCents / 100.0)}) • Deuda total: ${FinancialEngine.money(totalDebtPesos)}$overdueNote"
     } else {
       val nextCutLabel = FinancialEngine.formatShortDayMonth(statementSummary.nextCutoffDateIso)
       "Corte actual al corriente ($0.00) • Próximo corte ($nextCutLabel): ${FinancialEngine.money(statementSummary.nextStatementEstimate)} • Deuda total: ${FinancialEngine.money(totalDebtPesos)}"
@@ -1212,6 +1222,25 @@ fun PayCardDialog(
         selectedAccountId = fromId,
         onSelectAccount = { fromId = it }
       )
+
+      if (isCycleOverdue) {
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = RoseAccent.copy(alpha = 0.14f),
+          border = BorderStroke(1.dp, RoseAccent),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("pay_card_overdue_cycle_banner")
+        ) {
+          Text(
+            text = "Ciclo atrasado: venció el $cycleDueShortLabel (hace ${-statementDueDaysLeft}d). Puedes pagarlo ahora.",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            color = RoseAccent,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+          )
+        }
+      }
 
       if (isCreditCard && statementSummary != null) {
         if (noInterestCents > 0L) {

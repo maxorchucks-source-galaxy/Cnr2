@@ -2,13 +2,240 @@ package com.example.domain
 
 import com.example.data.local.AccountEntity
 import com.example.data.local.MovementEntity
-import org.json.JSONArray
-import org.json.JSONObject
+import com.example.data.local.ObligationEntity
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+
+data class HtmlDonutSlice(
+  val category: String,
+  val amount: Double,
+  val percentTenths: Int,
+  val colorHex: String
+) {
+  val percent: Double
+    get() = percentTenths / 10.0
+
+  val formattedPercent: String
+    get() = String.format(Locale.US, "%.1f%%", percent)
+}
+
+data class CategoryLinePoint(
+  val bucketKey: String,
+  val category: String,
+  val amount: Double
+)
+
+data class CategoryLineChartData(
+  val buckets: List<String>,
+  val categories: List<String>,
+  val seriesByCategory: Map<String, List<CategoryLinePoint>>
+)
+
+data class LiquidityProjectionRow(
+  val label: String,
+  val months: Int,
+  val calculationBasis: String,
+  val baseLiquidity: Double,
+  val pendingObligationsDeduction: Double,
+  val estimatedLiquidity: Double
+)
 
 object HtmlReportGenerator {
 
-  const val CSP_HEADER = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; object-src 'none'; base-uri 'none'; form-action 'none';"
+  const val CSP_HEADER =
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; object-src 'none'; base-uri 'none'; form-action 'none';"
+
+  const val PROJECTION_CALCULATION_BASIS =
+    "Flujo mensual constante menos pagos programados pendientes en el horizonte"
+
+  private val REPORT_PALETTE = listOf(
+    "#2563EB", "#10B981", "#F59E0B", "#EF4444",
+    "#8B5CF6", "#EC4899", "#06B6D4", "#64748B",
+    "#14B8A6", "#F97316", "#6366F1", "#84CC16"
+  )
+
+  fun computeDonutSlices(categoryAmounts: Map<String, Double>): List<HtmlDonutSlice> {
+    val positiveEntries = categoryAmounts.entries
+      .filter { it.value > 0.0 && it.value.isFinite() }
+      .sortedWith(compareByDescending<Map.Entry<String, Double>> { it.value }.thenBy { it.key })
+    if (positiveEntries.isEmpty()) return emptyList()
+
+    val total = positiveEntries.sumOf { it.value }
+    if (total <= 0.0) return emptyList()
+
+    val rawTenths = positiveEntries.map { (it.value / total) * 1000.0 }
+    val floors = rawTenths.map { floor(it).toInt() }.toMutableList()
+    var remainder = 1000 - floors.sum()
+
+    val rankedRemainders = rawTenths
+      .mapIndexed { idx, exact -> idx to (exact - floors[idx]) }
+      .sortedByDescending { it.second }
+
+    var cursor = 0
+    while (remainder > 0 && rankedRemainders.isNotEmpty()) {
+      val idx = rankedRemainders[cursor % rankedRemainders.size].first
+      floors[idx] += 1
+      remainder -= 1
+      cursor++
+    }
+    while (remainder < 0 && rankedRemainders.isNotEmpty()) {
+      val idx = rankedRemainders[(rankedRemainders.size - 1) - (cursor % rankedRemainders.size)].first
+      if (floors[idx] > 0) {
+        floors[idx] -= 1
+        remainder += 1
+      }
+      cursor++
+    }
+
+    return positiveEntries.mapIndexed { idx, entry ->
+      HtmlDonutSlice(
+        category = entry.key,
+        amount = entry.value,
+        percentTenths = floors[idx],
+        colorHex = REPORT_PALETTE[idx % REPORT_PALETTE.size]
+      )
+    }
+  }
+
+  fun filterMovementsForReport(
+    movements: List<MovementEntity>,
+    startDate: String,
+    endDate: String,
+    selectedCategories: Set<String>? = null,
+    query: String = ""
+  ): List<MovementEntity> {
+    val cleanQuery = query.trim().lowercase(Locale.getDefault())
+    return movements.filter { m ->
+      val inDate = m.date >= startDate && m.date <= endDate
+      val inCategory = selectedCategories == null || m.category in selectedCategories
+      val inSearch = cleanQuery.isEmpty() ||
+        m.title.lowercase(Locale.getDefault()).contains(cleanQuery) ||
+        m.category.lowercase(Locale.getDefault()).contains(cleanQuery)
+      inDate && inCategory && inSearch
+    }
+  }
+
+  fun computeBucketKey(dateIso: String, diffDays: Int): String {
+    if (diffDays <= 14 && dateIso.length >= 10) return dateIso.substring(5)
+    if (diffDays <= 730 && dateIso.length >= 7) return dateIso.substring(0, 7)
+    return dateIso.take(4)
+  }
+
+  fun buildExpenseCategoryLineSeries(
+    movements: List<MovementEntity>,
+    startDate: String,
+    endDate: String,
+    selectedCategories: Set<String>? = null
+  ): CategoryLineChartData {
+    val diffDays = FinancialEngine.daysBetweenInclusive(startDate, endDate)
+    val filtered = filterMovementsForReport(
+      movements = movements,
+      startDate = startDate,
+      endDate = endDate,
+      selectedCategories = selectedCategories
+    ).filter { it.type == "EXPENSE" }
+
+    if (filtered.isEmpty()) {
+      return CategoryLineChartData(
+        buckets = emptyList(),
+        categories = emptyList(),
+        seriesByCategory = emptyMap()
+      )
+    }
+
+    val buckets = filtered.map { computeBucketKey(it.date, diffDays) }.distinct().sorted()
+    val categoryTotals = linkedMapOf<String, Double>()
+    val byBucketCat = hashMapOf<Pair<String, String>, Double>()
+
+    filtered.forEach { m ->
+      val cat = m.category.ifBlank { "Sin categoría" }
+      val bucket = computeBucketKey(m.date, diffDays)
+      categoryTotals[cat] = (categoryTotals[cat] ?: 0.0) + m.amount
+      byBucketCat[bucket to cat] = (byBucketCat[bucket to cat] ?: 0.0) + m.amount
+    }
+
+    val sortedCategories = categoryTotals.entries
+      .sortedWith(compareByDescending<Map.Entry<String, Double>> { it.value }.thenBy { it.key })
+      .map { it.key }
+
+    val seriesMap = linkedMapOf<String, List<CategoryLinePoint>>()
+    sortedCategories.forEach { cat ->
+      seriesMap[cat] = buckets.map { b ->
+        CategoryLinePoint(
+          bucketKey = b,
+          category = cat,
+          amount = byBucketCat[b to cat] ?: 0.0
+        )
+      }
+    }
+
+    return CategoryLineChartData(
+      buckets = buckets,
+      categories = sortedCategories,
+      seriesByCategory = seriesMap
+    )
+  }
+
+  fun buildLiquidityProjections(
+    metrics: FinancialMetrics,
+    obligations: List<ObligationEntity>,
+    accounts: List<AccountEntity>,
+    customHorizonMonths: Int? = null,
+    referenceDateIso: String = FinancialEngine.todayISO()
+  ): List<LiquidityProjectionRow> {
+    val refDate = FinancialEngine.parseIsoDateOrNull(referenceDateIso) ?: FinancialEngine.todayLocalDate()
+    val accountsById = accounts.associateBy { it.id }
+    val monthlyNetFlow = metrics.incM - metrics.expM
+
+    val horizons = mutableListOf(
+      3 to "Proyección a 3 Meses",
+      6 to "Proyección a 6 Meses",
+      12 to "Proyección a 12 Meses (1 año)",
+      24 to "Proyección a 24 Meses (2 años)",
+      60 to "Proyección a 60 Meses (5 años)"
+    )
+    if (customHorizonMonths != null && customHorizonMonths > 0) {
+      val unitLabel = if (customHorizonMonths == 1) "Mes" else "Meses"
+      horizons.add(customHorizonMonths to "Proyección a $customHorizonMonths $unitLabel (Personalizado)")
+    }
+
+    return horizons.map { (months, label) ->
+      val horizonEnd = refDate.plusMonths(months.toLong())
+      var pendingCents = 0L
+      for (ob in obligations) {
+        if (ob.done || ob.isCutoffNotice) continue
+        if (ob.type == "INCOME") continue
+        if (ob.totalInstallments != null && (ob.paidInstallments ?: 0) >= ob.totalInstallments) continue
+
+        val linkedAcc = ob.linkedAccountId?.let { accountsById[it] }
+        if (FinancialEngine.isObligationPaidThisPeriod(ob, referenceDateIso, linkedAcc)) continue
+
+        val unpaidDueIso = FinancialEngine.nextUnpaidDueDateIso(ob, referenceDateIso, linkedAcc)
+        val unpaidDueDate = FinancialEngine.parseIsoDateOrNull(unpaidDueIso) ?: continue
+        if (!unpaidDueDate.isAfter(horizonEnd)) {
+          pendingCents += max(0L, ob.amountCents)
+        }
+      }
+
+      val pendingPesos = pendingCents.toPesos()
+      val baseLiquidity = metrics.liquid + (monthlyNetFlow * months.toDouble())
+      LiquidityProjectionRow(
+        label = label,
+        months = months,
+        calculationBasis = PROJECTION_CALCULATION_BASIS,
+        baseLiquidity = baseLiquidity,
+        pendingObligationsDeduction = pendingPesos,
+        estimatedLiquidity = baseLiquidity - pendingPesos
+      )
+    }
+  }
 
   fun generateExecutiveHtmlReport(
     userName: String,
@@ -19,19 +246,22 @@ object HtmlReportGenerator {
     accounts: List<AccountEntity>,
     movements: List<MovementEntity>,
     metrics: FinancialMetrics,
-    advice: List<AdviceItem>
+    advice: List<AdviceItem>,
+    obligations: List<ObligationEntity> = emptyList(),
+    customHorizonMonths: Int? = null,
+    referenceDateIso: String = FinancialEngine.todayISO()
   ): String {
     val accountMap = accounts.associateBy { it.id }
 
-    val movJsonArray = JSONArray()
+    val movJsonArray = org.json.JSONArray()
     movements.sortedBy { it.date }.forEach { m ->
-      val obj = JSONObject()
+      val obj = org.json.JSONObject()
       obj.put("id", m.id)
       obj.put("date", m.date)
       obj.put("type", m.type)
       obj.put("typeLabel", FinancialEngine.movementTypeLabel(m.type))
       obj.put("title", m.title)
-      obj.put("category", m.category)
+      obj.put("category", m.category.ifBlank { "Sin categoría" })
       obj.put("accountName", accountMap[m.accountId]?.name ?: "Cuenta")
       obj.put("amount", m.amount)
       movJsonArray.put(obj)
@@ -43,8 +273,32 @@ object HtmlReportGenerator {
       .replace("<", "\\u003c")
       .replace(">", "\\u003e")
 
-    val proj3Months = metrics.liquid + ((metrics.incM - metrics.expM) * 3.0)
-    val proj6Months = metrics.liquid + ((metrics.incM - metrics.expM) * 6.0)
+    val projectionRows = buildLiquidityProjections(
+      metrics = metrics,
+      obligations = obligations,
+      accounts = accounts,
+      customHorizonMonths = customHorizonMonths,
+      referenceDateIso = referenceDateIso
+    )
+    val projectionsHtml = buildString {
+      projectionRows.forEach { row ->
+        val pendingNote = if (row.pendingObligationsDeduction > 0.0) {
+          " (pendientes: -${escapeHtml(FinancialEngine.money(row.pendingObligationsDeduction))})"
+        } else {
+          ""
+        }
+        append(
+          """
+          <tr>
+            <td><strong>${escapeHtml(row.label)}</strong></td>
+            <td>${escapeHtml(row.calculationBasis)}$pendingNote</td>
+            <td class="text-right blue"><strong>${escapeHtml(FinancialEngine.money(row.estimatedLiquidity))}</strong></td>
+          </tr>
+          """.trimIndent()
+        )
+        appendLine()
+      }
+    }
 
     val tipsHtml = buildString {
       advice.forEach { tip ->
@@ -74,7 +328,7 @@ object HtmlReportGenerator {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; object-src 'none'; base-uri 'none'; form-action 'none';" />
+  <meta http-equiv="Content-Security-Policy" content="$CSP_HEADER" />
   <meta name="referrer" content="no-referrer" />
   <title>Reporte Ejecutivo — FlujoControl Pro</title>
   <style>
@@ -105,12 +359,46 @@ object HtmlReportGenerator {
       border: 1px solid #E2E8F0;
       border-radius: 12px;
       padding: 14px 16px;
-      margin-bottom: 22px;
+      margin-bottom: 16px;
       display: flex;
       flex-wrap: wrap;
       gap: 12px;
       align-items: center;
       justify-content: space-between;
+    }
+    .cat-filter-card {
+      background: #F8FAFC;
+      border: 1px solid #E2E8F0;
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-bottom: 22px;
+    }
+    .cat-filter-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .cat-filter-title { font-size: 12px; font-weight: 700; color: #334155; text-transform: uppercase; }
+    .cat-filter-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .cat-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      background: #FFFFFF;
+      border: 1px solid #CBD5E1;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #0F172A;
+      cursor: pointer;
     }
     .date-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
     .date-controls label { font-size: 12px; font-weight: 700; color: #334155; }
@@ -186,8 +474,88 @@ object HtmlReportGenerator {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
     }
-    canvas { width: 100%; height: 250px; display: block; }
+    canvas { width: 100%; height: 270px; display: block; }
+    #lineCanvas { height: 290px; cursor: crosshair; }
+    .donut-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+    }
+    .donut-wrap canvas {
+      width: 240px;
+      height: 240px;
+      flex: 0 0 auto;
+    }
+    .donut-legend {
+      flex: 1 1 210px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .legend-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      border-bottom: 1px solid #F1F5F9;
+      padding-bottom: 4px;
+    }
+    .legend-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .legend-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      flex: 0 0 auto;
+    }
+    .legend-name {
+      font-weight: 600;
+      color: #0F172A;
+      word-break: break-word;
+    }
+    .legend-val {
+      font-weight: 700;
+      color: #334155;
+      white-space: nowrap;
+    }
+    .line-tooltip {
+      margin-top: 8px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: #EFF6FF;
+      border: 1px solid #BFDBFE;
+      font-size: 12px;
+      font-weight: 600;
+      color: #1E3A8A;
+      min-height: 34px;
+      display: flex;
+      align-items: center;
+    }
+    .line-legend {
+      margin-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+    }
+    .line-legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #1E293B;
+    }
     .two-col {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
@@ -220,10 +588,16 @@ object HtmlReportGenerator {
       background: #F8FAFC;
       font-weight: 700;
     }
+    tfoot td {
+      background: #F8FAFC;
+      font-weight: 800;
+      border-top: 2px solid #CBD5E1;
+    }
     .text-right { text-align: right; }
     @media print {
       .no-print { display: none !important; }
       body { padding: 10px; }
+      .card { break-inside: avoid; }
     }
   </style>
 </head>
@@ -254,6 +628,17 @@ object HtmlReportGenerator {
       <button class="btn" onclick="quickYear(-1)">Año anterior</button>
       <button class="btn" onclick="quickAll()">Todo el historial</button>
     </div>
+  </div>
+
+  <div class="cat-filter-card no-print">
+    <div class="cat-filter-head">
+      <span class="cat-filter-title">Filtrar por categorías</span>
+      <div class="date-controls">
+        <button class="btn" onclick="toggleAllCategories(true)">Seleccionar todas</button>
+        <button class="btn" onclick="toggleAllCategories(false)">Ninguna</button>
+      </div>
+    </div>
+    <div id="categoryFilterList" class="cat-filter-list"></div>
   </div>
 
   <div class="kpi-grid">
@@ -289,7 +674,7 @@ object HtmlReportGenerator {
       <div class="card-title">
         <span>1. Flujo de Ingresos vs Gastos (Barras)</span>
       </div>
-      <canvas id="barCanvas" width="500" height="250"></canvas>
+      <canvas id="barCanvas" width="540" height="270"></canvas>
     </div>
     <div class="card">
       <div class="card-title">
@@ -299,20 +684,25 @@ object HtmlReportGenerator {
           <option value="INCOME">Ver Ingresos</option>
         </select>
       </div>
-      <canvas id="donutCanvas" width="500" height="250"></canvas>
+      <div class="donut-wrap">
+        <canvas id="donutCanvas" width="240" height="240"></canvas>
+        <div id="donutLegend" class="donut-legend"></div>
+      </div>
     </div>
   </div>
 
   <div class="card">
     <div class="card-title">
-      <span>3. Curva de Evolución Financiera (Ingresos, Gastos y Balance Neto)</span>
+      <span>3. Curva de Evolución Financiera (Totales y Categorías de Gasto)</span>
     </div>
-    <canvas id="lineCanvas" width="960" height="250"></canvas>
+    <canvas id="lineCanvas" width="960" height="290"></canvas>
+    <div id="lineTooltip" class="line-tooltip">Toca o pasa el cursor sobre un punto para ver fecha, categoría y cantidad.</div>
+    <div id="lineLegend" class="line-legend"></div>
   </div>
 
   <div class="two-col">
     <div class="card">
-      <div class="card-title">Proyecciones de Liquidez (3 y 6 Meses)</div>
+      <div class="card-title">Proyecciones de Liquidez</div>
       <table>
         <thead>
           <tr><th>Horizonte</th><th>Cálculo Base</th><th class="text-right">Liquidez Estimada</th></tr>
@@ -328,16 +718,7 @@ object HtmlReportGenerator {
             <td>Considerando pagos programados</td>
             <td class="text-right"><strong>${escapeHtml(FinancialEngine.money(metrics.projectedEOM))}</strong></td>
           </tr>
-          <tr>
-            <td><strong>Proyección a 3 Meses</strong></td>
-            <td>Flujo mensual constante</td>
-            <td class="text-right blue"><strong>${escapeHtml(FinancialEngine.money(proj3Months))}</strong></td>
-          </tr>
-          <tr>
-            <td><strong>Proyección a 6 Meses</strong></td>
-            <td>Flujo mensual constante</td>
-            <td class="text-right blue"><strong>${escapeHtml(FinancialEngine.money(proj6Months))}</strong></td>
-          </tr>
+          $projectionsHtml
         </tbody>
       </table>
     </div>
@@ -360,6 +741,7 @@ object HtmlReportGenerator {
         </tr>
       </thead>
       <tbody id="catTableBody"></tbody>
+      <tfoot id="catTableFoot"></tfoot>
     </table>
   </div>
 
@@ -385,11 +767,127 @@ object HtmlReportGenerator {
 
   <script>
     const RAW_MOVEMENTS = $safeJsonMovements;
-    const COLORS = ["#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#EC4899", "#06B6D4", "#64748B"];
+    const COLORS = ["#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#EC4899", "#06B6D4", "#64748B", "#14B8A6", "#F97316", "#6366F1", "#84CC16"];
+    const CAT_LINE_COLORS = ["#F59E0B", "#8B5CF6", "#EC4899", "#06B6D4", "#F97316", "#14B8A6", "#6366F1", "#84CC16", "#D946EF", "#0EA5E9"];
+    const ALL_CATEGORIES = Array.from(new Set(RAW_MOVEMENTS.map(m => m.category || "Sin categoría"))).sort((a, b) => a.localeCompare(b, "es"));
+    let selectedCategories = new Set(ALL_CATEGORIES);
+    let lastLineHitPoints = [];
 
     function fmtMoney(n) {
       const sign = n < 0 ? "-" : "";
       return sign + "$" + Math.abs(n).toLocaleString("es-MX", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    function fmtCompact(amount) {
+      if (!isFinite(amount) || Math.abs(amount) < 0.005) return "$0";
+      const sign = amount < 0 ? "-" : "";
+      const absVal = Math.abs(amount);
+      if (absVal >= 1000000) {
+        const tenths = Math.round((absVal / 1000000) * 10);
+        const w = Math.floor(tenths / 10), d = tenths % 10;
+        return sign + "$" + w + (d === 0 ? "" : "." + d) + " M";
+      }
+      if (absVal >= 1000) {
+        const kTenths = Math.round(absVal / 100);
+        if (kTenths >= 10000) {
+          const tenths = Math.round((absVal / 1000000) * 10);
+          const w = Math.floor(tenths / 10), d = tenths % 10;
+          return sign + "$" + w + (d === 0 ? "" : "." + d) + " M";
+        }
+        const w = Math.floor(kTenths / 10), d = kTenths % 10;
+        return sign + "$" + w + (d === 0 ? "" : "." + d) + " mil";
+      }
+      const cents = Math.round(absVal * 100);
+      if (cents % 100 === 0) return sign + "$" + (cents / 100);
+      if (cents % 10 === 0) return sign + "$" + (cents / 100).toFixed(1);
+      return sign + "$" + (cents / 100).toFixed(2);
+    }
+
+    function computeNiceScale(maxVal, minVal) {
+      const safeMin = minVal < 0 ? minVal : 0;
+      const safeMax = Math.max(maxVal, 1);
+      const span = Math.max(1, safeMax - safeMin);
+      const factors = [1, 2, 2.5, 5, 10];
+      let bestStep = 100, bestTop = 300, bestBottom = 0, bestCount = 4;
+
+      for (let intervals = 3; intervals <= 4; intervals++) {
+        const rawStep = span / intervals;
+        const exp = Math.floor(Math.log10(rawStep));
+        const mag = Math.pow(10, exp);
+        const frac = rawStep / mag;
+        let factor = factors.find(f => f >= frac - 1e-9) || 10;
+        let step = factor * mag;
+        let bottom = safeMin < 0 ? Math.floor(safeMin / step) * step : 0;
+        let top = bottom + step * intervals;
+        if (top + 1e-9 < safeMax) {
+          const nextIdx = factors.indexOf(factor) + 1;
+          factor = nextIdx < factors.length ? factors[nextIdx] : 10;
+          step = factor * mag;
+          bottom = safeMin < 0 ? Math.floor(safeMin / step) * step : 0;
+          top = bottom + step * intervals;
+        }
+        if (intervals === 3 || (top - bottom) < (bestTop - bestBottom)) {
+          bestStep = step;
+          bestBottom = bottom;
+          bestTop = top;
+          bestCount = intervals;
+        }
+      }
+      const ticks = [];
+      for (let i = 0; i <= bestCount; i++) {
+        ticks.push(bestBottom + bestStep * i);
+      }
+      return { ticks, min: bestBottom, max: Math.max(bestBottom + 1, bestTop) };
+    }
+
+    function computePercentTenths(entries) {
+      const total = entries.reduce((acc, x) => acc + Math.max(0, x[1]), 0);
+      if (total <= 0) return entries.map(() => 0);
+      const exacts = entries.map(x => (Math.max(0, x[1]) / total) * 1000);
+      const floors = exacts.map(v => Math.floor(v));
+      let rem = 1000 - floors.reduce((a, b) => a + b, 0);
+      const order = exacts.map((v, idx) => ({ idx, frac: v - floors[idx] })).sort((a, b) => b.frac - a.frac);
+      let cursor = 0;
+      while (rem > 0 && order.length > 0) {
+        floors[order[cursor % order.length].idx] += 1;
+        rem--;
+        cursor++;
+      }
+      return floors;
+    }
+
+    function initCategoryFilter() {
+      const container = document.getElementById("categoryFilterList");
+      container.replaceChildren();
+      ALL_CATEGORIES.forEach(cat => {
+        const label = document.createElement("label");
+        label.className = "cat-chip";
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "cat-checkbox";
+        cb.value = cat;
+        cb.checked = selectedCategories.has(cat);
+        cb.addEventListener("change", () => {
+          if (cb.checked) selectedCategories.add(cat);
+          else selectedCategories.delete(cat);
+          updateReport();
+        });
+
+        const span = document.createElement("span");
+        span.textContent = cat;
+
+        label.append(cb, span);
+        container.appendChild(label);
+      });
+    }
+
+    function toggleAllCategories(selectAll) {
+      selectedCategories = selectAll ? new Set(ALL_CATEGORIES) : new Set();
+      document.querySelectorAll(".cat-checkbox").forEach(cb => {
+        cb.checked = selectAll;
+      });
+      updateReport();
     }
 
     function quickRange(days) {
@@ -443,9 +941,11 @@ object HtmlReportGenerator {
       document.getElementById("groupingBadge").textContent = groupLabel;
 
       const filtered = RAW_MOVEMENTS.filter(m => {
+        const cat = m.category || "Sin categoría";
         const inDate = m.date >= s && m.date <= e;
-        const inSearch = !q || m.title.toLowerCase().includes(q) || m.category.toLowerCase().includes(q) || m.accountName.toLowerCase().includes(q);
-        return inDate && inSearch;
+        const inCat = ALL_CATEGORIES.length === 0 || selectedCategories.has(cat);
+        const inSearch = !q || m.title.toLowerCase().includes(q) || cat.toLowerCase().includes(q) || m.accountName.toLowerCase().includes(q);
+        return inDate && inCat && inSearch;
       });
 
       let inc = 0, exp = 0;
@@ -454,15 +954,17 @@ object HtmlReportGenerator {
 
       filtered.forEach(m => {
         const k = getBucketKey(m.date, diffDays);
-        if (!buckets[k]) buckets[k] = { inc: 0, exp: 0 };
+        const cat = m.category || "Sin categoría";
+        if (!buckets[k]) buckets[k] = { inc: 0, exp: 0, catExp: {} };
         if (m.type === "INCOME") {
           inc += m.amount;
           buckets[k].inc += m.amount;
-          catInc[m.category] = (catInc[m.category] || 0) + m.amount;
+          catInc[cat] = (catInc[cat] || 0) + m.amount;
         } else if (m.type === "EXPENSE") {
           exp += m.amount;
           buckets[k].exp += m.amount;
-          catExp[m.category] = (catExp[m.category] || 0) + m.amount;
+          buckets[k].catExp[cat] = (buckets[k].catExp[cat] || 0) + m.amount;
+          catExp[cat] = (catExp[cat] || 0) + m.amount;
         }
       });
 
@@ -476,16 +978,21 @@ object HtmlReportGenerator {
       const keys = Object.keys(buckets).sort();
       drawBarChart(keys, buckets);
       const donutType = document.getElementById("donutMode").value;
-      drawDonutChart(donutType === "INCOME" ? catInc : catExp);
-      drawLineChart(keys, buckets);
+      const activeCatMap = donutType === "INCOME" ? catInc : catExp;
+      drawDonutChart(activeCatMap);
+      const expenseCategories = Object.entries(catExp).sort((a, b) => b[1] - a[1]).map(x => x[0]);
+      drawLineChart(keys, buckets, expenseCategories);
 
-      // Category Table — DOM safe (sin innerHTML con datos de usuario)
+      // Category Table + Total Row — DOM safe (sin innerHTML con datos de usuario)
       const catBody = document.getElementById("catTableBody");
+      const catFoot = document.getElementById("catTableFoot");
       catBody.replaceChildren();
-      const activeCats = Object.entries(donutType === "INCOME" ? catInc : catExp).sort((a, b) => b[1] - a[1]);
-      const totalCat = activeCats.reduce((acc, x) => acc + x[1], 0) || 1;
-      activeCats.forEach(([cat, amt]) => {
-        const pct = ((amt / totalCat) * 100).toFixed(1);
+      catFoot.replaceChildren();
+      const activeCats = Object.entries(activeCatMap).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]);
+      const tenthsList = computePercentTenths(activeCats);
+      const totalCat = activeCats.reduce((acc, x) => acc + x[1], 0);
+      activeCats.forEach(([cat, amt], idx) => {
+        const pct = (tenthsList[idx] / 10).toFixed(1);
         const tr = document.createElement("tr");
 
         const tdCat = document.createElement("td");
@@ -508,6 +1015,20 @@ object HtmlReportGenerator {
         catBody.appendChild(tr);
       });
 
+      const footTr = document.createElement("tr");
+      const footLabel = document.createElement("td");
+      footLabel.textContent = "Total (" + activeCats.length + " categorías)";
+      const footType = document.createElement("td");
+      footType.textContent = donutType === "INCOME" ? "Ingresos" : "Gastos";
+      const footAmt = document.createElement("td");
+      footAmt.className = "text-right";
+      footAmt.textContent = fmtMoney(totalCat);
+      const footPct = document.createElement("td");
+      footPct.className = "text-right";
+      footPct.textContent = activeCats.length > 0 ? "100.0%" : "0.0%";
+      footTr.append(footLabel, footType, footAmt, footPct);
+      catFoot.appendChild(footTr);
+
       // Movements Table — DOM safe (sin innerHTML con datos de usuario)
       document.getElementById("movCount").textContent = String(filtered.length);
       const movBody = document.getElementById("movTableBody");
@@ -527,7 +1048,7 @@ object HtmlReportGenerator {
         tdTitle.appendChild(strongTitle);
 
         const tdCategory = document.createElement("td");
-        tdCategory.textContent = m.category;
+        tdCategory.textContent = m.category || "Sin categoría";
 
         const tdAccount = document.createElement("td");
         tdAccount.textContent = m.accountName;
@@ -551,94 +1072,338 @@ object HtmlReportGenerator {
       const ctx = c.getContext("2d");
       ctx.clearRect(0, 0, c.width, c.height);
       if (keys.length === 0) return;
-      const maxVal = Math.max(1, ...keys.map(k => Math.max(buckets[k].inc, buckets[k].exp)));
-      const padL = 45, padR = 15, padT = 20, padB = 35;
+
+      const rawMax = Math.max(1, ...keys.map(k => Math.max(buckets[k].inc, buckets[k].exp)));
+      const yScale = computeNiceScale(rawMax, 0);
+      const padL = 62, padR = 14, padT = 26, padB = 34;
       const w = c.width - padL - padR;
       const h = c.height - padT - padB;
+
+      // Eje Y con rejilla y cantidades
+      ctx.font = "10px sans-serif";
+      ctx.textBaseline = "middle";
+      yScale.ticks.forEach(tick => {
+        const ratio = (tick - yScale.min) / (yScale.max - yScale.min);
+        const y = padT + h - ratio * h;
+        ctx.strokeStyle = tick === 0 ? "#94A3B8" : "#E2E8F0";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(c.width - padR, y);
+        ctx.stroke();
+
+        ctx.fillStyle = "#475569";
+        ctx.textAlign = "right";
+        ctx.fillText(fmtCompact(tick), padL - 6, y);
+      });
+
       const step = w / keys.length;
+      const showLabelsEvery = keys.length > 10 ? Math.ceil(keys.length / 8) : 1;
 
       keys.forEach((k, idx) => {
         const b = buckets[k];
-        const x = padL + idx * step + step * 0.15;
-        const bw = Math.max(4, step * 0.32);
-        const incH = (b.inc / maxVal) * h;
-        const expH = (b.exp / maxVal) * h;
+        const groupCenter = padL + idx * step + step / 2;
+        const bw = Math.max(5, Math.min(26, step * 0.34));
+        const incX = groupCenter - bw - 1;
+        const expX = groupCenter + 1;
+
+        const incH = (b.inc / yScale.max) * h;
+        const expH = (b.exp / yScale.max) * h;
 
         ctx.fillStyle = "#10B981";
-        ctx.fillRect(x, padT + h - incH, bw, incH);
+        ctx.fillRect(incX, padT + h - incH, bw, incH);
         ctx.fillStyle = "#EF4444";
-        ctx.fillRect(x + bw + 2, padT + h - expH, bw, expH);
+        ctx.fillRect(expX, padT + h - expH, bw, expH);
 
-        ctx.fillStyle = "#475569";
-        ctx.font = "10px sans-serif";
-        ctx.fillText(k.slice(-5), x, c.height - 12);
+        // Cantidades encima de cada barra
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.font = "bold 9px sans-serif";
+        if (b.inc > 0) {
+          ctx.fillStyle = "#047857";
+          ctx.fillText(fmtCompact(b.inc), incX + bw / 2, Math.max(11, padT + h - incH - 2));
+        }
+        if (b.exp > 0) {
+          ctx.fillStyle = "#B91C1C";
+          ctx.fillText(fmtCompact(b.exp), expX + bw / 2, Math.max(11, padT + h - expH - 2));
+        }
+
+        if (idx % showLabelsEvery === 0 || idx === keys.length - 1) {
+          ctx.fillStyle = "#475569";
+          ctx.font = "10px sans-serif";
+          ctx.textBaseline = "top";
+          ctx.fillText(k.length > 7 ? k.slice(-5) : k, groupCenter, padT + h + 8);
+        }
       });
     }
 
     function drawDonutChart(catMap) {
       const c = document.getElementById("donutCanvas");
       const ctx = c.getContext("2d");
+      const legendEl = document.getElementById("donutLegend");
       ctx.clearRect(0, 0, c.width, c.height);
-      const entries = Object.entries(catMap).sort((a, b) => b[1] - a[1]);
-      const total = entries.reduce((acc, x) => acc + x[1], 0);
-      if (total <= 0) return;
+      legendEl.replaceChildren();
 
+      const entries = Object.entries(catMap).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]);
+      const total = entries.reduce((acc, x) => acc + x[1], 0);
+      if (total <= 0) {
+        const empty = document.createElement("div");
+        empty.className = "legend-name";
+        empty.textContent = "Sin datos en las categorías seleccionadas.";
+        legendEl.appendChild(empty);
+        return;
+      }
+
+      const tenthsList = computePercentTenths(entries);
       let angle = -Math.PI / 2;
-      const cx = 135, cy = 125, r = 85;
+      const cx = c.width / 2, cy = c.height / 2, r = 98, innerR = 50;
+
       entries.forEach(([cat, val], idx) => {
         const slice = (val / total) * Math.PI * 2;
+        const pctLabel = (tenthsList[idx] / 10).toFixed(1) + "%";
+        const color = COLORS[idx % COLORS.length];
+
         ctx.beginPath();
         ctx.moveTo(cx, cy);
         ctx.arc(cx, cy, r, angle, angle + slice);
         ctx.closePath();
-        ctx.fillStyle = COLORS[idx % COLORS.length];
+        ctx.fillStyle = color;
         ctx.fill();
+
+        // Etiqueta dentro de la rebanada cuando cabe sin tapar vecinas
+        if (slice >= 0.45) {
+          const midAngle = angle + slice / 2;
+          const labelR = (r + innerR) / 2;
+          const lx = cx + Math.cos(midAngle) * labelR;
+          const ly = cy + Math.sin(midAngle) * labelR;
+          ctx.fillStyle = "#FFFFFF";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.font = "bold 10px sans-serif";
+          ctx.fillText(pctLabel, lx, ly - 5);
+          ctx.font = "9px sans-serif";
+          ctx.fillText(fmtCompact(val), lx, ly + 6);
+        }
+
+        // Leyenda DOM segura con % y cantidad siempre visibles
+        const row = document.createElement("div");
+        row.className = "legend-row";
+        const left = document.createElement("div");
+        left.className = "legend-left";
+        const dot = document.createElement("span");
+        dot.className = "legend-dot";
+        dot.style.backgroundColor = color;
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "legend-name";
+        nameSpan.textContent = cat;
+        left.append(dot, nameSpan);
+
+        const valSpan = document.createElement("span");
+        valSpan.className = "legend-val";
+        valSpan.textContent = pctLabel + " • " + fmtMoney(val);
+
+        row.append(left, valSpan);
+        legendEl.appendChild(row);
+
         angle += slice;
       });
+
       ctx.beginPath();
-      ctx.arc(cx, cy, 48, 0, Math.PI * 2);
+      ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
       ctx.fillStyle = "#FFFFFF";
       ctx.fill();
 
-      entries.slice(0, 6).forEach(([cat, val], idx) => {
-        const ly = 35 + idx * 30;
-        ctx.fillStyle = COLORS[idx % COLORS.length];
-        ctx.fillRect(255, ly - 10, 12, 12);
-        ctx.fillStyle = "#0F172A";
-        ctx.font = "12px sans-serif";
-        const pct = Math.round((val / total) * 100);
-        ctx.fillText(cat + " (" + pct + "% - " + fmtMoney(val) + ")", 274, ly);
-      });
+      ctx.fillStyle = "#64748B";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = "bold 10px sans-serif";
+      ctx.fillText("TOTAL", cx, cy - 8);
+      ctx.fillStyle = "#0F172A";
+      ctx.font = "bold 12px sans-serif";
+      ctx.fillText(fmtCompact(total), cx, cy + 8);
     }
 
-    function drawLineChart(keys, buckets) {
+    function drawLineChart(keys, buckets, expenseCategories, highlightedPoint) {
       const c = document.getElementById("lineCanvas");
       const ctx = c.getContext("2d");
+      const legendEl = document.getElementById("lineLegend");
       ctx.clearRect(0, 0, c.width, c.height);
+      legendEl.replaceChildren();
+      lastLineHitPoints = [];
+
       if (keys.length === 0) return;
-      const maxVal = Math.max(1, ...keys.map(k => Math.max(buckets[k].inc, buckets[k].exp, Math.abs(buckets[k].inc - buckets[k].exp))));
-      const padL = 50, padR = 20, padT = 20, padB = 35;
+
+      let rawMin = 0, rawMax = 1;
+      keys.forEach(k => {
+        const b = buckets[k];
+        const net = b.inc - b.exp;
+        rawMax = Math.max(rawMax, b.inc, b.exp, net);
+        rawMin = Math.min(rawMin, net);
+        expenseCategories.forEach(cat => {
+          rawMax = Math.max(rawMax, b.catExp[cat] || 0);
+        });
+      });
+
+      const yScale = computeNiceScale(rawMax, rawMin);
+      const padL = 66, padR = 22, padT = 20, padB = 38;
       const w = c.width - padL - padR;
       const h = c.height - padT - padB;
+      const rangeY = Math.max(1, yScale.max - yScale.min);
 
-      function plot(series, color) {
+      // Rejilla y marcas eje Y
+      ctx.font = "11px sans-serif";
+      ctx.textBaseline = "middle";
+      yScale.ticks.forEach(tick => {
+        const y = padT + h - ((tick - yScale.min) / rangeY) * h;
+        ctx.strokeStyle = Math.abs(tick) < 1e-6 ? "#94A3B8" : "#E2E8F0";
+        ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2.5;
+        ctx.moveTo(padL, y);
+        ctx.lineTo(c.width - padR, y);
+        ctx.stroke();
+
+        ctx.fillStyle = "#475569";
+        ctx.textAlign = "right";
+        ctx.fillText(fmtCompact(tick), padL - 8, y);
+      });
+
+      // Marcas eje X (fechas/meses)
+      const xLabelEvery = keys.length > 10 ? Math.ceil(keys.length / 8) : 1;
+      keys.forEach((k, idx) => {
+        const x = padL + (keys.length === 1 ? w / 2 : (idx / (keys.length - 1)) * w);
+        ctx.strokeStyle = "#F1F5F9";
+        ctx.beginPath();
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, padT + h);
+        ctx.stroke();
+
+        if (idx % xLabelEvery === 0 || idx === keys.length - 1) {
+          ctx.fillStyle = "#475569";
+          ctx.font = "11px sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "top";
+          ctx.fillText(k, x, padT + h + 10);
+        }
+      });
+
+      const allSeries = [
+        { name: "Ingresos", color: "#10B981", width: 2.8, getVal: b => b.inc },
+        { name: "Gastos", color: "#EF4444", width: 2.8, getVal: b => b.exp },
+        { name: "Balance Neto", color: "#2563EB", width: 2.8, getVal: b => b.inc - b.exp }
+      ];
+      expenseCategories.forEach((cat, idx) => {
+        allSeries.push({
+          name: cat,
+          color: CAT_LINE_COLORS[idx % CAT_LINE_COLORS.length],
+          width: 2.0,
+          getVal: b => b.catExp[cat] || 0
+        });
+      });
+
+      allSeries.forEach(s => {
+        ctx.beginPath();
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = s.width;
+        const pts = [];
         keys.forEach((k, idx) => {
+          const val = s.getVal(buckets[k]);
           const x = padL + (keys.length === 1 ? w / 2 : (idx / (keys.length - 1)) * w);
-          const y = padT + h - (series(buckets[k]) / maxVal) * h;
+          const y = padT + h - ((val - yScale.min) / rangeY) * h;
+          pts.push({ x, y, dateKey: k, category: s.name, amount: val, color: s.color });
           if (idx === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         });
         ctx.stroke();
-      }
 
-      plot(b => b.inc, "#10B981");
-      plot(b => b.exp, "#EF4444");
-      plot(b => Math.max(0, b.inc - b.exp), "#2563EB");
+        pts.forEach(pt => {
+          lastLineHitPoints.push(pt);
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = pt.color;
+          ctx.fill();
+        });
+
+        // Leyenda debajo de la gráfica (punto + nombre completo, sin texto sobre líneas)
+        const item = document.createElement("div");
+        item.className = "line-legend-item";
+        const dot = document.createElement("span");
+        dot.className = "legend-dot";
+        dot.style.backgroundColor = s.color;
+        const labelSpan = document.createElement("span");
+        labelSpan.textContent = s.name;
+        item.append(dot, labelSpan);
+        legendEl.appendChild(item);
+      });
+
+      if (highlightedPoint) {
+        ctx.beginPath();
+        ctx.arc(highlightedPoint.x, highlightedPoint.y, 7, 0, Math.PI * 2);
+        ctx.strokeStyle = highlightedPoint.color;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
     }
 
+    function handleLinePointer(ev) {
+      const c = document.getElementById("lineCanvas");
+      if (!c || lastLineHitPoints.length === 0) return;
+      const rect = c.getBoundingClientRect();
+      const clientX = ev.touches && ev.touches.length ? ev.touches[0].clientX : ev.clientX;
+      const clientY = ev.touches && ev.touches.length ? ev.touches[0].clientY : ev.clientY;
+      const scaleX = c.width / rect.width;
+      const scaleY = c.height / rect.height;
+      const px = (clientX - rect.left) * scaleX;
+      const py = (clientY - rect.top) * scaleY;
+
+      let nearest = null;
+      let bestDist = Infinity;
+      lastLineHitPoints.forEach(pt => {
+        const d = Math.hypot(pt.x - px, pt.y - py);
+        if (d < bestDist) {
+          bestDist = d;
+          nearest = pt;
+        }
+      });
+
+      if (nearest && bestDist <= 38) {
+        document.getElementById("lineTooltip").textContent =
+          "Fecha: " + nearest.dateKey + " • Categoría: " + nearest.category + " • Cantidad: " + fmtMoney(nearest.amount);
+        // Redibujar con punto resaltado usando el último estado
+        const s = document.getElementById("startDate").value || "2000-01-01";
+        const e = document.getElementById("endDate").value || "2099-12-31";
+        const q = (document.getElementById("searchBox").value || "").toLowerCase();
+        const d1 = new Date(s + "T00:00:00");
+        const d2 = new Date(e + "T00:00:00");
+        const diffDays = Math.max(1, Math.round((d2 - d1) / 86400000) + 1);
+        const filtered = RAW_MOVEMENTS.filter(m => {
+          const cat = m.category || "Sin categoría";
+          return m.date >= s && m.date <= e && (ALL_CATEGORIES.length === 0 || selectedCategories.has(cat)) &&
+            (!q || m.title.toLowerCase().includes(q) || cat.toLowerCase().includes(q) || m.accountName.toLowerCase().includes(q));
+        });
+        const buckets = {}, catExp = {};
+        filtered.forEach(m => {
+          const k = getBucketKey(m.date, diffDays);
+          const cat = m.category || "Sin categoría";
+          if (!buckets[k]) buckets[k] = { inc: 0, exp: 0, catExp: {} };
+          if (m.type === "INCOME") buckets[k].inc += m.amount;
+          else if (m.type === "EXPENSE") {
+            buckets[k].exp += m.amount;
+            buckets[k].catExp[cat] = (buckets[k].catExp[cat] || 0) + m.amount;
+            catExp[cat] = (catExp[cat] || 0) + m.amount;
+          }
+        });
+        const keys = Object.keys(buckets).sort();
+        const expenseCategories = Object.entries(catExp).sort((a, b) => b[1] - a[1]).map(x => x[0]);
+        drawLineChart(keys, buckets, expenseCategories, nearest);
+      }
+    }
+
+    const lineCanvasEl = document.getElementById("lineCanvas");
+    lineCanvasEl.addEventListener("mousemove", handleLinePointer);
+    lineCanvasEl.addEventListener("click", handleLinePointer);
+    lineCanvasEl.addEventListener("touchstart", handleLinePointer, { passive: true });
+
+    initCategoryFilter();
     updateReport();
   </script>
 </body>

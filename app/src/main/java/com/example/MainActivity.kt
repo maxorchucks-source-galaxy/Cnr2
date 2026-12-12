@@ -1788,6 +1788,16 @@ fun FlujoControlNativeApp(
                 vm.exportCopilotSessionText(sessionId) { fileName, content ->
                   onShareDocumentFile(fileName, content, "text/plain")
                 }
+              },
+              onExportSessionHtmlSave = { sessionId ->
+                vm.exportCopilotSessionHtml(sessionId) { fileName, content ->
+                  onSaveDocumentFile(fileName, content, "text/html")
+                }
+              },
+              onExportSessionHtmlShare = { sessionId ->
+                vm.exportCopilotSessionHtml(sessionId) { fileName, content ->
+                  onShareDocumentFile(fileName, content, "text/html")
+                }
               }
             )
           }
@@ -1882,6 +1892,36 @@ fun FlujoControlNativeApp(
             },
             onShareHtmlReport = { periodLabel, startDate, endDate, accountId ->
               vm.exportHtmlReportAsync(periodLabel, startDate, endDate, accountId) { html ->
+                onShareDocumentFile(
+                  "Reporte_Ejecutivo_FlujoControl_${FinancialEngine.todayISO()}.html",
+                  html,
+                  "text/html"
+                )
+              }
+            },
+            onExportHtmlWithHorizon = { periodLabel, startDate, endDate, accountId, customHorizonMonths ->
+              vm.exportHtmlReportAsync(
+                periodLabel = periodLabel,
+                startDate = startDate,
+                endDate = endDate,
+                selectedAccountId = accountId,
+                customHorizonMonths = customHorizonMonths
+              ) { html ->
+                onSaveDocumentFile(
+                  "Reporte_Ejecutivo_FlujoControl_${FinancialEngine.todayISO()}.html",
+                  html,
+                  "text/html"
+                )
+              }
+            },
+            onShareHtmlWithHorizon = { periodLabel, startDate, endDate, accountId, customHorizonMonths ->
+              vm.exportHtmlReportAsync(
+                periodLabel = periodLabel,
+                startDate = startDate,
+                endDate = endDate,
+                selectedAccountId = accountId,
+                customHorizonMonths = customHorizonMonths
+              ) { html ->
                 onShareDocumentFile(
                   "Reporte_Ejecutivo_FlujoControl_${FinancialEngine.todayISO()}.html",
                   html,

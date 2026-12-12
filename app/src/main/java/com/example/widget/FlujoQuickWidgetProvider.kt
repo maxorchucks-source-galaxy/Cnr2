@@ -101,14 +101,19 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
       val upcoming = obligations
         .filter { !it.done && !FinancialEngine.isObligationPaidThisPeriod(it, linkedAccount = it.linkedAccountId?.let { id -> accountsById[id] }) }
         .map { ob ->
-          val due = FinancialEngine.nextDueDate(ob)
+          val linkedAcc = ob.linkedAccountId?.let { id -> accountsById[id] }
+          val due = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = linkedAcc)
           Triple(ob, due, FinancialEngine.daysUntil(due))
         }
         .sortedBy { it.third }
         .firstOrNull()
 
       val nextDueText = if (upcoming != null) {
-        val prefix = if (upcoming.first.isCutoffNotice) "Corte:" else "Próx:"
+        val prefix = when {
+          upcoming.first.isCutoffNotice -> "Corte:"
+          upcoming.third < 0 -> "Vencido:"
+          else -> "Próx:"
+        }
         "$prefix ${upcoming.first.title} (${upcoming.second.takeLast(5)})"
       } else {
         "Sin pagos próximos"

@@ -199,19 +199,23 @@ class NotificationReceiver : BroadcastReceiver() {
         val dueSuffix = paymentDueDay?.let { " Tu fecha límite de pago es el día $it." } ?: ""
         return "Aviso: hoy es el corte de tu tarjeta $cardLabel. Esto no es un pago.$dueSuffix"
       }
+      val dueIso = FinancialEngine.nextUnpaidDueDateIso(ob)
+      val isOverdue = FinancialEngine.daysUntil(dueIso) < 0
+      val dueLabel = if (isOverdue) "Venció: $dueIso (atrasado)" else "Vence: $dueIso"
+      val dateLabel = if (isOverdue) "Vencido: $dueIso (atrasado)" else "Fecha: $dueIso"
       if (hideAmounts) {
         return when {
           ob.type == "INCOME" ->
-            "Tienes un ingreso programado$catBadge (${FinancialEngine.reminderBadgeLabel(ob)}) • Fecha: ${FinancialEngine.nextDueDate(ob)}"
+            "Tienes un ingreso programado$catBadge (${FinancialEngine.reminderBadgeLabel(ob)}) • $dateLabel"
           else ->
-            "Tienes un compromiso financiero próximo$catBadge (${FinancialEngine.reminderBadgeLabel(ob)}) • Vence: ${FinancialEngine.nextDueDate(ob)}"
+            "Tienes un compromiso financiero próximo$catBadge (${FinancialEngine.reminderBadgeLabel(ob)}) • $dueLabel"
         }
       }
       return when {
         ob.type == "INCOME" ->
-          "Recibirás ${FinancialEngine.money(ob.amount)}$catBadge (${FinancialEngine.reminderBadgeLabel(ob)}) • Fecha: ${FinancialEngine.nextDueDate(ob)}"
+          "Recibirás ${FinancialEngine.money(ob.amount)}$catBadge (${FinancialEngine.reminderBadgeLabel(ob)}) • $dateLabel"
         else ->
-          "Recuerda cubrir ${FinancialEngine.money(ob.amount)}$catBadge (${FinancialEngine.reminderBadgeLabel(ob)}) • Vence: ${FinancialEngine.nextDueDate(ob)}"
+          "Recuerda cubrir ${FinancialEngine.money(ob.amount)}$catBadge (${FinancialEngine.reminderBadgeLabel(ob)}) • $dueLabel"
       }
     }
 

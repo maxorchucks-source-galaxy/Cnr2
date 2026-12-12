@@ -1520,7 +1520,7 @@ object FinancialEngine {
     return cmp >= 0
   }
 
-  internal fun nextUnpaidDueDateIso(
+  fun nextUnpaidDueDateIso(
     ob: ObligationEntity,
     referenceDateIso: String = todayISO(),
     cardAccount: AccountEntity? = null
@@ -1530,28 +1530,27 @@ object FinancialEngine {
     }
     val refDate = parseIsoDateOrNull(referenceDateIso) ?: todayLocalDate()
     val explicitDue = parseIsoDateOrNull(ob.dueDate)
-    val startAnchor = when {
-      explicitDue != null && !explicitDue.isBefore(refDate) -> explicitDue
-      ob.lastPaidKey != null && ob.lastPaidKey.startsWith("M-") && ob.lastPaidKey.length == 9 -> {
-        val y = ob.lastPaidKey.substring(2, 6).toIntOrNull()
-        val m = ob.lastPaidKey.substring(7, 9).toIntOrNull()
-        if (y != null && m != null && m in 1..12) {
-          val ym = YearMonth.of(y, m)
-          ym.atDay(resolveEffectiveDayOfMonth(ym, ob.dayOfMonth ?: explicitDue?.dayOfMonth))
-        } else {
-          refDate
-        }
-      }
-      else -> {
-        parseIsoDateOrNull(
-          dueDateForPaymentPeriodKey(ob, referenceDateIso, cardAccount?.cutoffDay)
-        ) ?: refDate
-      }
-    }
-
     val maxSteps = max(24, (ob.totalInstallments ?: 12) + 6)
+
     return when (ob.frequency) {
       "WEEKLY" -> {
+        val targetDow = (ob.dayOfWeek ?: explicitDue?.let { dayOfWeekZeroSunday(it) } ?: 1).coerceIn(0, 6)
+        val refSunday = refDate.minusDays(dayOfWeekZeroSunday(refDate).toLong())
+        val thisWeekCandidate = refSunday.plusDays(targetDow.toLong())
+        val lastPaidSunday = ob.lastPaidKey
+          ?.takeIf { it.startsWith("W-") }
+          ?.let { parseIsoDateOrNull(it.removePrefix("W-")) }
+
+        val startAnchor = when {
+          explicitDue != null && !explicitDue.isBefore(refDate) -> explicitDue
+          lastPaidSunday != null && ChronoUnit.WEEKS.between(lastPaidSunday, refSunday) in 0L..(maxSteps - 2).toLong() ->
+            lastPaidSunday.plusDays(targetDow.toLong())
+          explicitDue != null && explicitDue.isBefore(refDate) &&
+            ChronoUnit.WEEKS.between(explicitDue, refDate) <= (maxSteps - 2).toLong() ->
+            explicitDue
+          else -> thisWeekCandidate
+        }
+
         var cursor = startAnchor
         for (i in 0 until maxSteps) {
           val iso = cursor.format(strictIsoFormatter)
@@ -1563,9 +1562,41 @@ object FinancialEngine {
         }
         cursor.format(strictIsoFormatter)
       }
+
       "BIMONTHLY" -> {
-        var ym = YearMonth.from(startAnchor)
-        val targetDay = ob.dayOfMonth ?: explicitDue?.dayOfMonth
+        val targetDay = ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+        val anchor = resolveBimonthlyAnchorMonth(ob)
+        val refYm = YearMonth.from(refDate)
+        val currentBimesterDueYm = if (isBimonthlyDueMonth(ob, refYm.year, refYm.monthValue)) {
+          refYm
+        } else {
+          refYm.minusMonths(1)
+        }
+        val parsedLastPaidYm = ob.lastPaidKey
+          ?.takeIf { it.startsWith("B-") }
+          ?.split('-')
+          ?.let { parts ->
+            val a = parts.getOrNull(1)?.toIntOrNull()
+            val biIdx = parts.getOrNull(2)?.toLongOrNull()
+            if (a != null && biIdx != null && a == anchor) {
+              val totalMonths = biIdx * 2L + (a - 1).toLong()
+              val y = Math.floorDiv(totalMonths, 12L).toInt()
+              val m = Math.floorMod(totalMonths, 12L).toInt() + 1
+              YearMonth.of(y, m)
+            } else null
+          }
+
+        val startYm = when {
+          explicitDue != null && !explicitDue.isBefore(refDate) -> YearMonth.from(explicitDue)
+          parsedLastPaidYm != null && ChronoUnit.MONTHS.between(parsedLastPaidYm, refYm) in 0L..(maxSteps * 2 - 2).toLong() ->
+            parsedLastPaidYm
+          explicitDue != null && explicitDue.isBefore(refDate) &&
+            ChronoUnit.MONTHS.between(YearMonth.from(explicitDue), refYm) <= (maxSteps * 2 - 2).toLong() ->
+            YearMonth.from(explicitDue)
+          else -> currentBimesterDueYm
+        }
+
+        var ym = startYm
         for (i in 0 until maxSteps * 2) {
           if (isBimonthlyDueMonth(ob, ym.year, ym.monthValue)) {
             val candidate = ym.atDay(resolveEffectiveDayOfMonth(ym, targetDay))
@@ -1577,11 +1608,33 @@ object FinancialEngine {
           }
           ym = ym.plusMonths(1)
         }
-        startAnchor.format(strictIsoFormatter)
+        startYm.atDay(resolveEffectiveDayOfMonth(startYm, targetDay)).format(strictIsoFormatter)
       }
+
       else -> {
-        var ym = YearMonth.from(startAnchor)
-        val targetDay = ob.dayOfMonth ?: explicitDue?.dayOfMonth
+        val targetDay = ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+        val refYm = YearMonth.from(refDate)
+        val parsedLastPaidYm = ob.lastPaidKey
+          ?.takeIf { it.startsWith("M-") && it.length == 9 }
+          ?.let { key ->
+            val y = key.substring(2, 6).toIntOrNull()
+            val m = key.substring(7, 9).toIntOrNull()
+            if (y != null && m != null && m in 1..12) YearMonth.of(y, m) else null
+          }
+
+        val startYm = when {
+          explicitDue != null && !explicitDue.isBefore(refDate) -> YearMonth.from(explicitDue)
+          parsedLastPaidYm != null && ChronoUnit.MONTHS.between(parsedLastPaidYm, refYm) in 0L..(maxSteps - 2).toLong() ->
+            parsedLastPaidYm
+          explicitDue != null && explicitDue.isBefore(refDate) &&
+            ChronoUnit.MONTHS.between(YearMonth.from(explicitDue), refYm) <= (maxSteps - 2).toLong() ->
+            YearMonth.from(explicitDue)
+          cardAccount != null && cardAccount.type == "CREDIT" && cardAccount.cutoffDay != null && cardAccount.cutoffDay in 1..31 ->
+            YearMonth.from(statementCycleDueDate(cardAccount.cutoffDay, cardAccount.paymentDueDay ?: targetDay, referenceDateIso))
+          else -> refYm
+        }
+
+        var ym = startYm
         for (i in 0 until maxSteps) {
           val candidate = ym.atDay(resolveEffectiveDayOfMonth(ym, targetDay))
           val iso = candidate.format(strictIsoFormatter)
@@ -1591,7 +1644,7 @@ object FinancialEngine {
           }
           ym = ym.plusMonths(1)
         }
-        startAnchor.format(strictIsoFormatter)
+        startYm.atDay(resolveEffectiveDayOfMonth(startYm, targetDay)).format(strictIsoFormatter)
       }
     }
   }
@@ -2375,10 +2428,11 @@ object FinancialEngine {
     obligations: List<ObligationEntity>,
     budgets: List<BudgetEntity>,
     goals: List<GoalEntity>,
-    creditCardReceipts: List<CreditCardPaymentReceiptEntity> = emptyList()
+    creditCardReceipts: List<CreditCardPaymentReceiptEntity> = emptyList(),
+    referenceDateIso: String? = null
   ): FinancialMetrics {
     // 1. Una sola pasada O(A) sobre cuentas en centavos exactos (`Cents`)
-    val todayDate = todayLocalDate()
+    val todayDate = referenceDateIso?.let { parseIsoDateOrNull(it) } ?: todayLocalDate()
     val todayIso = todayDate.format(strictIsoFormatter)
     val activeAccounts = ArrayList<AccountEntity>(accounts.size)
     val cancelledAccounts = ArrayList<AccountEntity>()
@@ -2585,12 +2639,12 @@ object FinancialEngine {
     for (o in obligations) {
       if (!o.done && (o.totalInstallments == null || (o.paidInstallments ?: 0) < o.totalInstallments)) {
         val linkedAcc = o.linkedAccountId?.let { accountsById[it] }
-        val due = nextDueDate(o)
+        val due = nextUnpaidDueDateIso(o, todayIso, linkedAcc)
         activeObs.add(
           ObligationWithDue(
             obligation = o,
             due = due,
-            days = daysUntil(due),
+            days = daysUntil(due, todayIso),
             paid = isObligationPaidThisPeriod(o, todayIso, linkedAcc),
             dueDayAdjustmentLabel = dueDayAdjustmentNote(o, due)
           )
