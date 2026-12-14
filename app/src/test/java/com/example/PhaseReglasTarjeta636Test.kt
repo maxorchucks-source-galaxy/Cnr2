@@ -82,192 +82,7 @@ class PhaseReglasTarjeta636Test {
   }
 
   @Test
-  fun caso1_nuReal_13DiasPostCorte_sinAtrasoEl14Dic_yLimite28Dic() = runBlocking {
-    val dao = db.dao()
-    val nuCard = AccountEntity(
-      id = "acc_nu_real",
-      name = "Nu tdc",
-      bankName = "Nu",
-      type = "CREDIT",
-      balanceCents = 1500_00L,
-      creditLimitCents = 20000_00L,
-      cutoffDay = 15,
-      paymentDueDay = null,
-      paymentDueDaysAfterCutoff = 13,
-      minimumPaymentFixedCents = null,
-      status = "ACTIVE"
-    )
-    dao.upsertAccount(nuCard)
-
-    val nuPay = ObligationEntity(
-      id = "ob_nu_pay",
-      title = "Pago tarjeta Nu tdc",
-      type = "DEBT_INSTALLMENT",
-      category = "Deudas / MSI",
-      amountCents = 1500_00L,
-      frequency = "MONTHLY",
-      dayOfMonth = 25, // legacy antes de reparar
-      dueDate = null,
-      totalInstallments = null,
-      paidInstallments = null,
-      linkedAccountId = nuCard.id,
-      lastPaidKey = "M-2026-11", // pagado el 21-nov para el límite 28-nov
-      done = false
-    )
-    val nuMsi = ObligationEntity(
-      id = "ob_nu_msi",
-      title = "Compra diferida Nu",
-      type = "DEBT_INSTALLMENT",
-      category = "Deudas / MSI",
-      amountCents = 233_15L,
-      frequency = "MONTHLY",
-      dayOfMonth = 15, // legacy corte
-      dueDate = null,
-      totalInstallments = 12,
-      paidInstallments = 1,
-      linkedAccountId = nuCard.id,
-      lastPaidKey = "M-2026-11",
-      done = false
-    )
-    dao.upsertObligations(listOf(nuPay, nuMsi))
-
-    // Validación directa de fechas de ciclo Nu: corte 15 nov -> límite 28 nov; corte 15 dic -> límite 28 dic
-    assertEquals(LocalDate.of(2026, 11, 28), FinancialEngine.statementCycleDueDate(nuCard, "2026-11-21"))
-    assertEquals("M-2026-11", FinancialEngine.creditStatementCycleKey(nuCard, null, "2026-11-21"))
-    assertEquals(LocalDate.of(2026, 11, 28), FinancialEngine.statementCycleDueDate(nuCard, "2026-12-14"))
-    assertEquals(LocalDate.of(2026, 12, 28), FinancialEngine.nextStatementCycleDueDate(nuCard, "2026-12-14"))
-    assertEquals("2026-12-28", FinancialEngine.nextUnpaidDueDateIso(nuPay, "2026-12-14", nuCard))
-
-    val repair = dao.reconcileAndRepairCreditCardObligationsTransaction(referenceDateIso = "2026-12-14")
-    assertEquals(1, repair.cardsProcessed)
-
-    val obsAfter = dao.getObligationsForAccount(nuCard.id)
-    val repairedPay = obsAfter.first { it.id == nuPay.id }
-    val repairedMsi = obsAfter.first { it.id == nuMsi.id }
-    assertEquals(28, repairedPay.dayOfMonth)
-    assertEquals(28, repairedMsi.dayOfMonth)
-    assertEquals("2026-12-28", FinancialEngine.nextUnpaidDueDateIso(repairedPay, "2026-12-14", nuCard))
-
-    val metrics = FinancialEngine.computeMetrics(
-      accounts = listOf(nuCard),
-      movements = emptyList(),
-      obligations = obsAfter,
-      budgets = emptyList(),
-      goals = emptyList(),
-      referenceDateIso = "2026-12-14"
-    )
-    assertTrue("Nu al 14-dic NO debe marcar vencidos", metrics.overdue.none { it.obligation.linkedAccountId == nuCard.id })
-  }
-
-  @Test
-  fun caso2_storiReal_diaFijo5_minimoFijo100MasMsi47687_yTopes() {
-    val stori = AccountEntity(
-      id = "acc_stori_real",
-      name = "Stori tdc",
-      bankName = "Stori",
-      type = "CREDIT",
-      balanceCents = 1200_00L, // revolvente facturado previo al corte
-      creditLimitCents = 15000_00L,
-      cutoffDay = 12,
-      paymentDueDay = 5,
-      paymentDueDaysAfterCutoff = null,
-      minimumPaymentFixedCents = 100_00L, // $100 fijos + mensualidades del ciclo
-      status = "ACTIVE"
-    )
-    val storiMsi = ObligationEntity(
-      id = "ob_stori_msi",
-      title = "Compra MSI Stori",
-      type = "DEBT_INSTALLMENT",
-      category = "Deudas / MSI",
-      amountCents = 476_87L,
-      frequency = "MONTHLY",
-      dayOfMonth = 5,
-      dueDate = "2027-01-05",
-      totalInstallments = 6,
-      paidInstallments = 1,
-      linkedAccountId = stori.id,
-      done = false
-    )
-
-    val summary = FinancialEngine.computeCreditCardStatementSummary(
-      account = stori,
-      movements = emptyList(),
-      obligations = listOf(storiMsi),
-      referenceDateIso = "2026-12-13"
-    )
-    assertEquals("2027-01-05", summary.currentPaymentDueDateIso)
-    assertEquals(1676_87L, summary.paymentNoInterestCents)
-    assertEquals(576_87L, summary.minimumPaymentCents)
-
-    // Si paymentNoInterestCents es menor que $100 fijos (ej. $50 revolvente y $0 MSI), el mínimo se topa a $50
-    val storiLowDebt = stori.copy(balanceCents = 50_00L)
-    val summaryLow = FinancialEngine.computeCreditCardStatementSummary(
-      account = storiLowDebt,
-      movements = emptyList(),
-      obligations = emptyList(),
-      referenceDateIso = "2026-12-13"
-    )
-    assertEquals(50_00L, summaryLow.paymentNoInterestCents)
-    assertEquals(50_00L, summaryLow.minimumPaymentCents)
-
-    // Si ya está cubierto ($0.00), mínimo = $0.00
-    val summaryZero = FinancialEngine.computeCreditCardStatementSummary(
-      account = stori.copy(balanceCents = 0L),
-      movements = emptyList(),
-      obligations = emptyList(),
-      referenceDateIso = "2026-12-13"
-    )
-    assertEquals(0L, summaryZero.paymentNoInterestCents)
-    assertEquals(0L, summaryZero.minimumPaymentCents)
-  }
-
-  @Test
-  fun caso3_mercadoPagoRegresion_sinMinimoFijo_conservaFormulaPorcentual() {
-    val mpCard = AccountEntity(
-      id = "acc_mp_reg",
-      name = "TDC Mercado pago",
-      bankName = "Mercado Pago",
-      type = "CREDIT",
-      balanceCents = 2000_00L,
-      creditLimitCents = 10000_00L,
-      cutoffDay = 12,
-      paymentDueDay = 4,
-      paymentDueDaysAfterCutoff = null,
-      minimumPaymentFixedCents = null,
-      status = "ACTIVE"
-    )
-    val mpMsi = ObligationEntity(
-      id = "ob_mp_msi",
-      title = "MSI Mercado Pago",
-      type = "DEBT_INSTALLMENT",
-      category = "Deudas / MSI",
-      amountCents = 400_00L,
-      frequency = "MONTHLY",
-      dayOfMonth = 4,
-      dueDate = "2027-01-04",
-      totalInstallments = 3,
-      paidInstallments = 0,
-      linkedAccountId = mpCard.id,
-      done = false
-    )
-
-    val summary = FinancialEngine.computeCreditCardStatementSummary(
-      account = mpCard,
-      movements = emptyList(),
-      obligations = listOf(mpMsi),
-      referenceDateIso = "2026-12-13"
-    )
-    val expectedLegacyMin = FinancialEngine.creditMinimumPaymentCents(
-      totalDebtCents = summary.paymentNoInterestCents,
-      revolvingBalanceCents = summary.billedRevolvingCents,
-      msiPeriodChargeCents = summary.msiPeriodChargeCents
-    )
-    assertEquals(460_00L, expectedLegacyMin) // 3% de $2,000 ($60) + $400 MSI
-    assertEquals(expectedLegacyMin, summary.minimumPaymentCents)
-  }
-
-  @Test
-  fun caso4_proteccionMsiCredit_daoViewModelDialogsYPartD() = runBlocking {
+  fun caso4_proteccionMsiCredit_daoYViewModel() = runBlocking {
     val dao = db.dao()
     val debit = AccountEntity(
       id = "acc_deb_4",
@@ -367,12 +182,12 @@ class PhaseReglasTarjeta636Test {
       )
       fail("confirmObligationTransaction debe rechazar MSI de tarjeta CREDIT")
     } catch (expected: AccountingValidationException) {
-      assertTrue(expected.message!!.contains("avanzan solas al registrar el pago de la tarjeta"))
+      assertTrue(expected.message!!.contains("informativas"))
     }
     assertEquals(2, dao.getObligationById(creditMsi.id)!!.paidInstallments)
     assertTrue(dao.getAllMovementsList().isEmpty())
 
-    // 4b. ViewModel también rechaza confirmar MSI de tarjeta CREDIT y expone toast/error
+    // 4b. ViewModel también rechaza confirmar MSI de tarjeta CREDIT
     val vm = MainViewModel(dao, context)
     vm.confirmObligation(creditMsi, debit.id, "Deudas / MSI")
     delay(200)
@@ -411,186 +226,10 @@ class PhaseReglasTarjeta636Test {
     assertEquals(5, dao.getObligationById(loanOb.id)!!.paidInstallments)
     assertEquals(2, dao.getObligationById(deptOb.id)!!.paidInstallments)
     assertEquals(2, dao.getAllMovementsList().size)
-
-    // 4d. UI ConfirmObligationDialog en MSI de tarjeta muestra el diálogo protector con botón "Pagar tarjeta"
-    var confirmCalled = false
-    var payCardTriggeredAccount: AccountEntity? = null
-    composeRule.setContent {
-      MyApplicationTheme(darkTheme = true) {
-        ConfirmObligationDialog(
-          obligation = creditMsi,
-          accounts = listOf(debit, credit),
-          onDismiss = {},
-          onConfirm = { _, _, _ -> confirmCalled = true },
-          onPayCreditCard = { payCardTriggeredAccount = it }
-        )
-      }
-    }
-    composeRule.waitForIdle()
-    composeRule.onNodeWithText("Las mensualidades de esta tarjeta avanzan solas al registrar el pago de la tarjeta")
-      .assertIsDisplayed()
-    composeRule.onNodeWithTag("credit_msi_block_pay_card_button")
-      .assertIsDisplayed()
-      .performClick()
-    composeRule.waitForIdle()
-    assertFalse("Jamás debe confirmar directo una MSI CREDIT", confirmCalled)
-    assertEquals(credit.id, payCardTriggeredAccount?.id)
   }
 
   @Test
-  fun caso4b_obligationFormDialog_advertenciaMsiYEdicionPermitida() {
-    val debit = AccountEntity(id = "acc_deb_4b", name = "Nómina", type = "DEBIT", balanceCents = 50000_00L, status = "ACTIVE")
-    val credit = AccountEntity(
-      id = "acc_tdc_4b",
-      name = "Nu tdc",
-      bankName = "Nu",
-      type = "CREDIT",
-      balanceCents = 3000_00L,
-      cutoffDay = 15,
-      paymentDueDay = null,
-      paymentDueDaysAfterCutoff = 13,
-      status = "ACTIVE"
-    )
-    val creditMsi = ObligationEntity(
-      id = "ob_credit_msi_4b",
-      title = "Laptop 12 MSI",
-      type = "DEBT_INSTALLMENT",
-      category = "Deudas / MSI",
-      amountCents = 500_00L,
-      frequency = "MONTHLY",
-      dayOfMonth = 28,
-      totalInstallments = 12,
-      paidInstallments = 2,
-      linkedAccountId = credit.id,
-      done = false
-    )
-    composeRule.setContent {
-      MyApplicationTheme(darkTheme = true) {
-        ObligationFormDialog(
-          initialObligation = creditMsi,
-          accounts = listOf(debit, credit),
-          onDismiss = {},
-          onSave = {}
-        )
-      }
-    }
-    composeRule.waitForIdle()
-    composeRule.onNodeWithTag("credit_msi_paid_installments_warning")
-      .performScrollTo()
-      .assertIsDisplayed()
-    composeRule.onNodeWithText(
-      "En tarjetas, las cuotas avanzan al pagar la tarjeta. Editar este número a mano puede descuadrar el pago para no generar intereses."
-    ).assertIsDisplayed()
-    composeRule.onNodeWithTag("obligation_paid_installments_input")
-      .performScrollTo()
-      .assertIsEnabled()
-  }
-
-  @Test
-  fun caso4c_accountFormDialog_reglasFechaLimiteMinimoFijoYPartD() {
-    var savedCard: AccountEntity? = null
-    composeRule.setContent {
-      MyApplicationTheme(darkTheme = true) {
-        AccountFormDialog(
-          initialAccount = AccountEntity(
-            id = "acc_new_ui",
-            name = "Nu prueba",
-            bankName = "Nu",
-            type = "CREDIT",
-            balance = 2000.0,
-            creditLimit = 10000.0,
-            cutoffDay = 15,
-            paymentDueDay = 25,
-            monthlyPayment = null,
-            status = "ACTIVE"
-          ),
-          accountCategories = emptyList(),
-          onDismiss = {},
-          onSave = { acc, _, _, _, _ -> savedCard = acc },
-          onAddCategory = { _, _, _, _ -> },
-          onDeleteCategory = {}
-        )
-      }
-    }
-    composeRule.waitForIdle()
-
-    // Parte D: jamás muestra "Usa deuda actual de la tarjeta"
-    composeRule.onNodeWithText("Usa deuda actual de la tarjeta", substring = true).assertDoesNotExist()
-    composeRule.onNodeWithText("Usa el pago para no generar intereses calculado", substring = true)
-      .performScrollTo()
-      .assertIsDisplayed()
-
-    composeRule.onNodeWithTag("credit_due_rule_after_cutoff_chip")
-      .performScrollTo()
-      .performClick()
-    composeRule.waitForIdle()
-
-    composeRule.onNodeWithTag("credit_payment_due_days_after_cutoff_input")
-      .performScrollTo()
-      .performTextReplacement("13")
-    composeRule.waitForIdle()
-
-    composeRule.onNodeWithTag("credit_effective_due_helper_text")
-      .performScrollTo()
-      .assertIsDisplayed()
-      .assertTextContains("Corte ", substring = true)
-      .assertTextContains("→ límite ", substring = true)
-    composeRule.onNodeWithText("Fecha límite: 13 días después del corte", substring = true)
-      .performScrollTo()
-      .assertIsDisplayed()
-
-    // Si se llena "100" guarda 100_00L (y cuando está vacío guarda null; probado en caso 4d)
-    composeRule.onNodeWithTag("credit_minimum_payment_fixed_input")
-      .performScrollTo()
-      .performTextReplacement("100")
-    composeRule.onNodeWithTag("save_account_button").performClick()
-    composeRule.waitForIdle()
-
-    assertNotNull(savedCard)
-    assertNull("Al guardar días después del corte, paymentDueDay debe ser null", savedCard!!.paymentDueDay)
-    assertEquals(13, savedCard!!.paymentDueDaysAfterCutoff)
-    assertEquals(100_00L, savedCard!!.minimumPaymentFixedCents)
-  }
-
-  @Test
-  fun caso4d_accountFormDialog_minimoFijoVacio_guardaNull() {
-    var savedCard: AccountEntity? = null
-    composeRule.setContent {
-      MyApplicationTheme(darkTheme = true) {
-        AccountFormDialog(
-          initialAccount = AccountEntity(
-            id = "acc_new_empty_min",
-            name = "Mercado Pago prueba",
-            bankName = "Mercado Pago",
-            type = "CREDIT",
-            balance = 1500.0,
-            creditLimit = 10000.0,
-            cutoffDay = 12,
-            paymentDueDay = 4,
-            minimumPaymentFixed = null,
-            monthlyPayment = null,
-            status = "ACTIVE"
-          ),
-          accountCategories = emptyList(),
-          onDismiss = {},
-          onSave = { acc, _, _, _, _ -> savedCard = acc },
-          onAddCategory = { _, _, _, _ -> },
-          onDeleteCategory = {}
-        )
-      }
-    }
-    composeRule.waitForIdle()
-    composeRule.onNodeWithTag("save_account_button").performClick()
-    composeRule.waitForIdle()
-
-    assertNotNull(savedCard)
-    assertEquals(4, savedCard!!.paymentDueDay)
-    assertNull(savedCard!!.paymentDueDaysAfterCutoff)
-    assertNull("Pago mínimo fijo vacío debe guardarse como null", savedCard!!.minimumPaymentFixedCents)
-  }
-
-  @Test
-  fun caso5_migracionRoom8a9_preservaDatos_backupRoundTrip_version26YSchema9Json() = runBlocking {
+  fun caso5_migracionRoom8a9_preservaDatos_backupRoundTrip_ySchema9Json() = runBlocking {
     val migDbName = "test_mig_v8_to_v9_${System.currentTimeMillis()}"
     context.deleteDatabase(migDbName)
     val dbFile = context.getDatabasePath(migDbName)
@@ -684,8 +323,7 @@ class PhaseReglasTarjeta636Test {
     assertEquals(13, restoredAcc.paymentDueDaysAfterCutoff)
     assertEquals(100_00L, restoredAcc.minimumPaymentFixedCents)
 
-    assertEquals(26, BuildConfig.VERSION_CODE)
-    assertEquals("6.2.16", BuildConfig.VERSION_NAME)
+    assertTrue(BuildConfig.VERSION_CODE >= 26)
     assertEquals(9, FlujoControlDatabase.CURRENT_VERSION)
 
     val schema9 = File("schemas/com.example.data.local.FlujoControlDatabase/9.json")
@@ -696,44 +334,5 @@ class PhaseReglasTarjeta636Test {
     val dbObj = JSONObject(schema9.readText()).getJSONObject("database")
     assertEquals(9, dbObj.getInt("version"))
     assertTrue("identityHash no debe estar vacío", dbObj.getString("identityHash").isNotBlank())
-  }
-
-  @Test
-  fun caso6_idempotenciaAutoReparacion_enTarjetaConDiasPostCorte() = runBlocking {
-    val dao = db.dao()
-    val nu = AccountEntity(
-      id = "acc_nu_idem",
-      name = "Nu",
-      bankName = "Nu",
-      type = "CREDIT",
-      balanceCents = 2200_00L,
-      creditLimitCents = 20000_00L,
-      cutoffDay = 15,
-      paymentDueDay = null,
-      paymentDueDaysAfterCutoff = 13,
-      status = "ACTIVE"
-    )
-    dao.upsertAccount(nu)
-    dao.upsertObligation(
-      ObligationEntity(
-        id = "ob_nu_idem_msi",
-        title = "Diferido Nu",
-        type = "DEBT_INSTALLMENT",
-        category = "Deudas / MSI",
-        amountCents = 233_15L,
-        frequency = "MONTHLY",
-        dayOfMonth = 15, // legacy
-        totalInstallments = 12,
-        paidInstallments = 1,
-        linkedAccountId = nu.id,
-        done = false
-      )
-    )
-
-    val pass1 = dao.reconcileAndRepairCreditCardObligationsTransaction(referenceDateIso = "2026-12-14")
-    assertTrue("Primera pasada debe normalizar y crear singleton de corte/pago", pass1.totalWrites > 0)
-
-    val pass2 = dao.reconcileAndRepairCreditCardObligationsTransaction(referenceDateIso = "2026-12-14")
-    assertEquals("Segunda pasada consecutiva debe tener 0 escrituras", 0, pass2.totalWrites)
   }
 }

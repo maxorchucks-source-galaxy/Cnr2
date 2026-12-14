@@ -308,7 +308,6 @@ class PhaseRonda625CopilotTest {
       liquid = 15_000.0,
       debt = 3_200.0,
       debtCards = 3_200.0,
-      debtCardsRevolving = 3_200.0,
       incM = 28_000.0,
       expM = 11_000.0,
       score = 84,

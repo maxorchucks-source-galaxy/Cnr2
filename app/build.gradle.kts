@@ -12,8 +12,8 @@ android {
     applicationId = "com.aistudio.flujocontrol.pro"
     minSdk = 26
     targetSdk = 36
-    versionCode = 26
-    versionName = "6.2.16"
+    versionCode = 28
+    versionName = "6.2.18"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -123,6 +123,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.okhttp)
+  implementation(libs.jsoup)
   implementation(libs.poi.ooxml)
   implementation(libs.xmlbeans)
   implementation(libs.stax.api)

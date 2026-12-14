@@ -19,7 +19,6 @@ import com.example.data.local.AccountEntity
 import com.example.data.local.BudgetEntity
 import com.example.data.local.CopilotMessageEntity
 import com.example.data.local.CopilotSessionEntity
-import com.example.data.local.CreditCardPaymentReceiptEntity
 import com.example.data.local.FlujoControlDao
 import com.example.data.local.GoalEntity
 import com.example.data.local.MovementEntity
@@ -42,12 +41,18 @@ import com.example.domain.BackupBundleV3
 import com.example.domain.BackupValidationException
 import com.example.domain.Cents
 import com.example.domain.CopilotAttachmentHelper
+import com.example.domain.DuplicateResolution
 import com.example.domain.ExchangeRateRepository
+import com.example.domain.FetchHtmlResult
 import com.example.domain.FinancialEngine
 import com.example.domain.FinancialEnums
 import com.example.domain.FinancialMetrics
 import com.example.domain.HtmlReportGenerator
+import com.example.domain.ImportDraftStatus
+import com.example.domain.ImportedWishlistDraft
+import com.example.domain.WishlistBatchSaveSummary
 import com.example.domain.WishlistExcelExporter
+import com.example.domain.WishlistLinkImporter
 import com.example.domain.WishlistStoreAutocomplete
 import com.example.domain.toCents
 import com.example.widget.FlujoQuickWidgetProvider
@@ -59,12 +64,15 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -72,6 +80,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.scan
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -191,6 +200,21 @@ data class BackupPreviewSummary(
 )
 
 @Immutable
+data class WishlistLinkImportUiState(
+  val isOpen: Boolean = false,
+  val rawUrlsText: String = "",
+  val targetType: String = "PREORDER",
+  val defaultPreorderDate: String = FinancialEngine.todayISO(),
+  val isFetching: Boolean = false,
+  val progressCurrent: Int = 0,
+  val progressTotal: Int = 0,
+  val currentProcessingUrl: String = "",
+  val drafts: List<ImportedWishlistDraft> = emptyList(),
+  val hasParsedBatch: Boolean = false,
+  val inputValidationError: String? = null
+)
+
+@Immutable
 data class SecuritySettingsState(
   val hideNotificationAmounts: Boolean = false,
   val biometricLockEnabled: Boolean = false,
@@ -246,7 +270,6 @@ data class FlujoUiState(
   val quickAddDefaults: QuickAddDefaults = QuickAddDefaults(),
   val widgetSkin: WidgetSkin = WidgetSkin.DARK,
   val appLogDebugEnabled: Boolean = false,
-  val pendingPartialReceipts: List<CreditCardPaymentReceiptEntity> = emptyList(),
   val autoBackupEnabled: Boolean = false,
   val autoBackupFrequency: AutoBackupFrequency = AutoBackupFrequency.WEEKLY,
   val autoBackupDestinationLabel: String = "Descargas/FlujoControl",
@@ -265,6 +288,12 @@ class MainViewModel(
   private val credentialsRepo = AiCredentialsRepository(appContext)
   private val httpClient = HardenedNetworkClient.create()
   internal var httpClientForTests: okhttp3.OkHttpClient? = null
+  internal var wishlistHtmlFetcherForTests: (suspend (String) -> FetchHtmlResult)? = null
+  internal var wishlistDelayMsBetweenSameDomainForTests: Long? = null
+
+  private val _wishlistLinkImportState = MutableStateFlow(WishlistLinkImportUiState())
+  val wishlistLinkImportState: StateFlow<WishlistLinkImportUiState> = _wishlistLinkImportState.asStateFlow()
+  private var wishlistFetchJob: Job? = null
 
   private fun activeAiHttpClient(): okhttp3.OkHttpClient = httpClientForTests ?: httpClient
 
@@ -585,17 +614,15 @@ class MainViewModel(
   private val coreFinancialSnapshotFlow = combine(
     dbBundleFlow,
     dao.getAllGoals(),
-    dao.getAllWishlist().combine(dao.getDistinctWishlistStoresFlow()) { items, stores -> items to stores },
-    dao.getPendingPartialReceiptsFlow()
-  ) { partial, goals, (wishlist, rawStores), pendingPartials ->
+    dao.getAllWishlist().combine(dao.getDistinctWishlistStoresFlow()) { items, stores -> items to stores }
+  ) { partial, goals, (wishlist, rawStores) ->
     metricsComputationCount.incrementAndGet()
     val metrics = FinancialEngine.computeMetrics(
       accounts = partial.accounts,
       movements = partial.movements,
       obligations = partial.obligations,
       budgets = partial.budgets,
-      goals = goals,
-      creditCardReceipts = pendingPartials
+      goals = goals
     )
     val advice = FinancialEngine.buildAdvice(
       accounts = partial.accounts,
@@ -613,8 +640,7 @@ class MainViewModel(
       wishlist = wishlist,
       wishlistStores = WishlistStoreAutocomplete.canonicalDistinctStores(rawStores),
       metrics = metrics,
-      advice = advice,
-      pendingPartialReceipts = pendingPartials
+      advice = advice
     )
   }
     .conflate()
@@ -768,7 +794,6 @@ class MainViewModel(
       quickAddDefaults = extra.quickAddDefaults,
       widgetSkin = extra.widgetSkin,
       appLogDebugEnabled = extra.appLogDebugEnabled,
-      pendingPartialReceipts = snapshot.pendingPartialReceipts,
       autoBackupEnabled = extra.autoBackupSettings.enabled,
       autoBackupFrequency = extra.autoBackupSettings.frequency,
       autoBackupDestinationLabel = AutoBackupManager.destinationDisplayLabel(appContext),
@@ -831,8 +856,7 @@ class MainViewModel(
     val wishlist: List<WishlistEntity>,
     val wishlistStores: List<String> = emptyList(),
     val metrics: FinancialMetrics,
-    val advice: List<AdviceItem>,
-    val pendingPartialReceipts: List<CreditCardPaymentReceiptEntity> = emptyList()
+    val advice: List<AdviceItem>
   )
 
   private data class UiThemeBundle(
@@ -921,18 +945,6 @@ class MainViewModel(
     viewModelScope.launch(Dispatchers.IO) {
       runCatching { dao.reconcilePendingNonCreditObligationsTransaction() }
         .onFailure { AppLogger.w("LoanSync", "Error en reconciliación inicial de préstamos", it) }
-      runCatching {
-        val repair = dao.reconcileAndRepairCreditCardObligationsTransaction(
-          defaultReminderDaysBefore = _defaultReminderDaysBefore.value,
-          defaultReminderHour = _defaultReminderHour.value
-        )
-        if (repair.totalWrites > 0) {
-          AppLogger.i(
-            "CreditSync",
-            "Auto-reparación inicial TDC: tarjetas=${repair.cardsProcessed}, msiDia=${repair.msiDayRepairedCount}, cortesConv=${repair.cutoffConvertedCount}, cortesDup=${repair.cutoffDuplicateDeletedCount}, cortesCreados=${repair.cutoffCreatedCount}, autoPagoNorm=${repair.autoPaymentCreatedOrNormalizedCount}, montosAct=${repair.autoPaymentAmountUpdatedCount}"
-          )
-        }
-      }.onFailure { AppLogger.w("CreditSync", "Error en auto-reparación inicial de tarjetas", it) }
       runCatching { restoreInitialCopilotSessionSync() }
         .onFailure { AppLogger.w("AiCopilot", "Error al restaurar sesión activa del Copiloto", it) }
       NotificationLogTracker.refreshMissedStatuses(appContext)
@@ -987,18 +999,6 @@ class MainViewModel(
       viewModelScope.launch(Dispatchers.IO) {
         runCatching { dao.reconcilePendingNonCreditObligationsTransaction() }
           .onFailure { AppLogger.w("LoanSync", "Error al reconciliar préstamos al abrir Cuentas", it) }
-        runCatching {
-          val repair = dao.reconcileAndRepairCreditCardObligationsTransaction(
-            defaultReminderDaysBefore = _defaultReminderDaysBefore.value,
-            defaultReminderHour = _defaultReminderHour.value
-          )
-          if (repair.totalWrites > 0) {
-            AppLogger.i(
-              "CreditSync",
-              "Auto-reparación al abrir Cuentas TDC: tarjetas=${repair.cardsProcessed}, msiDia=${repair.msiDayRepairedCount}, cortesConv=${repair.cutoffConvertedCount}, cortesDup=${repair.cutoffDuplicateDeletedCount}, cortesCreados=${repair.cutoffCreatedCount}, autoPagoNorm=${repair.autoPaymentCreatedOrNormalizedCount}, montosAct=${repair.autoPaymentAmountUpdatedCount}"
-            )
-          }
-        }.onFailure { AppLogger.w("CreditSync", "Error al reparar obligaciones TDC al abrir Cuentas", it) }
       }
     } else if (screen == AppScreen.NOTIFICATIONS) {
       markNotificationsBellOpened()
@@ -1638,70 +1638,6 @@ class MainViewModel(
 
   // --- AUTOMATIC ACCOUNTING ENGINE (ATOMIC @TRANSACTION IN DISPATCHERS.IO) ---
 
-  /**
-   * Ronda 5C — REGLA MSI INTOCABLE:
-   * Esta sincronización existe ÚNICAMENTE para mantener el monto de la obligación automática
-   * "Pago tarjeta X" (totalInstallments == null, !isCutoffNotice) alineado con el saldo actual
-   * de una tarjeta CREDIT cuando el usuario no configuró un pago mensual fijo (monthlyPayment <= 0).
-   *
-   * NUNCA debe tocar compras a Meses Sin Intereses (totalInstallments != null) ni avisos de corte
-   * (isCutoffNotice == true). En cuentas CREDIT válidas debe actualizar 0 o 1 obligación por cuenta.
-   */
-  internal suspend fun syncDynamicCreditObligationAmounts(vararg accountIds: String?): Int {
-    val validIds = accountIds.filterNotNull().filter { it.isNotBlank() }.distinct()
-    if (validIds.isEmpty()) return 0
-    val todayIso = FinancialEngine.todayISO()
-    var totalUpdated = 0
-    for (accId in validIds) {
-      val acc = dao.getAccountById(accId) ?: continue
-      val mp = acc.monthlyPayment
-      if (acc.type == "CREDIT" && (mp == null || mp <= 0.0)) {
-        val accountObligations = dao.getObligationsForAccount(acc.id)
-        val autoPaymentObs = accountObligations.filter {
-          !it.done &&
-            !it.isCutoffNotice &&
-            it.totalInstallments == null &&
-            !it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true) &&
-            (it.title.trim().startsWith("Pago tarjeta", ignoreCase = true) || it.type == "DEBT_INSTALLMENT")
-        }
-        if (autoPaymentObs.isEmpty()) {
-          AppLogger.d(
-            "CreditSync",
-            "syncDynamicCreditObligationAmounts(accountId=${acc.id}): sin obligación automática pendiente (omitido)"
-          )
-          continue
-        }
-        val cutoffIso = FinancialEngine.lastCutoffDate(acc.cutoffDay, todayIso).toString()
-        val accountMovements = dao.getMovementsForAccountSince(acc.id, cutoffIso)
-        val summary = FinancialEngine.computeCreditCardStatementSummary(
-          account = acc,
-          movements = accountMovements,
-          obligations = accountObligations,
-          referenceDateIso = todayIso
-        )
-        val targetAmountCents = summary.paymentNoInterestCents
-        var updatedForAccount = 0
-        for (ob in autoPaymentObs) {
-          if (ob.amountCents != targetAmountCents || ob.paidInstallments != null) {
-            dao.upsertObligation(
-              ob.copy(
-                amountCents = targetAmountCents,
-                paidInstallments = null
-              )
-            )
-            updatedForAccount++
-            totalUpdated++
-          }
-        }
-        AppLogger.d(
-          "CreditSync",
-          "syncDynamicCreditObligationAmounts(accountId=${acc.id}): actualizadas=$updatedForAccount (candidatas=${autoPaymentObs.size}, noInteresesCents=$targetAmountCents)"
-        )
-      }
-    }
-    return totalUpdated
-  }
-
   fun addMovement(
     date: String,
     type: String,
@@ -1732,7 +1668,6 @@ class MainViewModel(
         )
         withContext(Dispatchers.IO) {
           dao.addMovementTransaction(cleanMov, allowOverdraft = _allowOverdraft.value)
-          syncDynamicCreditObligationAmounts(accountId, toAccountId)
         }
         prefs.edit().putString(PREF_LAST_MOVEMENT_ACCOUNT_ID, accountId).apply()
         _lastMovementAccountId.value = accountId
@@ -1779,7 +1714,7 @@ class MainViewModel(
         )
         val ok = withContext(Dispatchers.IO) {
           val prev = dao.getMovementById(movementId)
-          val res = dao.updateMovementTransaction(
+          dao.updateMovementTransaction(
             oldId = movementId,
             updatedMov = updatedMov.copy(
               obligationId = prev?.obligationId,
@@ -1788,10 +1723,6 @@ class MainViewModel(
             ),
             allowOverdraft = _allowOverdraft.value
           )
-          if (res) {
-            syncDynamicCreditObligationAmounts(prev?.accountId, prev?.toAccountId, accountId, toAccountId)
-          }
-          res
         }
         if (ok) {
           FlujoQuickWidgetProvider.refreshAllWidgets(appContext)
@@ -1814,12 +1745,7 @@ class MainViewModel(
     viewModelScope.launch {
       try {
         val deleted = withContext(Dispatchers.IO) {
-          val prev = dao.getMovementById(id)
-          val res = dao.deleteMovementTransaction(id)
-          if (res) {
-            syncDynamicCreditObligationAmounts(prev?.accountId, prev?.toAccountId)
-          }
-          res
+          dao.deleteMovementTransaction(id)
         }
         if (deleted) {
           FlujoQuickWidgetProvider.refreshAllWidgets(appContext)
@@ -1889,77 +1815,28 @@ class MainViewModel(
           val todayIso = FinancialEngine.todayISO()
 
           if (autoSyncObligation && isDebtSyncType) {
-            val monthlyPaymentVal = account.monthlyPayment
-            val creditSummary = if (
-              account.type == "CREDIT" && (monthlyPaymentVal == null || monthlyPaymentVal <= 0.0)
-            ) {
-              val cutoffIso = FinancialEngine.lastCutoffDate(account.cutoffDay, todayIso).toString()
-              val accountMovements = dao.getMovementsForAccountSince(account.id, cutoffIso)
-              FinancialEngine.computeCreditCardStatementSummary(
-                account = account,
-                movements = accountMovements,
-                obligations = accountObligations,
-                referenceDateIso = todayIso
-              )
-            } else null
-            val monthlyAmtCents = when {
-              monthlyPaymentVal != null && monthlyPaymentVal > 0.0 -> monthlyPaymentVal.toCents()
-              account.type == "CREDIT" && creditSummary != null -> creditSummary.paymentNoInterestCents
-              else -> maxOf(0L, account.balanceCents)
-            }
-            if (account.type == "CREDIT" || monthlyAmtCents > 0L) {
-              val orig = account.totalOriginal ?: account.balance
-              val progress = if (account.type != "CREDIT" && orig > 0.0 && monthlyAmtCents > 0L) {
-                FinancialEngine.remainingInstallments(
-                  totalOriginal = orig,
-                  currentBalance = account.balance,
-                  monthlyPayment = monthlyAmtCents / 100.0
-                )
-              } else null
-              val totalInst = progress?.totalInstallments
-              val paidInst = if (totalInst != null) (progress?.paidInstallments ?: 0) else null
-
-              // Ronda 5C / Auditoría Bloque 2.4 — REGLA MSI INTOCABLE:
-              // En cuentas CREDIT, `existingOb` SOLO puede seleccionar la obligación automática
-              // "Pago tarjeta X" (totalInstallments == null, !isCutoffNotice) con paidInstallments = null.
-              val existingOb = if (account.type == "CREDIT") {
-                accountObligations.firstOrNull {
-                  it.linkedAccountId == account.id &&
-                    !it.done &&
-                    !it.isCutoffNotice &&
-                    it.totalInstallments == null &&
-                    !it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true) &&
-                    (it.title.trim().startsWith("Pago tarjeta", ignoreCase = true) || it.type == "DEBT_INSTALLMENT")
-                }
-              } else {
-                accountObligations.firstOrNull {
-                  it.linkedAccountId == account.id && !it.done && !it.isCutoffNotice
-                }
+            if (account.type == "CREDIT") {
+              val existingOb = accountObligations.firstOrNull {
+                it.linkedAccountId == account.id &&
+                  !it.done &&
+                  !it.isCutoffNotice &&
+                  it.totalInstallments == null &&
+                  !it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true)
               }
-
-              val defaultObTitle = if (account.type == "CREDIT") {
-                "Pago tarjeta ${account.name}"
-              } else {
-                "Abono ${account.name}"
-              }
-
-              val effectiveDueDay = if (account.type == "CREDIT") {
-                FinancialEngine.effectiveCardPaymentDueDay(account, todayIso) ?: 5
-              } else {
-                account.paymentDueDay ?: 15
-              }
-
+              val effectiveDueDay = FinancialEngine.effectiveCardPaymentDueDay(account, todayIso) ?: 5
+              val initialManualAmountCents = existingOb?.amountCents
+                ?: maxOf(0L, (account.monthlyPayment ?: 0.0).toCents())
               val syncedOb = ObligationEntity(
                 id = existingOb?.id ?: FinancialEngine.uid(),
-                title = existingOb?.title ?: defaultObTitle,
+                title = existingOb?.title ?: "Pago tarjeta ${account.name}",
                 type = "DEBT_INSTALLMENT",
-                category = chosenCat,
-                amountCents = maxOf(0L, monthlyAmtCents),
+                category = existingOb?.category?.takeIf { it.isNotBlank() } ?: chosenCat,
+                amountCents = initialManualAmountCents,
                 frequency = "MONTHLY",
                 dayOfMonth = effectiveDueDay.coerceIn(1, 31),
                 dueDate = account.endDate,
-                totalInstallments = totalInst,
-                paidInstallments = paidInst,
+                totalInstallments = null,
+                paidInstallments = null,
                 done = false,
                 paymentRestriction = existingOb?.paymentRestriction ?: "CASH_DEBIT_ONLY",
                 linkedAccountId = account.id,
@@ -1970,23 +1847,49 @@ class MainViewModel(
                 isCutoffNotice = false
               )
               dao.upsertObligation(syncedOb)
-              AppLogger.d(
-                "Accounts",
-                "saveAccount autoSyncObligation(type=${account.type}, accountId=${account.id}, reusedExisting=${existingOb != null}, totalInstallments=$totalInst, amountCents=$monthlyAmtCents)"
-              )
-            }
-          }
-
-          if (account.type == "CREDIT") {
-            val effectiveMsiDueDay = FinancialEngine.effectiveCardPaymentDueDay(account, todayIso)
-            if (effectiveMsiDueDay != null) {
-              val currentObsForCard = dao.getObligationsForAccount(account.id)
-              currentObsForCard.forEach { ob ->
-                if (!ob.done && !ob.isCutoffNotice && ob.type == "DEBT_INSTALLMENT" &&
-                  ob.totalInstallments != null && ob.dayOfMonth != effectiveMsiDueDay
-                ) {
-                  dao.upsertObligation(ob.copy(dayOfMonth = effectiveMsiDueDay))
+            } else {
+              val monthlyPaymentVal = account.monthlyPayment
+              val monthlyAmtCents = if (monthlyPaymentVal != null && monthlyPaymentVal > 0.0) {
+                monthlyPaymentVal.toCents()
+              } else {
+                maxOf(0L, account.balanceCents)
+              }
+              if (monthlyAmtCents > 0L) {
+                val orig = account.totalOriginal ?: account.balance
+                val progress = if (orig > 0.0 && monthlyAmtCents > 0L) {
+                  FinancialEngine.remainingInstallments(
+                    totalOriginal = orig,
+                    currentBalance = account.balance,
+                    monthlyPayment = monthlyAmtCents / 100.0
+                  )
+                } else null
+                val totalInst = progress?.totalInstallments
+                val paidInst = if (totalInst != null) (progress?.paidInstallments ?: 0) else null
+                val existingOb = accountObligations.firstOrNull {
+                  it.linkedAccountId == account.id && !it.done && !it.isCutoffNotice
                 }
+                val effectiveDueDay = account.paymentDueDay ?: 15
+                val syncedOb = ObligationEntity(
+                  id = existingOb?.id ?: FinancialEngine.uid(),
+                  title = existingOb?.title ?: "Abono ${account.name}",
+                  type = "DEBT_INSTALLMENT",
+                  category = chosenCat,
+                  amountCents = maxOf(0L, monthlyAmtCents),
+                  frequency = "MONTHLY",
+                  dayOfMonth = effectiveDueDay.coerceIn(1, 31),
+                  dueDate = account.endDate,
+                  totalInstallments = totalInst,
+                  paidInstallments = paidInst,
+                  done = false,
+                  paymentRestriction = existingOb?.paymentRestriction ?: "CASH_DEBIT_ONLY",
+                  linkedAccountId = account.id,
+                  lastPaidKey = existingOb?.lastPaidKey,
+                  reminderEnabled = existingOb?.reminderEnabled ?: true,
+                  reminderDaysBefore = existingOb?.reminderDaysBefore ?: _defaultReminderDaysBefore.value,
+                  reminderHour = existingOb?.reminderHour ?: _defaultReminderHour.value,
+                  isCutoffNotice = false
+                )
+                dao.upsertObligation(syncedOb)
               }
             }
           }
@@ -2180,8 +2083,7 @@ class MainViewModel(
     toDebtAccountId: String,
     amount: Double,
     date: String,
-    category: String = "",
-    msiIdsToAdvance: Set<String>? = null
+    category: String = ""
   ) {
     if (amount <= 0.0) return
     viewModelScope.launch {
@@ -2189,45 +2091,27 @@ class MainViewModel(
         val resultMsg = withContext(Dispatchers.IO) {
           val debtAcc = dao.getAccountById(toDebtAccountId) ?: return@withContext null
           val normalizedDate = date.ifBlank { FinancialEngine.todayISO() }
-          if (debtAcc.type == "CREDIT") {
-            val res = dao.payCreditCardTransaction(
-              fromAccountId = fromAccountId,
-              creditAccountId = toDebtAccountId,
-              amountCents = amount.toCents(),
-              paymentDateIso = normalizedDate,
-              category = category.trim().ifBlank { "Deudas / MSI" },
-              allowOverdraft = _allowOverdraft.value,
-              msiIdsToAdvance = msiIdsToAdvance
-            )
-            syncDynamicCreditObligationAmounts(toDebtAccountId)
-            AppLogger.i(
-              "PayCard",
-              "Pago único tarjeta=${debtAcc.id} monto=${res.amountCents}c msiAvanzadas=${res.advancedMsiCount} periodo=${res.coveredPeriodKey}"
-            )
-            if (res.advancedMsiCount > 0) {
-              "Pago registrado (${res.advancedMsiCount} MSI avanzada(s))"
-            } else {
+          val res = dao.payNonCreditDebtTransaction(
+            fromAccountId = fromAccountId,
+            toDebtAccountId = toDebtAccountId,
+            amountCents = amount.toCents(),
+            paymentDateIso = normalizedDate,
+            category = category,
+            allowOverdraft = _allowOverdraft.value
+          )
+          AppLogger.i(
+            "PayCard",
+            "Abono deuda=${debtAcc.id} tipo=${debtAcc.type} mov=${res.movementId} ob=${res.linkedObligationId} cubierto=${res.markedPeriodCovered} clave=${res.coveredPeriodKey}"
+          )
+          when {
+            debtAcc.type == "CREDIT" && res.markedPeriodCovered ->
+              "Pago de tarjeta registrado y periodo cubierto"
+            debtAcc.type == "CREDIT" ->
               "Pago de tarjeta registrado"
-            }
-          } else {
-            val res = dao.payNonCreditDebtTransaction(
-              fromAccountId = fromAccountId,
-              toDebtAccountId = toDebtAccountId,
-              amountCents = amount.toCents(),
-              paymentDateIso = normalizedDate,
-              category = category,
-              allowOverdraft = _allowOverdraft.value
-            )
-            syncDynamicCreditObligationAmounts(toDebtAccountId)
-            AppLogger.i(
-              "PayCard",
-              "Abono deuda=${debtAcc.id} mov=${res.movementId} ob=${res.linkedObligationId} cubierto=${res.markedPeriodCovered} clave=${res.coveredPeriodKey}"
-            )
-            if (res.markedPeriodCovered) {
+            res.markedPeriodCovered ->
               "Abono registrado y pago programado cubierto"
-            } else {
+            else ->
               "Movimiento registrado"
-            }
           }
         }
         if (resultMsg != null) {
@@ -2260,7 +2144,6 @@ class MainViewModel(
         )
         withContext(Dispatchers.IO) {
           dao.adjustAccountBalanceTransaction(account, realBalance, mov)
-          syncDynamicCreditObligationAmounts(account.id)
         }
         FlujoQuickWidgetProvider.refreshAllWidgets(appContext)
         showToast("Saldo conciliado a ${FinancialEngine.money(realBalance)}")
@@ -2273,11 +2156,7 @@ class MainViewModel(
 
   // --- OBLIGATIONS CRUD & CONFIRMATION ---
 
-  fun saveObligation(
-    obligation: ObligationEntity,
-    deferExistingPrincipalCents: Cents = 0L,
-    purchaseDateIso: String = FinancialEngine.todayISO()
-  ) {
+  fun saveObligation(obligation: ObligationEntity) {
     viewModelScope.launch {
       try {
         if (obligation.amount < 0.0) {
@@ -2292,8 +2171,6 @@ class MainViewModel(
           showError("La fecha de vencimiento debe tener formato válido YYYY-MM-DD.")
           return@launch
         }
-        val normalizedPurchaseDate = purchaseDateIso.trim().takeIf { FinancialEngine.isValidIsoDate(it) }
-          ?: FinancialEngine.todayISO()
         val preNormalized = if (obligation.frequency == "BIMONTHLY" && obligation.anchorMonth == null) {
           val anchor = FinancialEngine.parseIsoDateOrNull(obligation.dueDate)?.monthValue
             ?: FinancialEngine.todayLocalDate().monthValue
@@ -2302,28 +2179,12 @@ class MainViewModel(
           obligation
         }
         withContext(Dispatchers.IO) {
-          val existingOb = dao.getObligationById(preNormalized.id)
-          val linkedAcc = preNormalized.linkedAccountId?.takeIf { it.isNotBlank() }?.let { dao.getAccountById(it) }
-          val normalizedOb = FinancialEngine.normalizeInstallmentObligationForCreditCard(
-            ob = preNormalized,
-            cardAccount = linkedAcc,
-            purchaseDateIso = normalizedPurchaseDate,
-            assignDefaultDueDateIfMissing = (existingOb == null)
-          )
-          dao.saveObligationWithDeferralTransaction(
-            obligation = normalizedOb,
-            deferExistingPrincipalCents = deferExistingPrincipalCents,
-            purchaseDateIso = normalizedPurchaseDate
-          )
-          syncDynamicCreditObligationAmounts(normalizedOb.linkedAccountId)
+          dao.upsertObligation(preNormalized)
         }
         FlujoQuickWidgetProvider.refreshAllWidgets(appContext)
-        showToast(
-          if (deferExistingPrincipalCents > 0L) "Plan diferido guardado y saldo revolvente ajustado"
-          else "Pago programado guardado"
-        )
+        showToast("Pago programado guardado")
       } catch (e: AccountingValidationException) {
-        showError(e.message ?: "No se pudo guardar el plan por validación contable.")
+        showError(e.message ?: "No se pudo guardar el pago programado.")
       } catch (e: Exception) {
         showError(e.message ?: "Error al guardar el pago programado.")
       }
@@ -2347,13 +2208,19 @@ class MainViewModel(
     obligation: ObligationEntity,
     accountId: String,
     categoryOverride: String? = null,
-    date: String = FinancialEngine.todayISO()
+    date: String = FinancialEngine.todayISO(),
+    amountOverride: Double? = null
   ) {
     viewModelScope.launch {
       try {
         if (obligation.isCutoffNotice) {
           AppLogger.w("Obligations", "Intento bloqueado de confirmar aviso de corte id=${obligation.id}")
           showError("La fecha de corte es solo un aviso, no se puede confirmar ni pagar; el pago se confirma en la fecha de pago")
+          return@launch
+        }
+        val effectiveAmount = amountOverride ?: obligation.amount
+        if (effectiveAmount <= 0.0) {
+          showError("Ingresa un monto mayor a $0 para confirmar el pago.")
           return@launch
         }
         val preLinkedAcc = obligation.linkedAccountId?.let { id ->
@@ -2380,7 +2247,7 @@ class MainViewModel(
           val linkedDebtAcc = obligation.linkedAccountId?.let { dao.getAccountById(it) }
           if (linkedDebtAcc?.type == "CREDIT" && obligation.totalInstallments != null) {
             throw AccountingValidationException(
-              "Las mensualidades de esta tarjeta avanzan solas al registrar el pago de la tarjeta"
+              "Las mensualidades de tarjetas de crédito son solo informativas y no se confirman por separado."
             )
           }
           if (obligation.type == "DEBT_INSTALLMENT" && (linkedDebtAcc == null || !linkedDebtAcc.isDebtType)) {
@@ -2399,19 +2266,19 @@ class MainViewModel(
             if (!targetDebtAcc.isDebtType) {
               throw AccountingValidationException("La cuenta vinculada (${targetDebtAcc.name}) no es una cuenta de deuda.")
             }
-            val cuotaSuffix = if (obligation.totalInstallments != null) {
-              " ($nextPaid/${obligation.totalInstallments})"
-            } else {
-              " (Abono cuota)"
+            val movTitle = when {
+              targetDebtAcc.type == "CREDIT" -> "Pago tarjeta ${targetDebtAcc.name}"
+              obligation.totalInstallments != null -> "${obligation.title} ($nextPaid/${obligation.totalInstallments})"
+              else -> "${obligation.title} (Abono cuota)"
             }
             MovementEntity(
               id = FinancialEngine.uid(),
               date = date,
               type = "CREDIT_PAYMENT",
-              amount = obligation.amount,
+              amount = effectiveAmount,
               accountId = acc.id,
               toAccountId = targetDebtAcc.id,
-              title = "${obligation.title}$cuotaSuffix",
+              title = movTitle,
               category = resolvedCat,
               obligationId = obligation.id
             )
@@ -2421,7 +2288,7 @@ class MainViewModel(
               id = FinancialEngine.uid(),
               date = date,
               type = movType,
-              amount = obligation.amount,
+              amount = effectiveAmount,
               accountId = acc.id,
               title = obligation.title,
               category = resolvedCat,
@@ -2429,8 +2296,10 @@ class MainViewModel(
             )
           }
 
-          val resolvedPeriodKey = if (linkedDebtAcc?.type == "CREDIT") {
-            FinancialEngine.creditStatementCycleKey(linkedDebtAcc, obligation, date)
+          val resolvedPeriodKey = if (linkedDebtAcc?.type == "CREDIT" &&
+            linkedDebtAcc.cutoffDay != null && linkedDebtAcc.cutoffDay in 1..31
+          ) {
+            FinancialEngine.creditPaymentPeriodKey(linkedDebtAcc, obligation, date)
           } else {
             val unpaidDueIso = FinancialEngine.nextUnpaidDueDateIso(obligation, date, linkedDebtAcc)
             val unpaidDueDate = FinancialEngine.parseIsoDateOrNull(unpaidDueIso)
@@ -2675,6 +2544,238 @@ class MainViewModel(
         showToast("Marcado como pendiente")
       } catch (e: Exception) {
         showError(e.message ?: "Error al reabrir el elemento.")
+      }
+    }
+  }
+
+  fun openWishlistLinkImporter(
+    defaultType: String = "PREORDER",
+    prefillUrl: String? = null
+  ) {
+    val cleanType = if (defaultType == "WISHLIST") "WISHLIST" else "PREORDER"
+    val today = FinancialEngine.todayISO()
+    val existingText = _wishlistLinkImportState.value.rawUrlsText
+    val initialText = when {
+      !prefillUrl.isNullOrBlank() && _wishlistLinkImportState.value.isOpen && existingText.isNotBlank() ->
+        if (existingText.contains(prefillUrl)) existingText else "$existingText\n$prefillUrl"
+      !prefillUrl.isNullOrBlank() -> prefillUrl.trim()
+      else -> ""
+    }
+    wishlistFetchJob?.cancel()
+    wishlistFetchJob = null
+    _wishlistLinkImportState.value = WishlistLinkImportUiState(
+      isOpen = true,
+      rawUrlsText = initialText,
+      targetType = cleanType,
+      defaultPreorderDate = today
+    )
+  }
+
+  fun openWishlistLinkImporterFromSharedText(sharedText: String?): Boolean {
+    val firstUrl = WishlistLinkImporter.extractFirstSharedUrl(sharedText)
+    if (firstUrl == null) {
+      showToast("No se encontró ningún enlace http o https en el texto compartido.")
+      return false
+    }
+    navigateTo(AppScreen.WISHLIST)
+    openWishlistLinkImporter(defaultType = "PREORDER", prefillUrl = firstUrl)
+    return true
+  }
+
+  fun closeWishlistLinkImporter() {
+    wishlistFetchJob?.cancel()
+    wishlistFetchJob = null
+    _wishlistLinkImportState.value = WishlistLinkImportUiState()
+  }
+
+  fun updateWishlistImportInputText(text: String) {
+    _wishlistLinkImportState.update {
+      it.copy(rawUrlsText = text, inputValidationError = null)
+    }
+  }
+
+  fun updateWishlistImportTargetType(type: String) {
+    val cleanType = if (type == "WISHLIST") "WISHLIST" else "PREORDER"
+    _wishlistLinkImportState.update { st ->
+      st.copy(
+        targetType = cleanType,
+        drafts = st.drafts.map { d -> d.copy(type = cleanType) }
+      )
+    }
+  }
+
+  fun updateWishlistImportPreorderDate(dateIso: String) {
+    _wishlistLinkImportState.update { st ->
+      st.copy(
+        defaultPreorderDate = dateIso,
+        drafts = st.drafts.map { d -> d.copy(preorderDate = dateIso) }
+      )
+    }
+  }
+
+  fun cancelWishlistLinkFetch() {
+    wishlistFetchJob?.cancel()
+    wishlistFetchJob = null
+    _wishlistLinkImportState.update {
+      it.copy(isFetching = false, currentProcessingUrl = "")
+    }
+    showToast("Lectura de enlaces cancelada")
+  }
+
+  fun startWishlistLinkFetch() {
+    val snapshot = _wishlistLinkImportState.value
+    val allUrls = WishlistLinkImporter.extractUrlsFromText(snapshot.rawUrlsText, maxUrls = WishlistLinkImporter.MAX_BATCH_URLS + 1)
+    if (allUrls.isEmpty()) {
+      _wishlistLinkImportState.update {
+        it.copy(inputValidationError = "Pega al menos un enlace válido (http:// o https://).")
+      }
+      return
+    }
+    if (allUrls.size > WishlistLinkImporter.MAX_BATCH_URLS) {
+      _wishlistLinkImportState.update {
+        it.copy(inputValidationError = "Puedes leer máximo ${WishlistLinkImporter.MAX_BATCH_URLS} enlaces por lote.")
+      }
+      return
+    }
+
+    wishlistFetchJob?.cancel()
+    wishlistFetchJob = viewModelScope.launch {
+      _wishlistLinkImportState.update {
+        it.copy(
+          isFetching = true,
+          progressCurrent = 0,
+          progressTotal = allUrls.size,
+          currentProcessingUrl = allUrls.first(),
+          drafts = emptyList(),
+          hasParsedBatch = false,
+          inputValidationError = null
+        )
+      }
+
+      try {
+        val (existingWishlist, existingStores) = withContext(Dispatchers.IO) {
+          dao.getAllWishlistList() to WishlistStoreAutocomplete.canonicalDistinctStores(dao.getDistinctWishlistStoresList())
+        }
+        val fetcher = wishlistHtmlFetcherForTests ?: { targetUrl ->
+          WishlistLinkImporter.fetchHtmlSafely(targetUrl)
+        }
+        val delayMs = wishlistDelayMsBetweenSameDomainForTests ?: WishlistLinkImporter.SAME_DOMAIN_DELAY_MS
+
+        val parsedDrafts = WishlistLinkImporter.fetchAndParseBatch(
+          urls = allUrls,
+          defaultType = snapshot.targetType,
+          defaultPreorderDate = snapshot.defaultPreorderDate,
+          existingWishlist = existingWishlist,
+          existingStores = existingStores,
+          fetcher = fetcher,
+          delayMsBetweenSameDomain = delayMs,
+          onProgress = { cur, tot, curUrl ->
+            _wishlistLinkImportState.update {
+              it.copy(progressCurrent = cur, progressTotal = tot, currentProcessingUrl = curUrl)
+            }
+          }
+        )
+
+        _wishlistLinkImportState.update {
+          it.copy(
+            isFetching = false,
+            currentProcessingUrl = "",
+            drafts = parsedDrafts,
+            hasParsedBatch = true
+          )
+        }
+      } catch (_: CancellationException) {
+        _wishlistLinkImportState.update {
+          it.copy(isFetching = false, currentProcessingUrl = "")
+        }
+      } catch (e: Exception) {
+        AppLogger.e("WishlistImport", "Error inesperado leyendo lote de enlaces", e)
+        _wishlistLinkImportState.update {
+          it.copy(
+            isFetching = false,
+            currentProcessingUrl = "",
+            inputValidationError = e.message ?: "No se pudieron leer los enlaces."
+          )
+        }
+      }
+    }
+  }
+
+  fun updateWishlistImportDraft(
+    draftId: String,
+    transform: (ImportedWishlistDraft) -> ImportedWishlistDraft
+  ) {
+    val existingWishlist = uiState.value.wishlist
+    _wishlistLinkImportState.update { st ->
+      val edited = st.drafts.map { draft ->
+        if (draft.draftId == draftId) transform(draft) else draft
+      }
+      val deduplicated = WishlistLinkImporter.recomputeDuplicateFlags(edited, existingWishlist)
+      st.copy(drafts = deduplicated)
+    }
+  }
+
+  fun removeWishlistImportDraft(draftId: String) {
+    val existingWishlist = uiState.value.wishlist
+    _wishlistLinkImportState.update { st ->
+      val remaining = st.drafts.filterNot { it.draftId == draftId }
+      val deduplicated = WishlistLinkImporter.recomputeDuplicateFlags(remaining, existingWishlist)
+      st.copy(drafts = deduplicated)
+    }
+  }
+
+  fun confirmSaveWishlistImportBatch(onCompleted: (WishlistBatchSaveSummary) -> Unit = {}) {
+    val draftsSnapshot = _wishlistLinkImportState.value.drafts
+    if (draftsSnapshot.isEmpty()) return
+
+    viewModelScope.launch {
+      try {
+        val summary = withContext(Dispatchers.IO) {
+          val existingWishlist = dao.getAllWishlistList()
+          val existingStores = WishlistStoreAutocomplete.canonicalDistinctStores(dao.getDistinctWishlistStoresList())
+          val (itemsToSave, obligationsToCreate) = WishlistLinkImporter.prepareBatchSavePayload(
+            drafts = draftsSnapshot,
+            existingWishlist = existingWishlist,
+            existingStores = existingStores
+          )
+          dao.saveImportedWishlistBatchTransaction(
+            wishlistItems = itemsToSave,
+            obligations = obligationsToCreate
+          )
+
+          val failedCount = draftsSnapshot.count { it.status == ImportDraftStatus.FAILED }
+          val updatedCount = draftsSnapshot.count {
+            it.isValidToSave && it.isDuplicate && it.duplicateResolution == DuplicateResolution.UPDATE_EXISTING && it.duplicateExistingId != null
+          }
+          val savedNewCount = itemsToSave.size - updatedCount
+          val skippedCount = (draftsSnapshot.size - failedCount - itemsToSave.size).coerceAtLeast(0)
+
+          WishlistBatchSaveSummary(
+            savedNew = savedNewCount,
+            updatedExisting = updatedCount,
+            skipped = skippedCount,
+            failed = failedCount,
+            createdObligations = obligationsToCreate.size
+          )
+        }
+
+        if (summary.createdObligations > 0) {
+          FlujoQuickWidgetProvider.refreshAllWidgets(appContext)
+        }
+        _wishlistLinkImportState.value = WishlistLinkImportUiState()
+
+        val obNote = if (summary.createdObligations > 0) {
+          " • ${summary.createdObligations} pago(s) programado(s)"
+        } else {
+          ""
+        }
+        val msg = "Importación: ${summary.savedNew} guardados, ${summary.updatedExisting} actualizados, ${summary.skipped} omitidos, ${summary.failed} fallidos$obNote"
+        showToast(msg)
+        AppLogger.i("WishlistImport", msg)
+        onCompleted(summary)
+      } catch (e: Exception) {
+        AppLogger.e("WishlistImport", "Error al guardar lote importado", e)
+        showError(e.message ?: "No se pudo guardar el lote de enlaces.")
       }
     }
   }

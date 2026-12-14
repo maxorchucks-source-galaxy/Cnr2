@@ -203,6 +203,7 @@ object BackupAndAiHelper {
       o.put("url", w.url)
       o.put("notes", w.notes)
       o.put("status", w.status)
+      w.imageUrl?.takeIf { it.isNotBlank() }?.let { o.put("imageUrl", it) }
       wishArr.put(o)
     }
     root.put("wishlist", wishArr)
@@ -730,6 +731,7 @@ object BackupAndAiHelper {
           }
         }
 
+        val rawImageUrl = o.optString("imageUrl", "").trim().takeIf { it.isNotBlank() }
         wishlist.add(
           WishlistEntity(
             id = id,
@@ -742,7 +744,8 @@ object BackupAndAiHelper {
             price = price,
             url = o.optString("url", ""),
             notes = o.optString("notes", ""),
-            status = status
+            status = status,
+            imageUrl = rawImageUrl
           )
         )
       }
@@ -877,7 +880,7 @@ object BackupAndAiHelper {
         - $priorityLine
         - Liquidez disponible (efectivo + débito): ${FinancialEngine.money(metrics.liquid)}
         - Patrimonio neto estimado: ${FinancialEngine.money(metrics.netWorth)}
-        - Deuda total en tarjetas de crédito: ${FinancialEngine.money(metrics.debtCards)} (Saldo revolvente: ${FinancialEngine.money(metrics.debtCardsRevolving)} + MSI pendiente: ${FinancialEngine.money(metrics.debtCardsMsi)})
+        - Deuda total en tarjetas de crédito: ${FinancialEngine.money(metrics.debtCards)}
         - Límite total de tarjetas: ${FinancialEngine.money(metrics.creditLimit)} | Utilización de crédito: ${metrics.displayUtilization.roundToInt()}%
         - Deuda en préstamos/departamentales: ${FinancialEngine.money(metrics.debtLoans)}
         - Interés mensual estimado (revolvente/préstamos): ${FinancialEngine.money(metrics.interestMonthly)}
@@ -1024,7 +1027,7 @@ object BackupAndAiHelper {
       appendLine("Resumen financiero agregado (en MXN):")
       appendLine("- $priorityLine")
       appendLine("- Liquidez disponible (efectivo + débito): ${FinancialEngine.money(metrics.liquid)}")
-      appendLine("- Deuda en tarjetas: ${FinancialEngine.money(metrics.debtCards)} (Revolvente: ${FinancialEngine.money(metrics.debtCardsRevolving)} + MSI: ${FinancialEngine.money(metrics.debtCardsMsi)})")
+      appendLine("- Deuda en tarjetas: ${FinancialEngine.money(metrics.debtCards)}")
       appendLine("- Deuda en préstamos/departamentales: ${FinancialEngine.money(metrics.debtLoans)}")
       appendLine("- Utilización de crédito: ${metrics.displayUtilization.roundToInt()}%")
       appendLine("- Ingresos del mes: ${FinancialEngine.money(metrics.incM)} | Gastos del mes: ${FinancialEngine.money(metrics.expM)}")
@@ -1043,11 +1046,10 @@ object BackupAndAiHelper {
           if (includeBalances) {
             if (acc.type == "CREDIT") {
               val limitTxt = acc.creditLimit?.takeIf { it > 0.0 }?.let { FinancialEngine.money(it) } ?: "N/D"
-              val stmt = metrics.creditCardStatements[acc.id]
-              val totalCardDebt = stmt?.totalDebt ?: acc.balance
-              val usagePct = stmt?.displayUtilizationPct?.roundToInt()
-                ?: if ((acc.creditLimit ?: 0.0) > 0.0) ((totalCardDebt / acc.creditLimit!!) * 100.0).roundToInt() else 0
-              appendLine("- $label: deuda total ${FinancialEngine.money(totalCardDebt)} (revolvente ${FinancialEngine.money(acc.balance)}), límite $limitTxt, uso $usagePct%")
+              val totalCardDebt = kotlin.math.max(0.0, acc.balance)
+              val limitVal = acc.creditLimit ?: 0.0
+              val usagePct = if (limitVal > 0.0) ((totalCardDebt / limitVal) * 100.0).coerceIn(0.0, 100.0).roundToInt() else 0
+              appendLine("- $label: deuda total ${FinancialEngine.money(totalCardDebt)}, límite $limitTxt, uso $usagePct%")
             } else {
               appendLine("- $label: saldo ${FinancialEngine.money(acc.balance)}")
             }

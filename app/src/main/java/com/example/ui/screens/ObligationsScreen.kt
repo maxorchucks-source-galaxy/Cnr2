@@ -147,23 +147,15 @@ fun ObligationsScreen(
   }
   val totalMsiRemaining = remember(filteredObligations, state.accounts) {
     val accountMap = state.accounts.associateBy { it.id }
-    val creditAccountIds = filteredObligations
-      .mapNotNull { it.linkedAccountId }
-      .distinct()
-      .filter { accountMap[it]?.type == "CREDIT" }
-    val creditMsiCents = creditAccountIds.sumOf { accId ->
-      FinancialEngine.msiRemainingPrincipalCents(filteredObligations, accId)
-    }
-    val nonCreditMsiPesos = filteredObligations
+    filteredObligations
       .filter { ob ->
         !ob.done &&
           !ob.isCutoffNotice &&
-          (ob.totalInstallments ?: 0) > 0 &&
-          (ob.linkedAccountId == null || accountMap[ob.linkedAccountId]?.type != "CREDIT")
+          (ob.totalInstallments ?: 0) > 0
       }
       .sumOf { ob ->
         val linkedAcc = ob.linkedAccountId?.let { accountMap[it] }
-        if (linkedAcc != null && linkedAcc.isDebtType && linkedAcc.balance > 0.0) {
+        if (linkedAcc != null && linkedAcc.type != "CREDIT" && linkedAcc.isDebtType && linkedAcc.balance > 0.0) {
           FinancialEngine.remainingInstallments(
             totalOriginal = linkedAcc.totalOriginal ?: linkedAcc.balance,
             currentBalance = linkedAcc.balance,
@@ -175,7 +167,6 @@ fun ObligationsScreen(
           max(0, totalInst - paidInst) * ob.amount
         }
       }
-    (creditMsiCents.toDouble() / 100.0) + nonCreditMsiPesos
   }
 
   LazyColumn(
@@ -454,7 +445,8 @@ fun ObligationsScreen(
       val days = FinancialEngine.daysUntil(due)
       val paidThisPeriod = FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = linkedAccount)
       val isCreditMsi = linkedAccount?.type == "CREDIT" && ob.totalInstallments != null
-      val isOverdue = !paidThisPeriod && !ob.isCutoffNotice && !isCreditMsi && days < 0
+      val isZeroManualCard = linkedAccount?.type == "CREDIT" && !isCreditMsi && !ob.isCutoffNotice && ob.amountCents <= 0L
+      val isOverdue = !paidThisPeriod && !ob.isCutoffNotice && !isCreditMsi && !isZeroManualCard && days < 0
 
       FlujoAmoledCard(
         borderColor = when {
@@ -535,10 +527,10 @@ fun ObligationsScreen(
                 )
                 val shortDue = FinancialEngine.formatShortDayMonth(due).ifBlank { due }
                 Text(
-                  text = if (isOverdue) {
-                    "$catLabel • ${FinancialEngine.frequencyLabel(ob.frequency)} • Vencido el $shortDue ($due)"
-                  } else {
-                    "$catLabel • ${FinancialEngine.frequencyLabel(ob.frequency)} • Próximo: $due"
+                  text = when {
+                    isCreditMsi -> "$catLabel • Plan MSI informativo (sin impacto en deuda)"
+                    isOverdue -> "$catLabel • ${FinancialEngine.frequencyLabel(ob.frequency)} • Vencido el $shortDue ($due)"
+                    else -> "$catLabel • ${FinancialEngine.frequencyLabel(ob.frequency)} • Próximo: $due"
                   },
                   fontSize = 11.sp,
                   fontWeight = if (isOverdue) FontWeight.SemiBold else FontWeight.Normal,
@@ -579,37 +571,39 @@ fun ObligationsScreen(
                 }
               }
 
-              // Interactive Reminder Badge (Synced with System Push Notifications)
-              val remColor = if (ob.reminderEnabled) AmberAccent else MaterialTheme.colorScheme.onSurfaceVariant
-              Surface(
-                modifier = Modifier
-                  .clickable { onToggleReminder(ob) }
-                  .testTag("toggle_reminder_${ob.id}"),
-                shape = RoundedCornerShape(8.dp),
-                color = if (ob.reminderEnabled) AmberAccent.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
-                border = BorderStroke(1.dp, remColor.copy(alpha = 0.5f))
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(5.dp)
+              // Interactive Reminder Badge (hidden/disabled for informational CREDIT MSI plans)
+              if (!isCreditMsi) {
+                val remColor = if (ob.reminderEnabled) AmberAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                Surface(
+                  modifier = Modifier
+                    .clickable { onToggleReminder(ob) }
+                    .testTag("toggle_reminder_${ob.id}"),
+                  shape = RoundedCornerShape(8.dp),
+                  color = if (ob.reminderEnabled) AmberAccent.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                  border = BorderStroke(1.dp, remColor.copy(alpha = 0.5f))
                 ) {
-                  Icon(
-                    imageVector = if (ob.reminderEnabled) Icons.Default.NotificationsActive else Icons.Default.NotificationsOff,
-                    contentDescription = null,
-                    modifier = Modifier.size(13.dp),
-                    tint = remColor
-                  )
-                  Text(
-                    text = if (ob.reminderEnabled) {
-                      "${FinancialEngine.reminderBadgeLabel(ob)} (${if (ob.type == "INCOME") "Recibirás ingreso" else "Pago próximo"})"
-                    } else {
-                      "Sin aviso automático (Toca para activar)"
-                    },
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (ob.reminderEnabled) AmberAccent else MaterialTheme.colorScheme.onSurfaceVariant
-                  )
+                  Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                  ) {
+                    Icon(
+                      imageVector = if (ob.reminderEnabled) Icons.Default.NotificationsActive else Icons.Default.NotificationsOff,
+                      contentDescription = null,
+                      modifier = Modifier.size(13.dp),
+                      tint = remColor
+                    )
+                    Text(
+                      text = if (ob.reminderEnabled) {
+                        "${FinancialEngine.reminderBadgeLabel(ob)} (${if (ob.type == "INCOME") "Recibirás ingreso" else "Pago próximo"})"
+                      } else {
+                        "Sin aviso automático (Toca para activar)"
+                      },
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.Bold,
+                      color = if (ob.reminderEnabled) AmberAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                  }
                 }
               }
             }
@@ -651,16 +645,18 @@ fun ObligationsScreen(
                 }
                 Spacer(modifier = Modifier.height(4.dp))
                 val statusText = when {
+                  isCreditMsi -> "Solo informativo"
                   paidThisPeriod -> "Cubierto este periodo"
                   isOverdue -> "Atrasado • hace ${-days}d"
-                  isCreditMsi -> if (days <= 0) "En estado de cuenta" else "En $days días"
+                  isZeroManualCard -> "Monto manual"
                   days == 0 -> "Vence hoy"
                   else -> "En $days días"
                 }
                 val statusColor = when {
+                  isCreditMsi -> BluePrimaryDark
                   paidThisPeriod -> EmeraldAccent
                   isOverdue -> RoseAccent
-                  isCreditMsi -> BluePrimaryDark
+                  isZeroManualCard -> AmberAccent
                   days <= 3 -> AmberAccent
                   else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
@@ -742,51 +738,20 @@ fun ObligationsScreen(
                   }
                 }
               }
-            } else if (linkedAccount?.type == "CREDIT") {
-              // Ronda 6 (2a/2d): Sin botón "Confirmar pago" para obligaciones de tarjetas CREDIT.
-              // Las MSI son informativas y el recordatorio "Pago tarjeta X" se cubre al usar "Pagar tarjeta".
-              val totalCreditDebtCents = FinancialEngine.creditOccupiedCents(linkedAccount, state.obligations)
-              val isMsiItem = (ob.totalInstallments ?: 0) > 0
-              FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.weight(1f)
+            } else if (isCreditMsi) {
+              Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = BluePrimaryDark.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, BluePrimaryDark.copy(alpha = 0.45f)),
+                modifier = Modifier.testTag("credit_obligation_info_badge_${ob.id}")
               ) {
-                Surface(
-                  shape = RoundedCornerShape(8.dp),
-                  color = if (paidThisPeriod) EmeraldAccent.copy(alpha = 0.16f) else BluePrimaryDark.copy(alpha = 0.14f),
-                  border = BorderStroke(
-                    1.dp,
-                    if (paidThisPeriod) EmeraldAccent.copy(alpha = 0.45f) else BluePrimaryDark.copy(alpha = 0.45f)
-                  ),
-                  modifier = Modifier.testTag("credit_obligation_info_badge_${ob.id}")
-                ) {
-                  Text(
-                    text = when {
-                      paidThisPeriod -> "✓ Cubierto con pago de tarjeta"
-                      isMsiItem -> "MSI informativo • se avanza al pagar tarjeta"
-                      else -> "Solo recordatorio • paga desde la tarjeta"
-                    },
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (paidThisPeriod) EmeraldAccent else BluePrimaryDark,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                  )
-                }
-                if (!paidThisPeriod && totalCreditDebtCents > 0L) {
-                  Button(
-                    onClick = { onPayDebtAccount(linkedAccount) },
-                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                    modifier = Modifier
-                      .height(34.dp)
-                      .testTag("pay_credit_card_from_obligation_${ob.id}")
-                  ) {
-                    Icon(Icons.Default.CreditCard, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text("Pagar tarjeta", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                  }
-                }
+                Text(
+                  text = "MSI informativo • no suma a deuda ni alertas",
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = BluePrimaryDark,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
               }
             } else if (!paidThisPeriod) {
               FlowRow(
@@ -804,20 +769,31 @@ fun ObligationsScreen(
                   Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
                   Spacer(modifier = Modifier.width(6.dp))
                   Text(
-                    text = if (linkedAccount != null) "Confirmar en ${linkedAccount.name}" else "Confirmar ahora",
+                    text = when {
+                      linkedAccount?.type == "CREDIT" -> "Confirmar pago"
+                      linkedAccount != null -> "Confirmar en ${linkedAccount.name}"
+                      else -> "Confirmar ahora"
+                    },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold
                   )
                 }
-                if (linkedAccount != null && linkedAccount.isDebtType && linkedAccount.type != "CREDIT") {
+                if (linkedAccount != null && linkedAccount.isDebtType && linkedAccount.balanceCents > 0L) {
                   OutlinedButton(
                     onClick = { onPayDebtAccount(linkedAccount) },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                     modifier = Modifier
                       .height(34.dp)
-                      .testTag("abonar_obligation_${ob.id}")
+                      .testTag(
+                        if (linkedAccount.type == "CREDIT") "pay_credit_card_from_obligation_${ob.id}"
+                        else "abonar_obligation_${ob.id}"
+                      )
                   ) {
-                    Text("Abonar", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                      text = if (linkedAccount.type == "CREDIT") "Pagar tarjeta" else "Abonar",
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.Bold
+                    )
                   }
                 }
               }

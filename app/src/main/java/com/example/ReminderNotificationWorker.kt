@@ -24,6 +24,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkRequest
 import androidx.work.WorkerParameters
+import com.example.data.local.AccountEntity
 import com.example.data.local.FlujoControlDatabase
 import com.example.data.local.ObligationEntity
 import com.example.data.security.AppLogger
@@ -124,6 +125,10 @@ class ReminderNotificationWorker(
     NotificationReceiver.cancelObligationAlarm(applicationContext, ob.id)
 
     val linkedAcc = ob.linkedAccountId?.let { dao.getAccountById(it) }
+    if (FinancialEngine.isCreditCardMsiObligation(ob, linkedAcc)) {
+      cancelObligationWork(applicationContext, ob.id)
+      return Result.success()
+    }
     if (!ob.done && ob.reminderEnabled && !FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = linkedAcc)) {
       if (markAndCheckShouldNotifyThisPeriod(applicationContext, ob, cardAccount = linkedAcc)) {
         val hideAmounts = isHideNotificationAmountsEnabled(applicationContext)
@@ -155,7 +160,11 @@ class ReminderNotificationWorker(
     }
 
     if (!ob.done && ob.reminderEnabled && ob.frequency != "ONCE") {
-      val nextDelay = FinancialEngine.nextReminderDelaySeconds(ob, forceNextCycle = true)
+      val nextDelay = FinancialEngine.nextReminderDelaySeconds(
+        ob = ob,
+        forceNextCycle = true,
+        linkedAccount = linkedAcc
+      )
       if (nextDelay != null) {
         val requiresBatteryNotLow = isBatteryNotLowConstraintEnabled(applicationContext)
         enqueueObligationWork(
@@ -179,16 +188,19 @@ class ReminderNotificationWorker(
     val dao = FlujoControlDatabase.getDatabase(applicationContext).dao()
     val obligations = dao.getAllObligationsList()
     val accountsMap = dao.getAllAccountsList().associateBy { it.id }
-    val activeReminders = obligations.filter {
-      !it.done && it.reminderEnabled && !FinancialEngine.isObligationPaidThisPeriod(it, linkedAccount = it.linkedAccountId?.let { id -> accountsMap[id] })
+    val activeReminders = obligations.filter { ob ->
+      val linkedAcc = ob.linkedAccountId?.let { accountsMap[it] }
+      !ob.done &&
+        ob.reminderEnabled &&
+        !FinancialEngine.isCreditCardMsiObligation(ob, linkedAcc) &&
+        !FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = linkedAcc)
     }
 
     val dueSoon = activeReminders.filter { ob ->
       val linkedAcc = ob.linkedAccountId?.let { accountsMap[it] }
       val dueStr = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = linkedAcc)
       val daysLeft = FinancialEngine.daysUntil(dueStr)
-      val isCreditMsi = linkedAcc?.type == "CREDIT" && ob.totalInstallments != null
-      (!ob.isCutoffNotice && !isCreditMsi && daysLeft < 0) || (daysLeft in 0..ob.reminderDaysBefore.coerceIn(0, 30))
+      (!ob.isCutoffNotice && daysLeft < 0) || (daysLeft in 0..ob.reminderDaysBefore.coerceIn(0, 30))
     }
 
     if (dueSoon.isNotEmpty()) {
@@ -250,7 +262,8 @@ class ReminderNotificationWorker(
 
     val requiresBatteryNotLow = isBatteryNotLowConstraintEnabled(applicationContext)
     activeReminders.forEach { ob ->
-      val delaySec = FinancialEngine.nextReminderDelaySeconds(ob)
+      val linkedAcc = ob.linkedAccountId?.let { accountsMap[it] }
+      val delaySec = FinancialEngine.nextReminderDelaySeconds(ob, linkedAccount = linkedAcc)
       if (delaySec != null) {
         enqueueObligationWork(
           context = applicationContext,
@@ -292,7 +305,11 @@ class ReminderNotificationWorker(
       syncedSignatures.clear()
     }
 
-    private fun buildReminderSignature(ob: ObligationEntity, requiresBatteryNotLow: Boolean): String {
+    private fun buildReminderSignature(
+      ob: ObligationEntity,
+      requiresBatteryNotLow: Boolean,
+      linkedAccount: AccountEntity? = null
+    ): String {
       return listOf(
         ob.done,
         ob.reminderEnabled,
@@ -307,6 +324,10 @@ class ReminderNotificationWorker(
         ob.lastPaidKey,
         ob.paidInstallments,
         ob.totalInstallments,
+        linkedAccount?.type,
+        linkedAccount?.cutoffDay,
+        linkedAccount?.paymentDueDay,
+        linkedAccount?.paymentDueDaysAfterCutoff,
         requiresBatteryNotLow
       ).joinToString("|")
     }
@@ -560,10 +581,12 @@ class ReminderNotificationWorker(
       context: Context,
       obligations: List<ObligationEntity>,
       requiresBatteryNotLow: Boolean = isBatteryNotLowConstraintEnabled(context),
-      forceAll: Boolean = false
+      forceAll: Boolean = false,
+      accounts: List<AccountEntity> = emptyList()
     ): Int {
       enqueueDailyPeriodicCheck(context, requiresBatteryNotLow = requiresBatteryNotLow)
       val currentIds = obligations.map { it.id }.toSet()
+      val accountsById = accounts.associateBy { it.id }
 
       // Cancelar obligaciones que fueron eliminadas
       val removedIds = syncedSignatures.keys.filter { it !in currentIds }
@@ -575,12 +598,22 @@ class ReminderNotificationWorker(
 
       var activeCount = 0
       obligations.forEach { ob ->
-        val newSig = buildReminderSignature(ob, requiresBatteryNotLow)
+        val linkedAcc = ob.linkedAccountId?.let { accountsById[it] }
+        val newSig = buildReminderSignature(ob, requiresBatteryNotLow, linkedAcc)
         val oldSig = syncedSignatures[ob.id]
         val changed = forceAll || oldSig != newSig
 
+        if (FinancialEngine.isCreditCardMsiObligation(ob, linkedAcc)) {
+          if (changed) {
+            cancelObligationWork(context, ob.id)
+            NotificationReceiver.cancelObligationAlarm(context, ob.id)
+            syncedSignatures[ob.id] = newSig
+          }
+          return@forEach
+        }
+
         if (!ob.done && ob.reminderEnabled) {
-          val delaySec = FinancialEngine.nextReminderDelaySeconds(ob)
+          val delaySec = FinancialEngine.nextReminderDelaySeconds(ob, linkedAccount = linkedAcc)
           if (delaySec != null) {
             activeCount++
             if (changed) {

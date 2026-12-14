@@ -1049,7 +1049,28 @@ Configuration cache entry reused.
 - **Resumen:** Agregado `paymentDueDaysAfterCutoff` en `AccountEntity` con selector `"Día fijo"` vs `"Días después del corte"` + ayuda en vivo en `AccountFormDialog` y fuente única de fecha límite en `FinancialEngine` (DAO, ViewModel, worker, receiver, calendario y UI); agregado `minimumPaymentFixedCents` para mínimo bancario `min(noInterest, fijo + MSI)` conservando fórmula porcentual cuando es `null`; protección integral de cuotas MSI en `CREDIT` (rechazo en DAO/ViewModel, diálogo protector con `"Pagar tarjeta"` en `ConfirmObligationDialog` y advertencia bajo `"Cuotas ya pagadas"` en `ObligationFormDialog`); y corrección del subtítulo del checkbox en `AccountFormDialog` (`"Usa el pago para no generar intereses calculado"`).
 - **Verificación acotada (`./gradlew testDebugUnitTest --tests "*PhaseReglasTarjeta636Test*" --console=plain`):** **`9` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `15.913s`)** + `compile_applet` exitoso + `:app:minifyReleaseWithR8` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §21.
 
+---
 
+## 23. Ronda `6.2.18` — Detenida por base incompatible (esperada `6.2.17` / `code 27`, encontrada `6.2.16` / `code 26`)
+
+- **Estado:** Detenida antes de tocar código, dependencias, recursos o esquema. `app/build.gradle.kts` sigue en `versionCode = 26`, `versionName = "6.2.16"` (BD `v9`) y la ronda **6.2.17 / code 27** (*tarjetas manuales*) aún no está aplicada en este proyecto.
+- **Acción realizada:** Se dejó constancia del bloqueo en `INFORME-CORRECCIONES.md` §22 sin modificar código fuente ni ejecutar pruebas. Ver detalles y pasos siguientes en `INFORME-CORRECCIONES.md` §22.
+
+---
+
+## 24. Tarjetas manuales simples (`v6.2.17` / `code 27`, BD `v9` sin migración)
+
+- **Versión:** `versionCode = 27`, `versionName = "6.2.17"`, Room **`CURRENT_VERSION = 9` sin migración de esquema**. Se mantienen intactos saldos, movimientos históricos, préstamos (`LOAN`), créditos departamentales (`DEPARTMENTAL_CREDIT`) y columnas/tablas previas (`minimumPaymentFixedCents`, `credit_card_payment_receipts`) para compatibilidad con respaldos 6.2.16.
+- **Resumen:** Eliminado el motor automático de estados de cuenta bancarios (`computeCreditCardStatementSummary`, `payCreditCardTransaction`, `saveObligationWithDeferralTransaction`, `syncDynamicCreditObligationAmounts`, `reconcileAndRepairCreditCardObligationsTransaction`, cálculo automático de pago mínimo y recálculo de compras post-corte), reduciendo **`2,526` líneas netas** en `app/src/main` (`24,643` → `22,117`). Cada tarjeta `CREDIT` funciona de forma manual simple (`Disponible = límite − deuda`, `Uso % = deuda / límite`), con un único pago programado `"Pago tarjeta"` de monto manual editable al confirmar y planes MSI puramente informativos sin vencidos, notificaciones ni botón Confirmar.
+- **Verificación acotada (`./gradlew testDebugUnitTest --tests "*PhaseTarjetasManuales637Test*" --console=plain`):** **`7` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `19.602s`)** + `compile_applet` exitoso. Ver tabla de líneas removidas, salida completa y checklist en `INFORME-CORRECCIONES.md` §23.
+
+---
+
+## 25. Importar preventas y deseos desde enlace (`v6.2.18` / `code 28`, BD `v10`)
+
+- **Versión:** `versionCode = 28`, `versionName = "6.2.18"`, Room **`CURRENT_VERSION = 10`** con migración aditiva `MIGRATION_9_10` (`wishlist.imageUrl TEXT DEFAULT NULL`) y esquema `app/schemas/com.example.data.local.FlujoControlDatabase/10.json` (`28,097 bytes`). Nueva dependencia única: `org.jsoup:jsoup:1.18.3` para parseo estático de HTML sin WebView ni JS. Sin cambios en tarjetas, cuentas, saldos, movimientos, préstamos ni matemática financiera.
+- **Resumen:** Nuevo motor `WishlistLinkImporter` con extracción por lotes (hasta 20 enlaces), normalización y detección de duplicados, validación SSRF/DNS contra hosts locales/privados, descarga secuencial segura con OkHttp y extractores para Nin-Nin Game y tiendas generales (`JSON-LD` / `OpenGraph` / texto visible + números localizados y fechas internacionales). Vista previa editable `WishlistLinkImportDialog` integrada en `WishlistScreen` y `MainViewModel` sin guardado automático, recepción de enlaces compartidos (`ACTION_SEND` `text/plain`) en `MainActivity` / `AndroidManifest.xml`, creación opcional de recordatorio único de lanzamiento en Pagos Programados, miniatura en tarjetas y columna `"Imagen (URL)"` con neutralización de fórmulas en `WishlistExcelExporter`.
+- **Verificación acotada (`./gradlew testDebugUnitTest --tests "*PhaseImportarEnlaces638Test*" --console=plain`):** **`11` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `18.737s`)** + `compile_applet` exitoso. Ver lista completa de archivos, salida real y checklist manual en `INFORME-CORRECCIONES.md` §24.
 
 
 

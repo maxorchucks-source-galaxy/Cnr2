@@ -61,7 +61,6 @@ import androidx.compose.ui.unit.sp
 import com.example.data.local.AccountEntity
 import com.example.data.local.MovementEntity
 import com.example.data.local.ObligationEntity
-import com.example.domain.CreditCardStatementSummary
 import com.example.domain.FinancialEngine
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.BluePrimaryDark
@@ -204,16 +203,14 @@ private fun darkenColor(color: Color, factor: Float = 0.72f): Color = Color(
 )
 
 /**
- * Ronda 5A / Ronda 6 — Tarjeta visual de Crédito estilo banco a color completo (`account.color`).
- * Muestra: Deuda total (Saldo + MSI), Compras desde el corte, Pago mínimo, Uso de línea,
- * Disponible, Límite, Fecha de corte y Fecha límite de pago.
+ * Tarjeta visual de Crédito a color completo (`account.color`) en modo manual simple:
+ * Deuda actual (`account.balance`), Disponible (`límite - deuda`), Uso %, Próximo pago programado,
+ * Límite, Fecha de corte y Fecha límite de pago.
  */
 @Composable
 fun CreditCardVisual(
   account: AccountEntity,
-  allObligations: List<ObligationEntity>,
-  allMovements: List<MovementEntity> = emptyList(),
-  statementSummary: CreditCardStatementSummary? = null,
+  linkedObligations: List<ObligationEntity> = emptyList(),
   modifier: Modifier = Modifier
 ) {
   val brandColor = FinancialEngine.parseHexColor(account.color)
@@ -222,41 +219,31 @@ fun CreditCardVisual(
   val onCardMuted = onCard.copy(alpha = 0.80f)
   val pillBg = onCard.copy(alpha = 0.16f)
 
-  val summary = if (statementSummary != null) {
-    statementSummary
-  } else {
-    val accountMovements = remember(account.id, allMovements) {
-      allMovements.filter { it.accountId == account.id }
-    }
-    val accountObligations = remember(account.id, allObligations) {
-      allObligations.filter { it.linkedAccountId == account.id }
-    }
-    remember(account, accountMovements, accountObligations) {
-      FinancialEngine.computeCreditCardStatementSummary(
-        account = account,
-        movements = accountMovements,
-        obligations = accountObligations
-      )
+  val debtPesos = max(0.0, account.balance)
+  val limitPesos = max(0.0, account.creditLimit ?: 0.0)
+  val availablePesos = max(0.0, limitPesos - debtPesos)
+  val displayPct = if (limitPesos > 0.0) min(100.0, (debtPesos / limitPesos) * 100.0) else 0.0
+
+  val scheduledPaymentOb = remember(linkedObligations, account.id) {
+    linkedObligations.firstOrNull { ob ->
+      ob.linkedAccountId == account.id &&
+        !ob.done &&
+        !ob.isCutoffNotice &&
+        ob.type != "INCOME" &&
+        ob.totalInstallments == null
     }
   }
-
-  val occupiedPesos = summary.totalDebt
-  val balancePesos = summary.revolvingTotal
-  val msiPesos = summary.msiRemainingPrincipal
-  val availablePesos = summary.availableCredit
-  val limitCents = summary.creditLimitCents
-  val limitPesos = limitCents / 100.0
-  val displayPct = summary.displayUtilizationPct
-  val purchasesPesos = summary.purchasesSinceCutoff
-  val unbilledPesos = summary.unbilledRevolving
-  val minPaymentPesos = summary.minimumPayment
-  val noInterestPesos = summary.paymentNoInterest
-  val billedRevolvingPesos = summary.billedRevolving
-  val msiPeriodPesos = summary.msiPeriodCharge
-  val nextCycleMsiPesos = summary.nextCycleMsiCharge
-  val nextStatementPesos = summary.nextStatementEstimate
-  val nextCutShort = FinancialEngine.formatShortDayMonth(summary.nextCutoffDateIso)
-    .ifBlank { "día ${account.cutoffDay ?: "--"}" }
+  val scheduledPaid = scheduledPaymentOb?.let {
+    FinancialEngine.isObligationPaidThisPeriod(it, linkedAccount = account)
+  } ?: false
+  val scheduledDueIso = scheduledPaymentOb?.let {
+    FinancialEngine.nextUnpaidDueDateIso(it, cardAccount = account)
+  }
+  val scheduledDaysLeft = scheduledDueIso?.let { FinancialEngine.daysUntil(it) } ?: 0
+  val isOverdue = scheduledPaymentOb != null &&
+    !scheduledPaid &&
+    scheduledPaymentOb.amountCents > 0L &&
+    scheduledDaysLeft < 0
 
   Surface(
     modifier = modifier
@@ -341,120 +328,45 @@ fun CreditCardVisual(
           }
         }
 
-        // Auditoría de producción (Bloque 3.2): Estado de cuenta actual vs Próximo estado de cuenta
-        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-          if (summary.paymentNoInterestCents > 0L) {
-            val dueDaysLeft = if (summary.currentPaymentDueDateIso.isNotBlank()) {
-              FinancialEngine.daysUntil(summary.currentPaymentDueDateIso)
-            } else 0
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-              ) {
-                Text(
-                  text = "Pago para no generar intereses",
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  color = onCardMuted
-                )
-                if (dueDaysLeft < 0) {
-                  val dueShort = FinancialEngine.formatShortDayMonth(summary.currentPaymentDueDateIso)
-                    .ifBlank { summary.currentPaymentDueDateIso }
-                  Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = RoseAccent.copy(alpha = 0.25f),
-                    border = BorderStroke(1.dp, RoseAccent.copy(alpha = 0.7f))
-                  ) {
-                    Text(
-                      text = "Atrasado ($dueShort)",
-                      fontSize = 10.sp,
-                      fontWeight = FontWeight.Bold,
-                      color = onCard,
-                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                  }
-                }
-              }
-              Text(
-                text = FinancialEngine.money(noInterestPesos),
-                fontSize = 25.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = onCard,
-                modifier = Modifier.testTag("credit_no_interest_payment_${account.id}")
-              )
-              Text(
-                text = "Corte ${FinancialEngine.money(billedRevolvingPesos)} + Meses ${FinancialEngine.money(msiPeriodPesos)}",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = onCardMuted,
-                modifier = Modifier.testTag("credit_no_interest_breakdown_${account.id}")
-              )
-            }
-          } else {
-            // Corte actual en $0.00 -> destaca "Corte al corriente" y el próximo estado de cuenta
-            Surface(
-              shape = RoundedCornerShape(8.dp),
-              color = EmeraldAccent.copy(alpha = 0.24f),
-              border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f))
-            ) {
-              Text(
-                text = "Corte al corriente (${FinancialEngine.money(0.0)})",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = onCard,
-                modifier = Modifier
-                  .padding(horizontal = 8.dp, vertical = 3.dp)
-                  .testTag("credit_no_interest_payment_${account.id}")
-              )
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Text(
-                text = "Próximo estado de cuenta (Corte $nextCutShort)",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = onCardMuted
-              )
-              Text(
-                text = FinancialEngine.money(nextStatementPesos),
-                fontSize = 25.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = onCard,
-                modifier = Modifier.testTag("credit_next_statement_${account.id}")
-              )
-              Text(
-                text = "Compras post-corte ${FinancialEngine.money(unbilledPesos)} + Meses ${FinancialEngine.money(nextCycleMsiPesos)}",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = onCardMuted,
-                modifier = Modifier.testTag("credit_no_interest_breakdown_${account.id}")
-              )
-            }
-          }
-
+        // Deuda total simple (= account.balance)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
           Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
           ) {
             Text(
-              text = "Deuda total: ${FinancialEngine.money(occupiedPesos)}",
-              fontSize = 12.sp,
-              fontWeight = FontWeight.Bold,
-              color = onCard,
-              modifier = Modifier.testTag("credit_occupied_amount_${account.id}")
-            )
-            Text(
-              text = "Saldo ${FinancialEngine.money(balancePesos)} + Meses ${FinancialEngine.money(msiPesos)}",
+              text = "Deuda total",
               fontSize = 11.sp,
-              fontWeight = FontWeight.Medium,
-              color = onCardMuted,
-              modifier = Modifier.testTag("credit_msi_breakdown_${account.id}")
+              fontWeight = FontWeight.SemiBold,
+              color = onCardMuted
             )
+            if (isOverdue && scheduledDueIso != null) {
+              val dueShort = FinancialEngine.formatShortDayMonth(scheduledDueIso).ifBlank { scheduledDueIso }
+              Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = RoseAccent.copy(alpha = 0.25f),
+                border = BorderStroke(1.dp, RoseAccent.copy(alpha = 0.7f))
+              ) {
+                Text(
+                  text = "Atrasado ($dueShort)",
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = onCard,
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+              }
+            }
           }
+          Text(
+            text = FinancialEngine.money(debtPesos),
+            fontSize = 26.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = onCard,
+            modifier = Modifier.testTag("credit_occupied_amount_${account.id}")
+          )
         }
 
-        // Cuadrícula bancaria: Pago mínimo + Próximo corte / Compras post-corte
+        // Cuadrícula simple: Disponible + Próximo pago programado
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -469,7 +381,7 @@ fun CreditCardVisual(
               verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
               Text(
-                text = "Pago mínimo",
+                text = "Disponible",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
                 color = onCardMuted,
@@ -477,12 +389,12 @@ fun CreditCardVisual(
                 overflow = TextOverflow.Ellipsis
               )
               Text(
-                text = FinancialEngine.money(minPaymentPesos),
+                text = FinancialEngine.money(availablePesos),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.ExtraBold,
                 color = onCard,
                 maxLines = 1,
-                modifier = Modifier.testTag("credit_minimum_payment_${account.id}")
+                modifier = Modifier.testTag("credit_available_amount_${account.id}")
               )
             }
           }
@@ -496,56 +408,40 @@ fun CreditCardVisual(
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
               verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-              if (summary.paymentNoInterestCents > 0L) {
-                Text(
-                  text = "Próximo corte ($nextCutShort)",
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.Medium,
-                  color = onCardMuted,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                  text = FinancialEngine.money(nextStatementPesos),
-                  fontSize = 14.sp,
-                  fontWeight = FontWeight.ExtraBold,
-                  color = onCard,
-                  maxLines = 1,
-                  modifier = Modifier.testTag("credit_next_statement_${account.id}")
-                )
-                Text(
-                  text = "Post-corte ${FinancialEngine.money(purchasesPesos)}",
-                  fontSize = 10.sp,
-                  fontWeight = FontWeight.Medium,
-                  color = onCardMuted,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                  modifier = Modifier.testTag("credit_purchases_since_cutoff_${account.id}")
-                )
+              val payLabel = if (scheduledDueIso != null) {
+                "Pago (${FinancialEngine.formatShortDayMonth(scheduledDueIso)})"
               } else {
-                Text(
-                  text = "Compras post-corte",
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.Medium,
-                  color = onCardMuted,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                  text = FinancialEngine.money(purchasesPesos),
-                  fontSize = 14.sp,
-                  fontWeight = FontWeight.ExtraBold,
-                  color = onCard,
-                  maxLines = 1,
-                  modifier = Modifier.testTag("credit_purchases_since_cutoff_${account.id}")
-                )
+                "Próximo pago"
               }
+              Text(
+                text = payLabel,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = onCardMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+              val payValue = when {
+                scheduledPaymentOb == null -> "Sin programar"
+                scheduledPaid -> "Cubierto"
+                scheduledPaymentOb.amount > 0.0 -> FinancialEngine.money(scheduledPaymentOb.amount)
+                else -> "Monto manual"
+              }
+              Text(
+                text = payValue,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = onCard,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("credit_scheduled_payment_${account.id}")
+              )
             }
           }
         }
 
-        // Barra "Uso de línea" con ocupación real, Disponible y % topeado a 100%
-        if (limitCents > 0L) {
+        // Barra "Uso de línea" con ocupación real = deuda / límite
+        if (limitPesos > 0.0) {
           val barFillColor = when {
             displayPct > 75.0 -> Color(0xFFFFB4AB)
             displayPct > 40.0 -> Color(0xFFFDE68A)

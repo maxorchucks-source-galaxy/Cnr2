@@ -51,7 +51,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
   }
 
   companion object {
-    const val CURRENT_VERSION = 9
+    const val CURRENT_VERSION = 10
 
     @Volatile
     private var INSTANCE: FlujoControlDatabase? = null
@@ -558,6 +558,14 @@ abstract class FlujoControlDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_9_10 = object : Migration(9, 10) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        runAuditedMigration(db, fromVersion = 9, toVersion = 10) { sqlDb ->
+          sqlDb.execSQL("ALTER TABLE `wishlist` ADD COLUMN `imageUrl` TEXT DEFAULT NULL")
+        }
+      }
+    }
+
     fun getDatabase(context: Context): FlujoControlDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE?.let { return@synchronized it }
@@ -585,7 +593,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
           PreMigrationBackupManager.DB_NAME
         )
           .openHelperFactory(encryptedFactory)
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
           .build()
 
         val verifiedInstance = try {
@@ -639,7 +647,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
         RECOVERY_DB_NAME
       )
         .openHelperFactory(encryptedFactory)
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
         .build()
 
       val categoriesToSave = if (bundle.accountCategories.isNotEmpty()) {
@@ -839,7 +847,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
             RECOVERY_DB_NAME
           )
             .openHelperFactory(fallbackEncryptedFactory)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
             .build()
 
           fallbackDb.openHelper.writableDatabase

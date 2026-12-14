@@ -39,36 +39,6 @@ data class CopilotSessionMessageCountTuple(
   val messageCount: Int
 )
 
-data class CreditCardPaymentResult(
-  val movementId: String,
-  val amountCents: Cents,
-  val advancedMsiCount: Int,
-  val msiAdvancedCents: Cents,
-  val revolvingReducedCents: Cents,
-  val coveredPeriodKey: String?,
-  val partialAppliedCents: Cents = 0L,
-  val partialConsumedCents: Cents = 0L,
-  val partialObligationId: String? = null
-)
-
-data class CreditCardObligationRepairResult(
-  val cardsProcessed: Int = 0,
-  val msiDayRepairedCount: Int = 0,
-  val cutoffConvertedCount: Int = 0,
-  val cutoffDuplicateDeletedCount: Int = 0,
-  val cutoffCreatedCount: Int = 0,
-  val autoPaymentCreatedOrNormalizedCount: Int = 0,
-  val autoPaymentAmountUpdatedCount: Int = 0
-) {
-  val totalWrites: Int
-    get() = msiDayRepairedCount +
-      cutoffConvertedCount +
-      cutoffDuplicateDeletedCount +
-      cutoffCreatedCount +
-      autoPaymentCreatedOrNormalizedCount +
-      autoPaymentAmountUpdatedCount
-}
-
 @Dao
 interface FlujoControlDao {
 
@@ -457,47 +427,11 @@ interface FlujoControlDao {
     deleteCopilotSessionById(sessionId)
   }
 
-  // --- Credit Card Payment Receipts (Auditoría bancaria v7: reversión exacta al centavo) ---
-  @Insert(onConflict = OnConflictStrategy.REPLACE)
-  suspend fun upsertCreditCardPaymentReceipt(receipt: CreditCardPaymentReceiptEntity)
-
-  @Query("SELECT * FROM credit_card_payment_receipts WHERE movementId = :movementId LIMIT 1")
-  suspend fun getCreditCardPaymentReceiptByMovementId(movementId: String): CreditCardPaymentReceiptEntity?
-
-  @Query("SELECT * FROM credit_card_payment_receipts")
-  suspend fun getAllCreditCardPaymentReceiptsList(): List<CreditCardPaymentReceiptEntity>
-
-  @Query("SELECT * FROM credit_card_payment_receipts WHERE partialMsiRemainingCents > 0 ORDER BY createdAt ASC, movementId ASC")
-  fun getPendingPartialReceiptsFlow(): Flow<List<CreditCardPaymentReceiptEntity>>
-
-  @Query("SELECT * FROM credit_card_payment_receipts WHERE creditAccountId = :creditAccountId AND partialMsiRemainingCents > 0 ORDER BY createdAt ASC, movementId ASC")
-  suspend fun getPendingPartialReceiptsForAccount(creditAccountId: String): List<CreditCardPaymentReceiptEntity>
-
-  @Query("DELETE FROM credit_card_payment_receipts WHERE movementId = :movementId")
-  suspend fun deleteCreditCardPaymentReceiptByMovementId(movementId: String)
-
+  // --- Credit Card Payment Receipts table kept for Room v9 schema compatibility ---
   @Query("DELETE FROM credit_card_payment_receipts")
   suspend fun clearCreditCardPaymentReceipts()
 
   // --- Atomic Double-Entry Accounting & Validation (Fase 2 Sección 4.1 M-01) ---
-
-  /**
-   * Determina si un movimiento `CREDIT_PAYMENT` corresponde al pago de una cuota MSI
-   * vinculada a una Tarjeta de Crédito (`CREDIT`).
-   * En el modelo unificado (`Deuda Total TDC = Saldo Corriente + Saldo MSI Restante`),
-   * confirmar una cuota MSI reduce el saldo MSI al incrementar `paidInstallments`,
-   * por lo que NO debe exigir ni descontar de `toAcc.balanceCents` (saldo corriente),
-   * evitando bloqueos cuando `balanceCents == 0` y evitando doble descuento.
-   */
-  suspend fun isCreditCardMsiPaymentMovement(mov: MovementEntity): Boolean {
-    if (mov.type != "CREDIT_PAYMENT") return false
-    val toId = mov.toAccountId?.takeIf { it.isNotBlank() } ?: return false
-    val obId = mov.obligationId?.takeIf { it.isNotBlank() } ?: return false
-    val toAcc = getAccountById(toId) ?: return false
-    if (toAcc.type != "CREDIT") return false
-    val ob = getObligationById(obId) ?: return false
-    return !ob.isCutoffNotice && (ob.totalInstallments ?: 0) > 0
-  }
 
   suspend fun validateMovementBeforeApply(
     mov: MovementEntity,
@@ -571,21 +505,7 @@ interface FlujoControlDao {
             "Fondos insuficientes en ${fromAcc.name} (disponible: ${fromAcc.balanceCents.formatMxn()})"
           )
         }
-        val isCreditMsi = isCreditCardMsiPaymentMovement(mov)
-        if (isCreditMsi) {
-          val ob = mov.obligationId?.let { getObligationById(it) }
-          val msiRemainingCents = if (ob != null) {
-            val remCount = max(0, (ob.totalInstallments ?: 0) - (ob.paidInstallments ?: 0))
-            remCount.toLong() * ob.amountCents
-          } else {
-            0L
-          }
-          if (msiRemainingCents <= 0L || amt > msiRemainingCents) {
-            throw AccountingValidationException(
-              "El abono MSI supera el saldo pendiente de la compra (${msiRemainingCents.formatMxn()})"
-            )
-          }
-        } else if (amt > toAcc.balanceCents) {
+        if (amt > toAcc.balanceCents) {
           throw AccountingValidationException(
             "El abono supera la deuda de ${toAcc.balanceCents.formatMxn()}"
           )
@@ -633,11 +553,8 @@ interface FlujoControlDao {
         val toAcc = getAccountById(toId)
           ?: throw AccountingValidationException("La cuenta de destino $toId no existe")
 
-        val isCreditMsi = isCreditCardMsiPaymentMovement(mov)
         updateAccount(fromAcc.copy(balanceCents = fromAcc.balanceCents - amt))
-        if (!isCreditMsi) {
-          updateAccount(toAcc.copy(balanceCents = toAcc.balanceCents - amt))
-        }
+        updateAccount(toAcc.copy(balanceCents = toAcc.balanceCents - amt))
       }
       "TRANSFER" -> {
         val fromAcc = getAccountById(mov.accountId)
@@ -736,60 +653,6 @@ interface FlujoControlDao {
   suspend fun deleteMovementTransaction(id: String): Boolean {
     val mov = getMovementById(id) ?: return false
 
-    // Auditoría bancaria (Bloque 1.4): Reversión exacta al centavo de pagos únicos de tarjeta CREDIT
-    val ccReceipt = if (mov.type == "CREDIT_PAYMENT") {
-      getCreditCardPaymentReceiptByMovementId(id)
-    } else null
-    if (ccReceipt != null) {
-      val fromAcc = getAccountById(mov.accountId)
-      if (fromAcc != null) {
-        updateAccount(fromAcc.copy(balanceCents = fromAcc.balanceCents + mov.amountCents))
-      }
-      val creditAcc = getAccountById(ccReceipt.creditAccountId)
-      if (creditAcc != null && ccReceipt.revolvingReducedCents != 0L) {
-        updateAccount(creditAcc.copy(balanceCents = creditAcc.balanceCents + ccReceipt.revolvingReducedCents))
-      }
-      if (ccReceipt.obligationSnapshotsJson.isNotBlank()) {
-        val arr = JSONArray(ccReceipt.obligationSnapshotsJson)
-        for (i in 0 until arr.length()) {
-          val obj = arr.optJSONObject(i) ?: continue
-          val obId = obj.optString("id", "")
-          if (obId.isBlank()) continue
-          val currentOb = getObligationById(obId) ?: continue
-          val prevPaid: Int? = if (obj.isNull("paidInstallments")) null else obj.optInt("paidInstallments")
-          val prevKey: String? = if (obj.isNull("lastPaidKey")) null else obj.optString("lastPaidKey")
-          val prevDone: Boolean = obj.optBoolean("done", false)
-          upsertObligation(
-            currentOb.copy(
-              paidInstallments = prevPaid,
-              lastPaidKey = prevKey,
-              done = prevDone
-            )
-          )
-        }
-      }
-      if (ccReceipt.consumedPartialsJson.isNotBlank() && ccReceipt.consumedPartialsJson != "[]") {
-        val consumedArr = JSONArray(ccReceipt.consumedPartialsJson)
-        for (i in 0 until consumedArr.length()) {
-          val obj = consumedArr.optJSONObject(i) ?: continue
-          val priorMovId = obj.optString("movementId", "")
-          val consumedCents = obj.optLong("consumedCents", 0L)
-          if (priorMovId.isBlank() || consumedCents <= 0L) continue
-          val priorReceipt = getCreditCardPaymentReceiptByMovementId(priorMovId) ?: continue
-          val restoredRemaining = min(
-            priorReceipt.partialMsiAppliedCents,
-            max(0L, priorReceipt.partialMsiRemainingCents) + consumedCents
-          )
-          upsertCreditCardPaymentReceipt(
-            priorReceipt.copy(partialMsiRemainingCents = restoredRemaining)
-          )
-        }
-      }
-      deleteCreditCardPaymentReceiptByMovementId(id)
-      deleteMovementById(id)
-      return true
-    }
-
     applyMovementBalanceInternal(mov, -1)
 
     if (!mov.obligationId.isNullOrBlank() && !FinancialEngine.isInstallmentPlanTraceMovement(mov)) {
@@ -818,11 +681,6 @@ interface FlujoControlDao {
     allowOverdraft: Boolean = false
   ): Boolean {
     val existing = getMovementById(oldId) ?: return false
-    if (existing.type == "CREDIT_PAYMENT" && getCreditCardPaymentReceiptByMovementId(existing.id) != null) {
-      throw AccountingValidationException(
-        "Los pagos de tarjeta aplicados con desglose de MSI no se editan directamente; elimínalo (se revertirá exacto al centavo) y registra el nuevo pago."
-      )
-    }
 
     // 1. Revertir efecto contable del movimiento anterior (cuenta, meta y obligación)
     applyMovementBalanceInternal(existing, -1)
@@ -891,7 +749,7 @@ interface FlujoControlDao {
     val linkedAcc = currentOb.linkedAccountId?.let { getAccountById(it) }
     if (linkedAcc?.type == "CREDIT" && currentOb.totalInstallments != null) {
       throw AccountingValidationException(
-        "Las mensualidades de esta tarjeta avanzan solas al registrar el pago de la tarjeta"
+        "Las mensualidades a meses de esta tarjeta son solo informativas y no se confirman."
       )
     }
     if (FinancialEngine.isObligationPaidThisPeriod(currentOb, mov.date, linkedAcc)) {
@@ -901,424 +759,6 @@ interface FlujoControlDao {
     insertMovement(mov)
     applyMovementBalanceInternal(mov, 1)
     upsertObligation(updatedObligation)
-  }
-
-  /**
-   * Ronda 6.2.2 — Pago de tarjeta estilo banco (acepta cualquier monto `0 < amount <= deudaTotal`):
-   * 1. Valida cuenta líquida origen, fondos (respetando `allowOverdraft`) y `0 < amountCents <= summary.totalDebtCents`
-   *    (donde `summary.totalDebtCents = revolvente + principal MSI restante - abonos parciales pendientes`).
-   * 2. Orden de aplicación dentro de la misma `@Transaction` garantizando `ΔnetWorth == 0`:
-   *    - 2a-1: Saldo revolvente facturado al corte (`billedRevolvingCents`) hasta 0.
-   *    - 2b: Cuotas MSI exigibles del ciclo actual en orden de vencimiento (consumiendo primero cualquier abono parcial previo de esa obligación).
-   *    - 2a-2: Saldo revolvente post-corte (`unbilledRevolvingCents`) hasta dejar el revolvente total en 0.
-   *    - Consome abonos parciales previos más antiguos contra su obligación objetivo antes de otras cuotas futuras si alcanza para completarlas.
-   *    - 2c: Cuotas MSI de ciclos FUTUROS en orden cronológico global (`nextUnpaidDueDateIso`) avanzando mensualidades completas mientras alcance el remanente.
-   *    - 2d: Si queda un remanente `< siguiente mensualidad`, lo registra como abono parcial en `credit_card_payment_receipts` apuntando a la siguiente cuota más próxima a vencer.
-   * 3. Persiste snapshots previos y parciales consumidos en `credit_card_payment_receipts` para reversión exacta al centavo.
-   */
-  @Transaction
-  suspend fun payCreditCardTransaction(
-    fromAccountId: String,
-    creditAccountId: String,
-    amountCents: Cents,
-    paymentDateIso: String,
-    category: String = "Deudas / MSI",
-    allowOverdraft: Boolean = false,
-    msiIdsToAdvance: Set<String>? = null
-  ): CreditCardPaymentResult {
-    if (amountCents <= 0L || amountCents > 99_999_999_999L) {
-      throw AccountingValidationException("El monto debe ser mayor a $0.00 y menor a $999,999,999.99")
-    }
-    if (fromAccountId.isBlank() || creditAccountId.isBlank()) {
-      throw AccountingValidationException("Selecciona la cuenta de origen y la tarjeta a pagar")
-    }
-    if (fromAccountId == creditAccountId) {
-      throw AccountingValidationException("La cuenta de origen y destino no pueden ser la misma")
-    }
-
-    val fromAcc = getAccountById(fromAccountId)
-      ?: throw AccountingValidationException("La cuenta líquida seleccionada no existe")
-    if (fromAcc.isDebtType) {
-      throw AccountingValidationException(
-        "El origen de un pago de tarjeta debe ser una cuenta líquida, no una cuenta de deuda (${fromAcc.name})."
-      )
-    }
-    if (!allowOverdraft && amountCents > fromAcc.balanceCents) {
-      throw AccountingValidationException(
-        "Fondos insuficientes en ${fromAcc.name} (disponible: ${fromAcc.balanceCents.formatMxn()})"
-      )
-    }
-
-    val creditAcc = getAccountById(creditAccountId)
-      ?: throw AccountingValidationException("La tarjeta de crédito seleccionada no existe")
-    if (creditAcc.type != "CREDIT") {
-      throw AccountingValidationException("La cuenta destino (${creditAcc.name}) no es una tarjeta de crédito.")
-    }
-
-    val normalizedDate = paymentDateIso.trim().takeIf { FinancialEngine.isValidIsoDate(it) }
-      ?: FinancialEngine.todayISO()
-
-    val cardObs = getObligationsForAccount(creditAcc.id)
-    val cardMovs = getMovementsForAccount(creditAcc.id).filter { it.accountId == creditAcc.id }
-    val priorPartials = getPendingPartialReceiptsForAccount(creditAcc.id)
-    val (pendingPartialTotalCents, pendingPartialByObId) = FinancialEngine.computePendingPartialMapForAccount(priorPartials)
-
-    val summary = FinancialEngine.computeCreditCardStatementSummary(
-      account = creditAcc,
-      movements = cardMovs,
-      obligations = cardObs,
-      referenceDateIso = normalizedDate,
-      unconsumedPartialMsiCents = pendingPartialTotalCents,
-      partialByObligationId = pendingPartialByObId
-    )
-    if (summary.totalDebtCents <= 0L) {
-      throw AccountingValidationException("La tarjeta ${creditAcc.name} no tiene deuda ni MSI pendientes por pagar.")
-    }
-    if (amountCents > summary.totalDebtCents) {
-      throw AccountingValidationException(
-        "El pago supera tu deuda total de ${summary.totalDebtCents.formatMxn()}"
-      )
-    }
-
-    val cleanCat = category.trim().ifBlank { "Deudas / MSI" }
-    val mov = MovementEntity(
-      id = FinancialEngine.uid(),
-      date = normalizedDate,
-      type = "CREDIT_PAYMENT",
-      amountCents = amountCents,
-      accountId = fromAcc.id,
-      toAccountId = creditAcc.id,
-      title = "Pago tarjeta ${creditAcc.name}",
-      category = cleanCat
-    )
-    insertMovement(mov)
-    updateAccount(fromAcc.copy(balanceCents = fromAcc.balanceCents - amountCents))
-
-    val snapshotsByObId = LinkedHashMap<String, ObligationEntity>()
-    fun snapshotBeforeEdit(ob: ObligationEntity) {
-      if (!snapshotsByObId.containsKey(ob.id)) {
-        snapshotsByObId[ob.id] = ob
-      }
-    }
-
-    data class WorkingPartial(
-      var receipt: CreditCardPaymentReceiptEntity,
-      var remainingCents: Cents,
-      var dirty: Boolean = false
-    )
-    val workingPartials = priorPartials.map {
-      WorkingPartial(receipt = it, remainingCents = max(0L, it.partialMsiRemainingCents))
-    }.toMutableList()
-    val consumedFromReceipt = LinkedHashMap<String, Cents>()
-    var totalPartialConsumedCents: Cents = 0L
-
-    fun availablePartialForObligation(obId: String): Cents {
-      var sum = 0L
-      for (wp in workingPartials) {
-        if (wp.remainingCents > 0L && wp.receipt.partialMsiObligationId == obId) {
-          sum += wp.remainingCents
-        }
-      }
-      return sum
-    }
-
-    fun consumePartialsForObligation(obId: String, amountNeededFromPartials: Cents): Cents {
-      var toTake = min(amountNeededFromPartials, availablePartialForObligation(obId))
-      var taken = 0L
-      for (wp in workingPartials) {
-        if (toTake <= 0L) break
-        if (wp.remainingCents <= 0L || wp.receipt.partialMsiObligationId != obId) continue
-        val slice = min(toTake, wp.remainingCents)
-        wp.remainingCents -= slice
-        wp.dirty = true
-        consumedFromReceipt[wp.receipt.movementId] = (consumedFromReceipt[wp.receipt.movementId] ?: 0L) + slice
-        toTake -= slice
-        taken += slice
-        totalPartialConsumedCents += slice
-      }
-      return taken
-    }
-
-    val workingObs = cardObs.associateBy { it.id }.toMutableMap()
-    val modifiedObIds = LinkedHashSet<String>()
-    var remainingPaymentCents: Cents = amountCents
-    var advancedMsiCount = 0
-    var msiAdvancedCents: Cents = 0L
-    var lastCoveredKey: String? = null
-    val coveredMsiLabels = mutableListOf<String>()
-
-    fun tryAdvanceOneInstallment(
-      obId: String,
-      periodKeyOverride: String? = null
-    ): Boolean {
-      val ob = workingObs[obId] ?: return false
-      val totalInst = ob.totalInstallments ?: return false
-      val currentPaid = max(0, ob.paidInstallments ?: 0)
-      if (ob.done || currentPaid >= totalInst) return false
-      val installmentCents = max(0L, ob.amountCents)
-      if (installmentCents <= 0L) return false
-
-      val availPartial = availablePartialForObligation(ob.id)
-      val effectivePartial = min(installmentCents, availPartial)
-      val cashRequired = installmentCents - effectivePartial
-      if (remainingPaymentCents < cashRequired) return false
-
-      snapshotBeforeEdit(ob)
-      val consumedPartial = if (effectivePartial > 0L) {
-        consumePartialsForObligation(ob.id, effectivePartial)
-      } else {
-        0L
-      }
-      val cashPaid = installmentCents - consumedPartial
-      remainingPaymentCents -= cashPaid
-
-      val targetPeriodKey = periodKeyOverride ?: run {
-        val nextDueIso = FinancialEngine.nextUnpaidDueDateIso(ob, normalizedDate, creditAcc)
-        FinancialEngine.periodKey(ob, nextDueIso)
-      }
-      val nextPaid = min(totalInst, currentPaid + 1)
-      val updated = ob.copy(
-        paidInstallments = nextPaid,
-        lastPaidKey = targetPeriodKey,
-        done = nextPaid >= totalInst
-      )
-      workingObs[ob.id] = updated
-      modifiedObIds.add(ob.id)
-      msiAdvancedCents += installmentCents
-      advancedMsiCount += 1
-      lastCoveredKey = targetPeriodKey
-      coveredMsiLabels.add("${ob.title} ($nextPaid/$totalInst)")
-      return true
-    }
-
-    // 2a-1: Primero saldo revolvente facturado al corte (permite liquidar corte sin tocar compras post-corte en "Sin intereses")
-    var revolvingApplied: Cents = 0L
-    val billedRevolvingToClear = min(summary.billedRevolvingCents, remainingPaymentCents)
-    if (billedRevolvingToClear > 0L) {
-      revolvingApplied += billedRevolvingToClear
-      remainingPaymentCents -= billedRevolvingToClear
-    }
-
-    // 2b: Cuotas MSI vencidas del ciclo actual en orden de vencimiento (avanzan +1 cuando cubre su mensualidad completa)
-    val excludedByUserIds: Set<String> = if (msiIdsToAdvance != null && amountCents < summary.totalDebtCents) {
-      summary.eligibleMsiObligations.map { it.id }.filter { it !in msiIdsToAdvance }.toSet()
-    } else {
-      emptySet()
-    }
-    val cycleMsiCandidates = if (msiIdsToAdvance != null) {
-      summary.eligibleMsiObligations.filter { it.id in msiIdsToAdvance }
-    } else {
-      summary.eligibleMsiObligations
-    }
-    for (eligibleOb in cycleMsiCandidates) {
-      val cycleDueKey = FinancialEngine.creditStatementCycleKey(creditAcc, eligibleOb, normalizedDate)
-      tryAdvanceOneInstallment(eligibleOb.id, periodKeyOverride = cycleDueKey)
-    }
-
-    // 2a-2: Terminar de llevar el saldo revolvente total (incluyendo post-corte) a 0 antes de cuotas futuras o abonos parciales
-    val remainingRevolvingOnCard = max(0L, creditAcc.balanceCents - revolvingApplied)
-    val postCutoffRevolvingApplied = min(remainingRevolvingOnCard, remainingPaymentCents)
-    if (postCutoffRevolvingApplied > 0L) {
-      revolvingApplied += postCutoffRevolvingApplied
-      remainingPaymentCents -= postCutoffRevolvingApplied
-    }
-    val newBalanceCents = creditAcc.balanceCents - revolvingApplied
-
-    // Antes de futuras generales: completar primero las cuotas más antiguas que ya tienen abono parcial pendiente
-    if (workingPartials.any { it.remainingCents > 0L }) {
-      val orderedPartialObIds = workingPartials
-        .filter { it.remainingCents > 0L }
-        .mapNotNull { it.receipt.partialMsiObligationId }
-        .distinct()
-      for (partialObId in orderedPartialObIds) {
-        if (partialObId in excludedByUserIds) continue
-        while (availablePartialForObligation(partialObId) > 0L) {
-          if (!tryAdvanceOneInstallment(partialObId)) break
-        }
-      }
-    }
-
-    // 2c: Cuotas MSI de ciclos FUTUROS en orden cronológico global mientras alcance el remanente
-    while (remainingPaymentCents > 0L) {
-      val nextFutureMsi = workingObs.values
-        .asSequence()
-        .filter { ob ->
-          ob.linkedAccountId == creditAcc.id &&
-            ob.type == "DEBT_INSTALLMENT" &&
-            !ob.done &&
-            !ob.isCutoffNotice &&
-            ob.id !in excludedByUserIds &&
-            ob.totalInstallments != null &&
-            max(0, ob.paidInstallments ?: 0) < ob.totalInstallments &&
-            max(0L, ob.amountCents) > 0L
-        }
-        .map { ob ->
-          val nextDueIso = FinancialEngine.nextUnpaidDueDateIso(ob, normalizedDate, creditAcc)
-          val epoch = FinancialEngine.parseIsoDateOrNull(nextDueIso)?.toEpochDay() ?: Long.MAX_VALUE
-          Triple(ob, nextDueIso, epoch)
-        }
-        .sortedWith(
-          compareBy<Triple<ObligationEntity, String, Long>>(
-            { it.third },
-            { it.first.dayOfMonth ?: 31 },
-            { it.first.id }
-          )
-        )
-        .firstOrNull { (ob, _, _) ->
-          val instCents = max(0L, ob.amountCents)
-          val effectivePartial = min(instCents, availablePartialForObligation(ob.id))
-          remainingPaymentCents >= (instCents - effectivePartial)
-        } ?: break
-
-      val nextDueKey = FinancialEngine.periodKey(nextFutureMsi.first, nextFutureMsi.second)
-      if (!tryAdvanceOneInstallment(nextFutureMsi.first.id, periodKeyOverride = nextDueKey)) {
-        break
-      }
-    }
-
-    // 2d: Si queda remanente < siguiente mensualidad, registrarlo como ABONO PARCIAL a esa siguiente cuota
-    var partialAppliedCents: Cents = 0L
-    var partialObligationId: String? = null
-    var partialInstallmentNumber: Int? = null
-    var partialLabel: String? = null
-
-    if (remainingPaymentCents > 0L) {
-      val targetUpcoming = workingObs.values
-        .asSequence()
-        .filter { ob ->
-          ob.linkedAccountId == creditAcc.id &&
-            ob.type == "DEBT_INSTALLMENT" &&
-            !ob.done &&
-            !ob.isCutoffNotice &&
-            ob.id !in excludedByUserIds &&
-            ob.totalInstallments != null &&
-            max(0, ob.paidInstallments ?: 0) < ob.totalInstallments &&
-            max(0L, ob.amountCents) > 0L
-        }
-        .map { ob ->
-          val nextDueIso = FinancialEngine.nextUnpaidDueDateIso(ob, normalizedDate, creditAcc)
-          val epoch = FinancialEngine.parseIsoDateOrNull(nextDueIso)?.toEpochDay() ?: Long.MAX_VALUE
-          val hasPriorPartial = availablePartialForObligation(ob.id) > 0L
-          Triple(ob, epoch, hasPriorPartial)
-        }
-        .sortedWith(
-          compareBy<Triple<ObligationEntity, Long, Boolean>>(
-            { !it.third },
-            { it.second },
-            { it.first.dayOfMonth ?: 31 },
-            { it.first.id }
-          )
-        )
-        .firstOrNull()
-        ?.first
-
-      if (targetUpcoming != null) {
-        val totalInst = targetUpcoming.totalInstallments ?: 1
-        val nextNum = min(totalInst, max(0, targetUpcoming.paidInstallments ?: 0) + 1)
-        partialAppliedCents = remainingPaymentCents
-        partialObligationId = targetUpcoming.id
-        partialInstallmentNumber = nextNum
-        partialLabel = "${targetUpcoming.title} ($nextNum/$totalInst): ${partialAppliedCents.formatMxn()}"
-        remainingPaymentCents = 0L
-      } else {
-        val maxApplicable = amountCents - remainingPaymentCents
-        throw AccountingValidationException(
-          "El monto ${amountCents.formatMxn()} excede lo aplicable (${maxApplicable.formatMxn()})."
-        )
-      }
-    }
-
-    // Persistir obligaciones modificadas en esta transacción
-    for (obId in modifiedObIds) {
-      workingObs[obId]?.let { upsertObligation(it) }
-    }
-
-    // Actualizar recibos previos cuyos abonos parciales fueron consumidos en esta transacción
-    for (wp in workingPartials) {
-      if (wp.dirty) {
-        upsertCreditCardPaymentReceipt(wp.receipt.copy(partialMsiRemainingCents = wp.remainingCents))
-      }
-    }
-
-    // Paso E: Actualizar recordatorio automático "Pago tarjeta X" (solo cuando existe saldo exigible en el ciclo
-    // y el pago cubre el mínimo; si es un prepago cuando el corte ya está en $0, no altera el ciclo actual).
-    val autoPaymentObs = workingObs.values.filter {
-      it.linkedAccountId == creditAcc.id &&
-        !it.done &&
-        !it.isCutoffNotice &&
-        it.totalInstallments == null &&
-        !it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true) &&
-        (it.title.trim().startsWith("Pago tarjeta", ignoreCase = true) || it.type == "DEBT_INSTALLMENT")
-    }
-    if (summary.paymentNoInterestCents > 0L && amountCents >= summary.minimumPaymentCents) {
-      for (autoOb in autoPaymentObs) {
-        snapshotBeforeEdit(autoOb)
-        val coveredKey = FinancialEngine.creditStatementCycleKey(creditAcc, autoOb, normalizedDate)
-        upsertObligation(autoOb.copy(lastPaidKey = coveredKey))
-        lastCoveredKey = coveredKey
-      }
-    }
-
-    // Dejar rastro legible de las cuotas cubiertas y/o abono parcial en el movimiento del historial de la tarjeta
-    val titleParts = mutableListOf<String>()
-    if (coveredMsiLabels.isNotEmpty()) {
-      titleParts.add("Cubre MSI: ${coveredMsiLabels.joinToString(", ")}")
-    }
-    if (partialLabel != null) {
-      titleParts.add("Abono parcial $partialLabel")
-    }
-    if (titleParts.isNotEmpty()) {
-      val enrichedTitle = "Pago tarjeta ${creditAcc.name} • ${titleParts.joinToString(" • ")}"
-      insertMovement(mov.copy(title = enrichedTitle))
-    }
-
-    updateAccount(creditAcc.copy(balanceCents = newBalanceCents))
-
-    // Paso F: Persistir comprobante estructurado para reversión exacta al centavo en deleteMovementTransaction
-    val snapArr = JSONArray()
-    for (snap in snapshotsByObId.values) {
-      val obj = JSONObject()
-      obj.put("id", snap.id)
-      if (snap.paidInstallments != null) obj.put("paidInstallments", snap.paidInstallments) else obj.put("paidInstallments", JSONObject.NULL)
-      if (snap.lastPaidKey != null) obj.put("lastPaidKey", snap.lastPaidKey) else obj.put("lastPaidKey", JSONObject.NULL)
-      obj.put("done", snap.done)
-      snapArr.put(obj)
-    }
-    val consumedArr = JSONArray()
-    for ((priorMovId, cCents) in consumedFromReceipt) {
-      if (cCents <= 0L) continue
-      val obj = JSONObject()
-      obj.put("movementId", priorMovId)
-      obj.put("consumedCents", cCents)
-      consumedArr.put(obj)
-    }
-    upsertCreditCardPaymentReceipt(
-      CreditCardPaymentReceiptEntity(
-        movementId = mov.id,
-        creditAccountId = creditAcc.id,
-        revolvingReducedCents = revolvingApplied,
-        msiAdvancedCents = msiAdvancedCents,
-        obligationSnapshotsJson = snapArr.toString(),
-        createdAt = System.currentTimeMillis(),
-        partialMsiObligationId = partialObligationId,
-        partialMsiInstallmentNumber = partialInstallmentNumber,
-        partialMsiAppliedCents = partialAppliedCents,
-        partialMsiRemainingCents = partialAppliedCents,
-        consumedPartialsJson = consumedArr.toString()
-      )
-    )
-
-    return CreditCardPaymentResult(
-      movementId = mov.id,
-      amountCents = amountCents,
-      advancedMsiCount = advancedMsiCount,
-      msiAdvancedCents = msiAdvancedCents,
-      revolvingReducedCents = revolvingApplied,
-      coveredPeriodKey = lastCoveredKey ?: summary.statementCycleKey,
-      partialAppliedCents = partialAppliedCents,
-      partialConsumedCents = totalPartialConsumedCents,
-      partialObligationId = partialObligationId
-    )
   }
 
   @Transaction
@@ -1333,6 +773,19 @@ interface FlujoControlDao {
       applyMovementBalanceInternal(purchaseMovement, 1)
     }
     upsertWishlistItem(updatedItem)
+  }
+
+  @Transaction
+  suspend fun saveImportedWishlistBatchTransaction(
+    wishlistItems: List<WishlistEntity>,
+    obligations: List<ObligationEntity>
+  ) {
+    if (wishlistItems.isNotEmpty()) {
+      upsertWishlistItems(wishlistItems)
+    }
+    if (obligations.isNotEmpty()) {
+      upsertObligations(obligations)
+    }
   }
 
   @Transaction
@@ -1527,102 +980,6 @@ interface FlujoControlDao {
     }
   }
 
-  /**
-   * Auditoría de producción (Bloque 1.2) — Alta atómica de plan a meses con opción de diferir una compra
-   * ya cargada en el saldo revolvente de la tarjeta `CREDIT`, descontando el capital original de
-   * `account.balanceCents` para evitar duplicar la deuda (una vez en revolvente y otra en MSI/meses).
-   */
-  @Transaction
-  suspend fun saveObligationWithDeferralTransaction(
-    obligation: ObligationEntity,
-    deferExistingPrincipalCents: Cents = 0L,
-    purchaseDateIso: String = FinancialEngine.todayISO()
-  ) {
-    val normalizedPurchaseDate = purchaseDateIso.trim().takeIf { FinancialEngine.isValidIsoDate(it) }
-      ?: FinancialEngine.todayISO()
-    val existingOb = getObligationById(obligation.id)
-    val linkedAcc = obligation.linkedAccountId?.takeIf { it.isNotBlank() }?.let { getAccountById(it) }
-
-    val normalizedOb = if (
-      linkedAcc != null &&
-      linkedAcc.type == "CREDIT" &&
-      obligation.type == "DEBT_INSTALLMENT" &&
-      !obligation.isCutoffNotice &&
-      (obligation.totalInstallments ?: 0) >= 1
-    ) {
-      FinancialEngine.normalizeInstallmentObligationForCreditCard(
-        ob = obligation,
-        cardAccount = linkedAcc,
-        purchaseDateIso = normalizedPurchaseDate,
-        assignDefaultDueDateIfMissing = (existingOb == null)
-      )
-    } else {
-      obligation
-    }
-
-    if (deferExistingPrincipalCents > 0L) {
-      val accId = normalizedOb.linkedAccountId?.takeIf { it.isNotBlank() }
-        ?: throw AccountingValidationException("Selecciona la tarjeta de crédito donde ya estaba cargada la compra a diferir.")
-      val acc = linkedAcc
-        ?: throw AccountingValidationException("La tarjeta de crédito seleccionada no existe.")
-      if (acc.type != "CREDIT") {
-        throw AccountingValidationException("Solo se pueden diferir compras existentes en tarjetas de crédito (${acc.name}).")
-      }
-      val availableRevolving = max(0L, acc.balanceCents)
-      if (deferExistingPrincipalCents > availableRevolving) {
-        throw AccountingValidationException(
-          "El capital a diferir (${deferExistingPrincipalCents.formatMxn()}) excede el saldo revolvente actual de ${acc.name} (${availableRevolving.formatMxn()})."
-        )
-      }
-      updateAccount(acc.copy(balanceCents = acc.balanceCents - deferExistingPrincipalCents))
-    }
-
-    upsertObligation(normalizedOb)
-
-    val totalInst = normalizedOb.totalInstallments ?: 0
-    if (
-      existingOb == null &&
-      linkedAcc != null &&
-      linkedAcc.type == "CREDIT" &&
-      normalizedOb.type == "DEBT_INSTALLMENT" &&
-      !normalizedOb.isCutoffNotice &&
-      totalInst >= 2 &&
-      normalizedOb.amountCents > 0L
-    ) {
-      val hasExistingTrace = getMovementsForObligation(normalizedOb.id)
-        .any { FinancialEngine.isInstallmentPlanTraceMovement(it) }
-      if (!hasExistingTrace) {
-        val totalPlanCents = normalizedOb.amountCents * totalInst.toLong()
-        val paidCount = max(0, normalizedOb.paidInstallments ?: 0).coerceAtMost(totalInst)
-        val nextInstLabel = if (paidCount == 0) "1/$totalInst" else "$paidCount/$totalInst"
-        val traceTitle = if (deferExistingPrincipalCents > 0L) {
-          "Compra diferida a meses ($totalInst cuotas de ${normalizedOb.amountCents.formatMxn()}): ${normalizedOb.title}"
-        } else {
-          "Compra a meses ($nextInstLabel • ${normalizedOb.amountCents.formatMxn()}/mes): ${normalizedOb.title}"
-        }
-        val traceReceipt = if (deferExistingPrincipalCents > 0L) {
-          "${FinancialEngine.MSI_PLAN_TRACE_RECEIPT_DEFERRED}|${normalizedOb.id}"
-        } else {
-          "${FinancialEngine.MSI_PLAN_TRACE_RECEIPT_NEW}|${normalizedOb.id}"
-        }
-        insertMovement(
-          MovementEntity(
-            id = FinancialEngine.uid(),
-            date = normalizedPurchaseDate,
-            type = "EXPENSE",
-            amountCents = totalPlanCents,
-            accountId = linkedAcc.id,
-            toAccountId = null,
-            title = traceTitle,
-            category = normalizedOb.category.ifBlank { "Deudas / MSI" },
-            obligationId = normalizedOb.id,
-            receipt = traceReceipt
-          )
-        )
-      }
-    }
-  }
-
   data class NonCreditDebtPaymentResult(
     val movementId: String,
     val linkedObligationId: String?,
@@ -1634,16 +991,21 @@ interface FlujoControlDao {
   private suspend fun revertNonCreditDebtPaymentObligationInternal(mov: MovementEntity) {
     val obId = mov.obligationId?.takeIf { it.isNotBlank() } ?: return
     val ob = getObligationById(obId) ?: return
-    // Si fue abono parcial (< cuota de la obligación), nunca marcó periodo ni avanzó cuotas -> no revertir
-    if (mov.amountCents < max(0L, ob.amountCents)) {
+    val linkedAcc = ob.linkedAccountId?.let { getAccountById(it) }
+    val isManualCreditCardConfirm = linkedAcc?.type == "CREDIT" && ob.totalInstallments == null && !ob.isCutoffNotice
+    // Si fue abono parcial (< cuota de la obligación en préstamo/departamental o Pagar tarjeta < cuota), nunca marcó periodo -> no revertir
+    if (mov.amountCents < max(0L, ob.amountCents) && !isManualCreditCardConfirm) {
       return
     }
     val currentLastPaidKey = ob.lastPaidKey ?: return
 
-    val linkedAcc = ob.linkedAccountId?.let { getAccountById(it) }
     val movDateKey = FinancialEngine.periodKey(ob, mov.date)
     val obForTargetCalc = ob.copy(lastPaidKey = null)
-    val targetDueIso = FinancialEngine.targetDueDateForLoanPaymentIso(obForTargetCalc, mov.date, linkedAcc)
+    val targetDueIso = if (linkedAcc?.type == "CREDIT" && linkedAcc.cutoffDay in 1..31) {
+      FinancialEngine.statementCycleDueDate(linkedAcc, mov.date).format(DateTimeFormatter.ISO_LOCAL_DATE)
+    } else {
+      FinancialEngine.targetDueDateForLoanPaymentIso(obForTargetCalc, mov.date, linkedAcc)
+    }
     val movTargetKey = FinancialEngine.periodKey(ob, targetDueIso)
 
     // Guardado estricto: solo limpiar/revertir si el lastPaidKey actual coincide con el periodo del movimiento borrado
@@ -1653,12 +1015,14 @@ interface FlujoControlDao {
 
     val remainingFullSamePeriod = getMovementsForObligation(ob.id).any { rem ->
       if (rem.id == mov.id || FinancialEngine.isInstallmentPlanTraceMovement(rem)) return@any false
-      if (rem.amountCents < max(0L, ob.amountCents)) return@any false
+      if (rem.amountCents < max(0L, ob.amountCents) && !isManualCreditCardConfirm) return@any false
       val remDateKey = FinancialEngine.periodKey(ob, rem.date)
-      val remTargetKey = FinancialEngine.periodKey(
-        ob,
+      val remTargetDue = if (linkedAcc?.type == "CREDIT" && linkedAcc.cutoffDay in 1..31) {
+        FinancialEngine.statementCycleDueDate(linkedAcc, rem.date).format(DateTimeFormatter.ISO_LOCAL_DATE)
+      } else {
         FinancialEngine.targetDueDateForLoanPaymentIso(obForTargetCalc, rem.date, linkedAcc)
-      )
+      }
+      val remTargetKey = FinancialEngine.periodKey(ob, remTargetDue)
       remDateKey == currentLastPaidKey || remTargetKey == currentLastPaidKey
     }
     if (remainingFullSamePeriod) {
@@ -1688,12 +1052,11 @@ interface FlujoControlDao {
   }
 
   /**
-   * Ronda 6.2.3 — Pago atómico para cuentas de deuda no tarjeta (`LOAN` / `DEPARTMENTAL_CREDIT`).
-   * 1a. Selecciona obligación activa vinculada (`!done && !isCutoffNotice && type != INCOME`)
-   *     por próximo vencimiento más cercano y, en empate, monto exacto igual al pago.
-   * 1b. Registra `CREDIT_PAYMENT` con `obligationId` (si existe).
-   * 1c. Si `amountCents >= obligation.amountCents`, marca `lastPaidKey` con la clave del periodo de la
-   *     fecha de vencimiento (no del día de pago) y avanza cuota si tiene plazo fijo configurado.
+   * Ronda 6.2.3 / 6.2.17 — Pago unificado para cuentas de deuda (`CREDIT`, `LOAN`, `DEPARTMENTAL_CREDIT`):
+   * - Para `CREDIT`: registra `CREDIT_PAYMENT` ("Pago tarjeta X"), descuenta saldo de tarjeta y cuenta líquida,
+   *   y si hay obligación programada mensual (`totalInstallments == null`, `!isCutoffNotice`) pendiente cuyo monto
+   *   queda cubierto, marca su periodo como cubierto. Nunca modifica MSI informativas.
+   * - Para `LOAN` / `DEPARTMENTAL_CREDIT`: idéntico comportamiento de abono y avance de cuota.
    */
   @Transaction
   suspend fun payNonCreditDebtTransaction(
@@ -1715,7 +1078,8 @@ interface FlujoControlDao {
         ob.linkedAccountId == toDebtAccountId &&
           !ob.done &&
           !ob.isCutoffNotice &&
-          ob.type != "INCOME"
+          ob.type != "INCOME" &&
+          (debtAcc.type != "CREDIT" || ob.totalInstallments == null)
       }
       .sortedWith(
         compareBy<ObligationEntity>(
@@ -1726,6 +1090,7 @@ interface FlujoControlDao {
         )
       )
     val targetOb = linkedObs.firstOrNull()
+    val movTitle = if (debtAcc.type == "CREDIT") "Pago tarjeta ${debtAcc.name}" else "Abono a ${debtAcc.name}"
 
     val cleanMov = MovementEntity(
       id = FinancialEngine.uid(),
@@ -1734,7 +1099,7 @@ interface FlujoControlDao {
       amountCents = amountCents,
       accountId = fromAccountId,
       toAccountId = toDebtAccountId,
-      title = "Abono a ${debtAcc.name}",
+      title = movTitle,
       category = catName,
       obligationId = targetOb?.id
     )
@@ -1742,18 +1107,26 @@ interface FlujoControlDao {
 
     var markedCovered = false
     var coveredKey: String? = null
-    if (targetOb != null && amountCents >= max(0L, targetOb.amountCents)) {
-      val targetDueIso = FinancialEngine.targetDueDateForLoanPaymentIso(targetOb, normalizedDate, debtAcc)
-      coveredKey = FinancialEngine.periodKey(targetOb, targetDueIso)
-      val hasInstallmentTrack = targetOb.totalInstallments != null || targetOb.paidInstallments != null
+    if (targetOb != null &&
+      !FinancialEngine.isObligationPaidThisPeriod(targetOb, normalizedDate, debtAcc) &&
+      amountCents >= max(0L, targetOb.amountCents)
+    ) {
+      coveredKey = if (debtAcc.type == "CREDIT" && debtAcc.cutoffDay in 1..31) {
+        FinancialEngine.creditPaymentPeriodKey(debtAcc, targetOb, normalizedDate)
+      } else {
+        val targetDueIso = FinancialEngine.targetDueDateForLoanPaymentIso(targetOb, normalizedDate, debtAcc)
+        FinancialEngine.periodKey(targetOb, targetDueIso)
+      }
+      val hasInstallmentTrack = debtAcc.type != "CREDIT" &&
+        (targetOb.totalInstallments != null || targetOb.paidInstallments != null)
       val nextPaid = if (hasInstallmentTrack) {
         val incremented = (targetOb.paidInstallments ?: 0) + 1
         targetOb.totalInstallments?.let { min(it, incremented) } ?: incremented
       } else {
-        null
+        targetOb.paidInstallments
       }
       val isDone = (targetOb.frequency == "ONCE") ||
-        (targetOb.totalInstallments != null && (nextPaid ?: 0) >= targetOb.totalInstallments)
+        (debtAcc.type != "CREDIT" && targetOb.totalInstallments != null && (nextPaid ?: 0) >= targetOb.totalInstallments)
 
       upsertObligation(
         targetOb.copy(
@@ -1849,273 +1222,6 @@ interface FlujoControlDao {
       }
     }
     return reconciledCount
-  }
-
-  /**
-   * Corrección v6.2.15 — Auto-reparación idempotente de obligaciones vinculadas a tarjetas `CREDIT` activas:
-   * 1. MSI activas con `dayOfMonth != paymentDueDay` se corrigen al `paymentDueDay` (sin tocar montos/cuotas/fechas).
-   * 2. Avisos legacy `"Corte de tarjeta..."` con `isCutoffNotice = false` se convierten en aviso informativo real
-   *    (o se eliminan si ya existe uno válido `isCutoffNotice = true`, nunca borrando otros títulos).
-   * 3. Garantiza exactamente 1 aviso de corte (`isCutoffNotice = true`, `dayOfMonth = cutoffDay`, `$0`) y
-   *    1 recordatorio automático `"Pago tarjeta {nombre}"` (`totalInstallments = null`, `dayOfMonth = paymentDueDay`).
-   * 4. Refresca el monto de `"Pago tarjeta {nombre}"` con `monthlyPayment` (> 0) o `computeCreditCardStatementSummary(...).paymentNoInterestCents`.
-   */
-  @Transaction
-  suspend fun reconcileAndRepairCreditCardObligationsTransaction(
-    referenceDateIso: String = FinancialEngine.todayISO(),
-    defaultReminderDaysBefore: Int = 1,
-    defaultReminderHour: Int = 9
-  ): CreditCardObligationRepairResult {
-    val creditCards = getAllAccountsList().filter {
-      it.status == "ACTIVE" &&
-        it.type == "CREDIT" &&
-        it.cutoffDay != null && it.cutoffDay in 1..31 &&
-        ((it.paymentDueDay != null && it.paymentDueDay in 1..31) ||
-          (it.paymentDueDaysAfterCutoff != null && it.paymentDueDaysAfterCutoff in 1..31))
-    }
-    if (creditCards.isEmpty()) return CreditCardObligationRepairResult()
-
-    var cardsProcessed = 0
-    var msiDayRepairedCount = 0
-    var cutoffConvertedCount = 0
-    var cutoffDuplicateDeletedCount = 0
-    var cutoffCreatedCount = 0
-    var autoPaymentCreatedOrNormalizedCount = 0
-    var autoPaymentAmountUpdatedCount = 0
-
-    for (acc in creditCards) {
-      val cutoffDay = acc.cutoffDay ?: continue
-      val paymentDueDay = FinancialEngine.effectiveCardPaymentDueDay(acc, referenceDateIso) ?: continue
-      cardsProcessed++
-      var cardMsiRepaired = 0
-      var cardCutoffConverted = 0
-      var cardCutoffDupDeleted = 0
-      var cardCutoffCreated = 0
-      var cardAutoNormalized = 0
-      var cardAmtUpdated = 0
-
-      val initialObs = getObligationsForAccount(acc.id).filter { it.linkedAccountId == acc.id }
-      val defaultCat = getCategoriesForAccount(acc.id).firstOrNull()?.name ?: "Deudas / MSI"
-
-      // 1. MSI activas con dayOfMonth desfasado -> paymentDueDay
-      for (ob in initialObs) {
-        if (!ob.done && !ob.isCutoffNotice && ob.type == "DEBT_INSTALLMENT" && ob.totalInstallments != null) {
-          if (ob.dayOfMonth != paymentDueDay) {
-            upsertObligation(ob.copy(dayOfMonth = paymentDueDay))
-            msiDayRepairedCount++
-            cardMsiRepaired++
-          }
-        }
-      }
-
-      // 2. Avisos legacy mal marcados ("Corte de tarjeta..." con isCutoffNotice = false)
-      val cutoffTitle = "Corte de tarjeta: ${acc.name}"
-      val validCutoffs = initialObs.filter { !it.done && it.isCutoffNotice }
-      val legacyCutoffs = initialObs.filter {
-        !it.done &&
-          it.totalInstallments == null &&
-          !it.isCutoffNotice &&
-          it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true)
-      }
-
-      if (validCutoffs.isEmpty()) {
-        val toConvert = legacyCutoffs.firstOrNull()
-        if (toConvert != null) {
-          val converted = toConvert.copy(
-            title = cutoffTitle,
-            type = "DEBT_INSTALLMENT",
-            amountCents = 0L,
-            frequency = "MONTHLY",
-            dayOfMonth = cutoffDay,
-            totalInstallments = null,
-            paidInstallments = null,
-            isCutoffNotice = true
-          )
-          upsertObligation(converted)
-          cutoffConvertedCount++
-          cardCutoffConverted++
-          for (extraLegacy in legacyCutoffs.drop(1)) {
-            deleteObligationById(extraLegacy.id)
-            cutoffDuplicateDeletedCount++
-            cardCutoffDupDeleted++
-          }
-        } else {
-          val createdCutoff = ObligationEntity(
-            id = FinancialEngine.uid(),
-            title = cutoffTitle,
-            type = "DEBT_INSTALLMENT",
-            category = defaultCat,
-            amountCents = 0L,
-            frequency = "MONTHLY",
-            dayOfMonth = cutoffDay,
-            dueDate = acc.endDate,
-            totalInstallments = null,
-            paidInstallments = null,
-            done = false,
-            paymentRestriction = "CASH_DEBIT_ONLY",
-            linkedAccountId = acc.id,
-            lastPaidKey = null,
-            reminderEnabled = true,
-            reminderDaysBefore = defaultReminderDaysBefore.coerceIn(0, 14),
-            reminderHour = defaultReminderHour.coerceIn(0, 23),
-            isCutoffNotice = true
-          )
-          upsertObligation(createdCutoff)
-          cutoffCreatedCount++
-          cardCutoffCreated++
-        }
-      } else {
-        // Garantizar que el aviso de corte existente tenga día/monto/campos consistentes y eliminar duplicados exactos de corte
-        val primaryCutoff = validCutoffs.first()
-        val normalizedCutoff = primaryCutoff.copy(
-          title = cutoffTitle,
-          type = "DEBT_INSTALLMENT",
-          amountCents = 0L,
-          frequency = "MONTHLY",
-          dayOfMonth = cutoffDay,
-          totalInstallments = null,
-          paidInstallments = null,
-          isCutoffNotice = true
-        )
-        if (normalizedCutoff != primaryCutoff) {
-          upsertObligation(normalizedCutoff)
-          cutoffConvertedCount++
-          cardCutoffConverted++
-        }
-        for (extraValid in validCutoffs.drop(1)) {
-          deleteObligationById(extraValid.id)
-          cutoffDuplicateDeletedCount++
-          cardCutoffDupDeleted++
-        }
-        for (legacyDup in legacyCutoffs) {
-          deleteObligationById(legacyDup.id)
-          cutoffDuplicateDeletedCount++
-          cardCutoffDupDeleted++
-        }
-      }
-
-      // 3 & 4. Garantizar singleton "Pago tarjeta {nombre}" y refrescar su monto
-      val refreshedObs = getObligationsForAccount(acc.id).filter { it.linkedAccountId == acc.id }
-      val expectedPayTitle = "Pago tarjeta ${acc.name}"
-      val mp = acc.monthlyPayment
-      val targetAmountCents = if (mp != null && mp > 0.0) {
-        mp.toCents()
-      } else {
-        val cutoffIso = FinancialEngine.lastCutoffDate(cutoffDay, referenceDateIso).toString()
-        val accountMovements = getMovementsForAccountSince(acc.id, cutoffIso)
-        FinancialEngine.computeCreditCardStatementSummary(
-          account = acc,
-          movements = accountMovements,
-          obligations = refreshedObs,
-          referenceDateIso = referenceDateIso
-        ).paymentNoInterestCents
-      }
-
-      val explicitAutoPaymentCandidates = refreshedObs.filter {
-        !it.done &&
-          !it.isCutoffNotice &&
-          it.totalInstallments == null &&
-          it.title.trim().startsWith("Pago tarjeta", ignoreCase = true)
-      }
-      val legacyAutoPaymentCandidate = if (explicitAutoPaymentCandidates.isEmpty()) {
-        refreshedObs.firstOrNull {
-          !it.done &&
-            !it.isCutoffNotice &&
-            it.totalInstallments == null &&
-            it.type == "DEBT_INSTALLMENT" &&
-            it.frequency == "MONTHLY" &&
-            it.paymentRestriction == "CASH_DEBIT_ONLY" &&
-            !it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true)
-        }
-      } else {
-        null
-      }
-      val primaryAuto = explicitAutoPaymentCandidates.firstOrNull {
-        it.title.trim().equals(expectedPayTitle, ignoreCase = true)
-      } ?: explicitAutoPaymentCandidates.firstOrNull()
-        ?: legacyAutoPaymentCandidate
-
-      if (primaryAuto == null) {
-        val newAuto = ObligationEntity(
-          id = FinancialEngine.uid(),
-          title = expectedPayTitle,
-          type = "DEBT_INSTALLMENT",
-          category = defaultCat,
-          amountCents = max(0L, targetAmountCents),
-          frequency = "MONTHLY",
-          dayOfMonth = paymentDueDay,
-          dueDate = acc.endDate,
-          totalInstallments = null,
-          paidInstallments = null,
-          done = false,
-          paymentRestriction = "CASH_DEBIT_ONLY",
-          linkedAccountId = acc.id,
-          lastPaidKey = null,
-          reminderEnabled = true,
-          reminderDaysBefore = defaultReminderDaysBefore.coerceIn(0, 14),
-          reminderHour = defaultReminderHour.coerceIn(0, 23),
-          isCutoffNotice = false
-        )
-        upsertObligation(newAuto)
-        autoPaymentCreatedOrNormalizedCount++
-        cardAutoNormalized++
-        if (targetAmountCents > 0L) {
-          autoPaymentAmountUpdatedCount++
-          cardAmtUpdated++
-        }
-      } else {
-        val normalizedAuto = primaryAuto.copy(
-          title = expectedPayTitle,
-          type = "DEBT_INSTALLMENT",
-          category = primaryAuto.category.ifBlank { defaultCat },
-          amountCents = max(0L, targetAmountCents),
-          frequency = "MONTHLY",
-          dayOfMonth = paymentDueDay,
-          totalInstallments = null,
-          paidInstallments = null,
-          isCutoffNotice = false
-        )
-        val structuralChanged = primaryAuto.copy(amountCents = normalizedAuto.amountCents) != normalizedAuto
-        val amountChanged = primaryAuto.amountCents != normalizedAuto.amountCents
-        if (structuralChanged || amountChanged) {
-          upsertObligation(normalizedAuto)
-          if (structuralChanged) {
-            autoPaymentCreatedOrNormalizedCount++
-            cardAutoNormalized++
-          }
-          if (amountChanged) {
-            autoPaymentAmountUpdatedCount++
-            cardAmtUpdated++
-          }
-        }
-        for (extraAuto in explicitAutoPaymentCandidates) {
-          if (extraAuto.id != primaryAuto.id) {
-            deleteObligationById(extraAuto.id)
-            cutoffDuplicateDeletedCount++
-            cardCutoffDupDeleted++
-          }
-        }
-      }
-
-      val cardWrites = cardMsiRepaired + cardCutoffConverted + cardCutoffDupDeleted +
-        cardCutoffCreated + cardAutoNormalized + cardAmtUpdated
-      if (cardWrites > 0) {
-        AppLogger.i(
-          "CreditRepair",
-          "cardId=${acc.id} msiDayRepaired=$cardMsiRepaired cutoffConv=$cardCutoffConverted cutoffDupDel=$cardCutoffDupDeleted cutoffCreated=$cardCutoffCreated autoNorm=$cardAutoNormalized amtRefreshed=$cardAmtUpdated"
-        )
-      }
-    }
-
-    return CreditCardObligationRepairResult(
-      cardsProcessed = cardsProcessed,
-      msiDayRepairedCount = msiDayRepairedCount,
-      cutoffConvertedCount = cutoffConvertedCount,
-      cutoffDuplicateDeletedCount = cutoffDuplicateDeletedCount,
-      cutoffCreatedCount = cutoffCreatedCount,
-      autoPaymentCreatedOrNormalizedCount = autoPaymentCreatedOrNormalizedCount,
-      autoPaymentAmountUpdatedCount = autoPaymentAmountUpdatedCount
-    )
   }
 
   @Transaction

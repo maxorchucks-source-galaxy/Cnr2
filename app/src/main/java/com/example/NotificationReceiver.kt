@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import com.example.data.local.AccountEntity
 import com.example.data.local.FlujoControlDatabase
 import com.example.data.local.ObligationEntity
 import com.example.data.security.AppLogger
@@ -41,13 +42,16 @@ class NotificationReceiver : BroadcastReceiver() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope.launch {
           try {
-            val obligations = FlujoControlDatabase.getDatabase(context).dao().getAllObligationsList()
+            val dao = FlujoControlDatabase.getDatabase(context).dao()
+            val obligations = dao.getAllObligationsList()
+            val accounts = dao.getAllAccountsList()
             val requiresBatteryNotLow = ReminderNotificationWorker.isBatteryNotLowConstraintEnabled(context)
             ReminderNotificationWorker.syncAllObligationWork(
               context = context,
               obligations = obligations,
               requiresBatteryNotLow = requiresBatteryNotLow,
-              forceAll = true
+              forceAll = true,
+              accounts = accounts
             )
             AutoBackupManager.syncScheduleFromPreferences(context)
             QuickAddNotificationManager.refreshIfEnabled(context)
@@ -106,6 +110,10 @@ class NotificationReceiver : BroadcastReceiver() {
             ReminderNotificationWorker.cancelObligationWork(context, ob.id)
 
             val linkedAccount = ob.linkedAccountId?.let { dao.getAccountById(it) }
+            if (FinancialEngine.isCreditCardMsiObligation(ob, linkedAccount)) {
+              cancelObligationAlarm(context, ob.id)
+              return@launch
+            }
             if (!ob.done && ob.reminderEnabled && !FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = linkedAccount)) {
               if (ReminderNotificationWorker.markAndCheckShouldNotifyThisPeriod(context, ob, cardAccount = linkedAccount)) {
                 val hideAmounts = ReminderNotificationWorker.isHideNotificationAmountsEnabled(context)
@@ -138,7 +146,11 @@ class NotificationReceiver : BroadcastReceiver() {
             }
 
             if (!ob.done && ob.reminderEnabled && ob.frequency != "ONCE") {
-              val nextDelay = FinancialEngine.nextReminderDelaySeconds(ob, forceNextCycle = true)
+              val nextDelay = FinancialEngine.nextReminderDelaySeconds(
+                ob = ob,
+                forceNextCycle = true,
+                linkedAccount = linkedAccount
+              )
               if (nextDelay != null) {
                 ReminderNotificationWorker.enqueueObligationWork(
                   context = context,
@@ -347,13 +359,15 @@ class NotificationReceiver : BroadcastReceiver() {
       context: Context,
       obligations: List<ObligationEntity>,
       requiresBatteryNotLow: Boolean = ReminderNotificationWorker.isBatteryNotLowConstraintEnabled(context),
-      forceAll: Boolean = false
+      forceAll: Boolean = false,
+      accounts: List<AccountEntity> = emptyList()
     ): Int {
       return ReminderNotificationWorker.syncAllObligationWork(
         context = context,
         obligations = obligations,
         requiresBatteryNotLow = requiresBatteryNotLow,
-        forceAll = forceAll
+        forceAll = forceAll,
+        accounts = accounts
       )
     }
   }

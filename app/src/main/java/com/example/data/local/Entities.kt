@@ -150,7 +150,8 @@ data class WishlistEntity(
   val url: String = "",
   val notes: String = "",
   val status: String = "PENDING", // PENDING, ACQUIRED
-  @ColumnInfo(name = "finalPaidAmountMxn") override val finalPaidAmountMxnCents: Cents? = null
+  @ColumnInfo(name = "finalPaidAmountMxn") override val finalPaidAmountMxnCents: Cents? = null,
+  val imageUrl: String? = null
 ) : WishlistMoneyBridge
 
 @Immutable

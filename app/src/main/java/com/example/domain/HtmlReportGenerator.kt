@@ -215,6 +215,7 @@ object HtmlReportGenerator {
         if (ob.totalInstallments != null && (ob.paidInstallments ?: 0) >= ob.totalInstallments) continue
 
         val linkedAcc = ob.linkedAccountId?.let { accountsById[it] }
+        if (FinancialEngine.isCreditCardMsiObligation(ob, linkedAcc)) continue
         if (FinancialEngine.isObligationPaidThisPeriod(ob, referenceDateIso, linkedAcc)) continue
 
         val unpaidDueIso = FinancialEngine.nextUnpaidDueDateIso(ob, referenceDateIso, linkedAcc)

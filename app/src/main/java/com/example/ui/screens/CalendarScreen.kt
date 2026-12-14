@@ -163,7 +163,9 @@ fun CalendarScreen(
       val dowZeroSun = cal.get(Calendar.DAY_OF_WEEK) - 1 // 0=Sun..6=Sat
 
       val matchingObs = state.obligations.filter { ob ->
-        FinancialEngine.isObligationDueInPeriod(ob, dateIso, excludeAlreadyPaid = true)
+        val linkedAcc = ob.linkedAccountId?.let { accountMap[it] }
+        !FinancialEngine.isCreditCardMsiObligation(ob, linkedAcc) &&
+          FinancialEngine.isObligationDueInPeriod(ob, dateIso, excludeAlreadyPaid = true)
       }
 
       val curYm = java.time.YearMonth.of(currentYear, currentMonth + 1)
@@ -964,26 +966,14 @@ private fun SelectedDayDialog(
                     ) {
                       Text("Ver tarjeta", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
-                  } else if (!isPaid && linkedAcc?.type == "CREDIT") {
+                  } else if (FinancialEngine.isCreditCardMsiObligation(ob, linkedAcc)) {
                     Spacer(modifier = Modifier.width(8.dp))
-                    Button(
-                      onClick = { onPayDebtAccount(linkedAcc) },
-                      colors = ButtonDefaults.buttonColors(
-                        containerColor = EmeraldAccent,
-                        contentColor = Color.White
-                      ),
-                      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                      modifier = Modifier
-                        .height(32.dp)
-                        .testTag("calendar_pay_card_${ob.id}")
+                    OutlinedButton(
+                      onClick = onOpenAccounts,
+                      contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                      modifier = Modifier.height(32.dp)
                     ) {
-                      Icon(Icons.Default.CreditCard, contentDescription = null, modifier = Modifier.size(14.dp))
-                      Spacer(modifier = Modifier.width(4.dp))
-                      Text(
-                        text = "Pagar tarjeta",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                      )
+                      Text("MSI informativo", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                   } else if (!isPaid) {
                     Spacer(modifier = Modifier.width(8.dp))
@@ -1071,10 +1061,7 @@ private fun SelectedDayDialog(
                 verticalAlignment = Alignment.CenterVertically
               ) {
                 Column(modifier = Modifier.weight(1f)) {
-                  val occupiedPesos = FinancialEngine.creditOccupiedCents(acc, obligations) / 100.0
-                  val msiPesos = if (acc.type == "CREDIT") {
-                    FinancialEngine.msiRemainingPrincipalCents(obligations, acc.id) / 100.0
-                  } else 0.0
+                  val debtPesos = max(0.0, acc.balance)
                   Text(
                     text = "⏰ Fecha Límite de Pago: ${acc.name}",
                     fontWeight = FontWeight.Bold,
@@ -1082,10 +1069,10 @@ private fun SelectedDayDialog(
                     color = VioletAccent
                   )
                   Text(
-                    text = if (msiPesos > 0.0) {
-                      "Crédito ocupado: ${FinancialEngine.money(occupiedPesos)} (Saldo ${FinancialEngine.money0(max(0.0, acc.balance))} + MSI ${FinancialEngine.money0(msiPesos)})"
+                    text = if (acc.type == "CREDIT") {
+                      "Deuda actual: ${FinancialEngine.money(debtPesos)}"
                     } else {
-                      "Saldo pendiente: ${FinancialEngine.money(occupiedPesos)}"
+                      "Saldo pendiente: ${FinancialEngine.money(debtPesos)}"
                     },
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

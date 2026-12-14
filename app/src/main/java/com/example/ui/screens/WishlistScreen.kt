@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.CurrencyExchange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -76,18 +77,22 @@ import com.example.data.local.AccountEntity
 import com.example.data.local.WishlistEntity
 import com.example.data.security.SafeUrlOpener
 import com.example.domain.FinancialEngine
+import com.example.domain.ImportedWishlistDraft
 import com.example.domain.Money
 import com.example.domain.WishlistStoreAutocomplete
 import com.example.ui.components.FlujoAccountDropdownSelector
 import com.example.ui.components.FlujoAmoledCard
 import com.example.ui.components.FlujoDatePickerField
 import com.example.ui.components.FlujoSafeModalDialog
+import com.example.ui.components.WishlistLinkImportDialog
+import com.example.ui.components.WishlistThumbnail
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.BluePrimaryDark
 import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.RoseAccent
 import com.example.ui.theme.VioletAccent
 import com.example.viewmodel.FlujoUiState
+import com.example.viewmodel.WishlistLinkImportUiState
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -101,7 +106,18 @@ fun WishlistScreen(
   onDeleteItem: (String) -> Unit,
   onAcquireItem: (WishlistEntity, String?, Double) -> Unit,
   onReopenItem: (WishlistEntity) -> Unit,
-  onExportExcel: () -> Unit = {}
+  onExportExcel: () -> Unit = {},
+  linkImportState: WishlistLinkImportUiState = WishlistLinkImportUiState(),
+  onOpenLinkImporter: (String) -> Unit = {},
+  onCloseLinkImporter: () -> Unit = {},
+  onLinkImportInputChanged: (String) -> Unit = {},
+  onLinkImportTypeChanged: (String) -> Unit = {},
+  onLinkImportPreorderDateChanged: (String) -> Unit = {},
+  onStartLinkFetch: () -> Unit = {},
+  onCancelLinkFetch: () -> Unit = {},
+  onUpdateImportDraft: (String, (ImportedWishlistDraft) -> ImportedWishlistDraft) -> Unit = { _, _ -> },
+  onRemoveImportDraft: (String) -> Unit = {},
+  onConfirmSaveImportBatch: () -> Unit = {}
 ) {
   val context = LocalContext.current
 
@@ -296,6 +312,31 @@ fun WishlistScreen(
             )
           }
 
+          Button(
+            onClick = { onOpenLinkImporter(activeSubTab) },
+            colors = ButtonDefaults.buttonColors(
+              containerColor = BluePrimaryDark,
+              contentColor = Color.White
+            ),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(min = 48.dp)
+              .testTag("open_link_importer_button")
+          ) {
+            Icon(
+              Icons.Default.Link,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = "Importar desde enlace",
+              fontSize = 13.sp,
+              fontWeight = FontWeight.Bold
+            )
+          }
+
           FilledTonalButton(
             onClick = onExportExcel,
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
@@ -445,9 +486,17 @@ fun WishlistScreen(
           ) {
             Row(
               modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
               verticalAlignment = Alignment.Top
             ) {
+              if (!item.imageUrl.isNullOrBlank()) {
+                WishlistThumbnail(
+                  imageUrl = item.imageUrl,
+                  contentDescription = item.title,
+                  size = 56.dp
+                )
+              }
+
               Column(modifier = Modifier.weight(1f)) {
                 Text(
                   text = item.title,
@@ -680,6 +729,23 @@ fun WishlistScreen(
       }
     )
   }
+
+  if (linkImportState.isOpen) {
+    WishlistLinkImportDialog(
+      state = linkImportState,
+      existingStores = availableStores,
+      onConvertToMxn = onConvertToMxn,
+      onDismiss = onCloseLinkImporter,
+      onInputChanged = onLinkImportInputChanged,
+      onTypeChanged = onLinkImportTypeChanged,
+      onPreorderDateChanged = onLinkImportPreorderDateChanged,
+      onStartFetch = onStartLinkFetch,
+      onCancelFetch = onCancelLinkFetch,
+      onUpdateDraft = onUpdateImportDraft,
+      onRemoveDraft = onRemoveImportDraft,
+      onConfirmSave = onConfirmSaveImportBatch
+    )
+  }
 }
 
 @Composable
@@ -722,6 +788,7 @@ private fun WishlistFormDialog(
   var preorderDate by remember { mutableStateOf(initialItem?.preorderDate ?: FinancialEngine.todayISO()) }
   var releaseDate by remember { mutableStateOf(initialItem?.releaseDate ?: "") }
   var url by remember { mutableStateOf(initialItem?.url ?: "") }
+  var imageUrl by remember { mutableStateOf(initialItem?.imageUrl ?: "") }
   var notes by remember { mutableStateOf(initialItem?.notes ?: "") }
 
   val numericPrice = Money.parseDecimalInput(price) ?: 0.0
@@ -756,7 +823,9 @@ private fun WishlistFormDialog(
                 price = numericPrice,
                 url = url.trim(),
                 notes = notes.trim(),
-                status = initialItem?.status ?: "PENDING"
+                status = initialItem?.status ?: "PENDING",
+                finalPaidAmountMxn = initialItem?.finalPaidAmountMxn,
+                imageUrl = imageUrl.trim().takeIf { it.isNotBlank() }
               )
             )
           },
@@ -933,6 +1002,14 @@ private fun WishlistFormDialog(
       value = url,
       onValueChange = { url = it },
       label = { Text("Enlace / URL de la tienda (opcional)") },
+      modifier = Modifier.fillMaxWidth(),
+      singleLine = true
+    )
+
+    OutlinedTextField(
+      value = imageUrl,
+      onValueChange = { imageUrl = it },
+      label = { Text("URL de imagen del producto (opcional)") },
       modifier = Modifier.fillMaxWidth(),
       singleLine = true
     )

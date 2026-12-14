@@ -79,7 +79,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.rememberDatePickerState
 import com.example.data.local.AccountCategoryEntity
 import com.example.data.local.AccountEntity
-import com.example.data.local.CreditCardPaymentReceiptEntity
 import com.example.data.local.GoalEntity
 import com.example.data.local.MovementEntity
 import com.example.data.local.ObligationEntity
@@ -129,13 +128,6 @@ fun AccountFormDialog(
   var paymentDueDay by remember { mutableStateOf(initialAccount?.paymentDueDay?.toString() ?: "5") }
   var paymentDueDaysAfterCutoff by remember {
     mutableStateOf(initialAccount?.paymentDueDaysAfterCutoff?.toString() ?: "13")
-  }
-  var minimumPaymentFixed by remember {
-    mutableStateOf(
-      initialAccount?.minimumPaymentFixed?.let { v ->
-        if (v % 1.0 == 0.0) v.toLong().toString() else String.format(Locale.US, "%.2f", v)
-      } ?: ""
-    )
   }
   var totalOriginal by remember { mutableStateOf(initialAccount?.totalOriginal?.toString() ?: "15000") }
   var monthlyPayment by remember {
@@ -243,11 +235,6 @@ fun AccountFormDialog(
           } else {
             null
           }
-          val parsedMinimumFixed = if (type == "CREDIT") {
-            Money.parseDecimalInput(minimumPaymentFixed)?.takeIf { it >= 0.0 }
-          } else {
-            null
-          }
           val entity = AccountEntity(
             id = accountId,
             name = name.ifBlank { "$bankName ${FinancialEngine.accountTypeLabel(type)}" },
@@ -260,7 +247,7 @@ fun AccountFormDialog(
             cutoffDay = parsedCutoffDay,
             paymentDueDay = parsedFixedDueDay,
             paymentDueDaysAfterCutoff = parsedAfterCutoffDays,
-            minimumPaymentFixed = parsedMinimumFixed,
+            minimumPaymentFixed = initialAccount?.minimumPaymentFixed,
             endDate = endDate.takeIf { it.isNotBlank() && FinancialEngine.isValidIsoDate(it) },
             apr = if (type in listOf("CREDIT", "LOAN", "DEPARTMENTAL_CREDIT")) Money.parseDecimalInput(apr)?.coerceIn(0.0, 200.0) else null,
             color = color,
@@ -464,17 +451,9 @@ fun AccountFormDialog(
         )
       }
       OutlinedTextField(
-        value = minimumPaymentFixed,
-        onValueChange = { minimumPaymentFixed = it },
-        label = { Text("Pago mínimo fijo ($) (opcional, vacío = porcentaje)") },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-        modifier = Modifier.fillMaxWidth().testTag("credit_minimum_payment_fixed_input"),
-        singleLine = true
-      )
-      OutlinedTextField(
         value = monthlyPayment,
         onValueChange = { monthlyPayment = it },
-        label = { Text("Pago mensual fijo ($) (opcional, vacío = pago sin intereses)") },
+        label = { Text("Pago mensual programado ($) (opcional, $0 = monto manual)") },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         modifier = Modifier.fillMaxWidth().testTag("credit_monthly_payment_input"),
         singleLine = true
@@ -550,9 +529,9 @@ fun AccountFormDialog(
       val fixedMonthlyVal = Money.parseDecimalInput(monthlyPayment)?.takeIf { it > 0.0 }
       val previewPaymentSubtitle = if (type == "CREDIT") {
         val amtDesc = if (fixedMonthlyVal != null) {
-          "Monto mensual fijo: $${monthlyPayment}"
+          "Monto mensual programado: $${monthlyPayment}"
         } else {
-          "Usa el pago para no generar intereses calculado"
+          "Monto manual editable en Pagos Programados (inicia en $0)"
         }
         val dueDesc = if (dueDateRuleMode == "AFTER_CUTOFF") {
           "Fecha límite: ${paymentDueDaysAfterCutoff.ifBlank { "13" }} días después del corte"
@@ -1162,80 +1141,36 @@ fun PayCardDialog(
   liquidAccounts: List<AccountEntity>,
   accountCategories: List<AccountCategoryEntity> = emptyList(),
   obligations: List<ObligationEntity> = emptyList(),
-  movements: List<MovementEntity> = emptyList(),
   onDismiss: () -> Unit,
-  onPay: (String, String, Double, String, String) -> Unit,
-  onPayWithMsiSelection: ((String, String, Double, String, String, Set<String>?) -> Unit)? = null,
-  pendingPartialReceipts: List<CreditCardPaymentReceiptEntity> = emptyList()
+  onPay: (String, String, Double, String, String) -> Unit
 ) {
   val isCreditCard = debtAccount.type == "CREDIT"
   var fromId by remember { mutableStateOf(liquidAccounts.firstOrNull()?.id ?: "") }
   var date by remember { mutableStateOf(FinancialEngine.todayISO()) }
 
-  val (pendingPartialTotalCents, pendingPartialByObId) = remember(debtAccount.id, pendingPartialReceipts) {
-    FinancialEngine.computePendingPartialMapForAccount(
-      pendingPartialReceipts.filter { it.creditAccountId == debtAccount.id }
-    )
-  }
-
-  val statementSummary = remember(debtAccount, movements, obligations, date, pendingPartialTotalCents, pendingPartialByObId) {
-    if (isCreditCard) {
-      FinancialEngine.computeCreditCardStatementSummary(
-        account = debtAccount,
-        movements = movements,
-        obligations = obligations,
-        referenceDateIso = date,
-        unconsumedPartialMsiCents = pendingPartialTotalCents,
-        partialByObligationId = pendingPartialByObId
-      )
-    } else null
-  }
-
-  val eligibleMsiForCycle = statementSummary?.eligibleMsiObligations ?: emptyList()
-  var selectedMsiIds by remember(debtAccount.id, eligibleMsiForCycle.map { it.id }) {
-    mutableStateOf(eligibleMsiForCycle.map { it.id }.toSet())
-  }
-
-  val totalDebtCents = if (isCreditCard && statementSummary != null) {
-    statementSummary.totalDebtCents
-  } else {
-    max(0L, debtAccount.balanceCents)
-  }
-  val billedRevolvingCents = statementSummary?.billedRevolvingCents ?: 0L
-  val unbilledRevolvingCents = statementSummary?.unbilledRevolvingCents ?: 0L
-  val effectiveMsiCents = eligibleMsiForCycle
-    .filter { it.id in selectedMsiIds }
-    .sumOf { ob ->
-      max(0L, max(0L, ob.amountCents) - max(0L, pendingPartialByObId[ob.id] ?: 0L))
+  val scheduledCardObligation = remember(debtAccount.id, obligations, isCreditCard) {
+    if (!isCreditCard) null
+    else obligations.firstOrNull { ob ->
+      ob.linkedAccountId == debtAccount.id &&
+        !ob.done &&
+        !ob.isCutoffNotice &&
+        ob.type != "INCOME" &&
+        ob.totalInstallments == null
     }
-  val noInterestCents = if (isCreditCard && statementSummary != null) {
-    min(totalDebtCents, billedRevolvingCents + effectiveMsiCents)
-  } else 0L
-  val minPaymentCents = if (isCreditCard && statementSummary != null) {
-    FinancialEngine.creditMinimumPaymentCents(
-      totalDebtCents = noInterestCents,
-      revolvingBalanceCents = billedRevolvingCents,
-      msiPeriodChargeCents = effectiveMsiCents,
-      minimumPaymentFixedCents = debtAccount.minimumPaymentFixedCents
-    )
-  } else 0L
+  }
 
-  val totalDebtPesos = totalDebtCents / 100.0
-  val noInterestPesos = noInterestCents / 100.0
-  val minPaymentPesos = minPaymentCents / 100.0
-  val unbilledPesos = unbilledRevolvingCents / 100.0
+  val debtPesos = max(0.0, debtAccount.balance)
+  val limitPesos = max(0.0, debtAccount.creditLimit ?: 0.0)
+  val availablePesos = max(0.0, limitPesos - debtPesos)
+  val scheduledAmtPesos = scheduledCardObligation?.amount?.takeIf { it > 0.0 }
 
-  val initialAmountText = remember(debtAccount.id, isCreditCard, noInterestCents, unbilledRevolvingCents, totalDebtCents) {
-    val suggested = if (isCreditCard) {
-      when {
-        noInterestCents > 0L -> noInterestPesos
-        unbilledRevolvingCents > 0L -> unbilledPesos
-        else -> totalDebtPesos
-      }
-    } else {
-      debtAccount.monthlyPayment ?: debtAccount.balance
+  val initialAmountText = remember(debtAccount.id, scheduledAmtPesos, debtPesos) {
+    val suggested = when {
+      isCreditCard && scheduledAmtPesos != null -> scheduledAmtPesos
+      isCreditCard -> debtPesos
+      else -> debtAccount.monthlyPayment ?: debtPesos
     }
-    String.format(Locale.US, "%.2f", max(0.0, suggested))
+    if (suggested > 0.0) String.format(Locale.US, "%.2f", suggested) else ""
   }
   var amount by remember(debtAccount.id) { mutableStateOf(initialAmountText) }
 
@@ -1256,31 +1191,16 @@ fun PayCardDialog(
 
   val parsedAmt = Money.parseDecimalInput(amount) ?: 0.0
   val parsedCents = parsedAmt.toCents()
-  val exceedsTotalDebt = isCreditCard && parsedCents > totalDebtCents
-  val overDebtErrorText = if (exceedsTotalDebt) {
-    "El pago supera tu deuda total de ${totalDebtCents.formatMxn()}"
-  } else null
-
-  val statementDueDaysLeft = if (isCreditCard && statementSummary != null && statementSummary.currentPaymentDueDateIso.isNotBlank()) {
-    FinancialEngine.daysUntil(statementSummary.currentPaymentDueDateIso)
-  } else 0
-  val isCycleOverdue = isCreditCard && statementSummary != null && noInterestCents > 0L && statementDueDaysLeft < 0
-  val cycleDueShortLabel = if (isCreditCard && statementSummary != null) {
-    FinancialEngine.formatShortDayMonth(statementSummary.currentPaymentDueDateIso)
-      .ifBlank { statementSummary.currentPaymentDueDateIso }
-  } else ""
 
   val dialogTitle = if (isCreditCard) "Pagar tarjeta ${debtAccount.name}" else "Abonar a ${debtAccount.name}"
-  val dialogSubtitle = if (isCreditCard && statementSummary != null) {
-    if (noInterestCents > 0L) {
-      val overdueNote = if (isCycleOverdue) " • Ciclo vencido el $cycleDueShortLabel" else ""
-      "Sin intereses: ${FinancialEngine.money(noInterestPesos)} (Corte ${FinancialEngine.money(statementSummary.billedRevolving)} + Meses ${FinancialEngine.money(effectiveMsiCents / 100.0)}) • Deuda total: ${FinancialEngine.money(totalDebtPesos)}$overdueNote"
+  val dialogSubtitle = if (isCreditCard) {
+    if (limitPesos > 0.0) {
+      "Deuda actual: ${FinancialEngine.money(debtPesos)} • Disponible: ${FinancialEngine.money(availablePesos)}"
     } else {
-      val nextCutLabel = FinancialEngine.formatShortDayMonth(statementSummary.nextCutoffDateIso)
-      "Corte actual al corriente ($0.00) • Próximo corte ($nextCutLabel): ${FinancialEngine.money(statementSummary.nextStatementEstimate)} • Deuda total: ${FinancialEngine.money(totalDebtPesos)}"
+      "Deuda actual: ${FinancialEngine.money(debtPesos)}"
     }
   } else {
-    "Deuda actual: ${FinancialEngine.money(debtAccount.balance)} (${FinancialEngine.accountTypeLabel(debtAccount.type)})"
+    "Deuda actual: ${FinancialEngine.money(debtPesos)} (${FinancialEngine.accountTypeLabel(debtAccount.type)})"
   }
 
   FlujoSafeModalDialog(
@@ -1298,17 +1218,9 @@ fun PayCardDialog(
           .testTag("pay_card_confirm_button"),
         onClick = {
           val cents = (Money.parseDecimalInput(amount) ?: 0.0).toCents()
-          if (isCreditCard && cents > totalDebtCents) {
-            return@Button
-          }
           val amt = cents / 100.0
           if (cents > 0L && fromId.isNotBlank()) {
-            val msiSelectionArg = if (isCreditCard && eligibleMsiForCycle.isNotEmpty()) selectedMsiIds else null
-            if (onPayWithMsiSelection != null) {
-              onPayWithMsiSelection(fromId, debtAccount.id, amt, date, selectedCategory, msiSelectionArg)
-            } else {
-              onPay(fromId, debtAccount.id, amt, date, selectedCategory)
-            }
+            onPay(fromId, debtAccount.id, amt, date, selectedCategory)
             onDismiss()
           }
         }
@@ -1334,215 +1246,36 @@ fun PayCardDialog(
         onSelectAccount = { fromId = it }
       )
 
-      if (isCycleOverdue) {
-        Surface(
-          shape = RoundedCornerShape(10.dp),
-          color = RoseAccent.copy(alpha = 0.14f),
-          border = BorderStroke(1.dp, RoseAccent),
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("pay_card_overdue_cycle_banner")
-        ) {
-          Text(
-            text = "Ciclo atrasado: venció el $cycleDueShortLabel (hace ${-statementDueDaysLeft}d). Puedes pagarlo ahora.",
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-            color = RoseAccent,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-          )
-        }
-      }
-
-      if (isCreditCard && statementSummary != null) {
-        if (noInterestCents > 0L) {
-          Button(
-            onClick = { amount = String.format(Locale.US, "%.2f", noInterestPesos) },
-            colors = ButtonDefaults.buttonColors(containerColor = BluePrimaryDark, contentColor = Color.White),
-            modifier = Modifier
-              .fillMaxWidth()
-              .heightIn(min = 48.dp)
-              .testTag("pay_card_quick_no_interest")
-          ) {
-            Text(
-              text = "Sin intereses (${FinancialEngine.money(noInterestPesos)})",
-              fontSize = 12.5.sp,
-              fontWeight = FontWeight.Bold,
-              maxLines = 1
-            )
-          }
-        } else if (unbilledRevolvingCents > 0L) {
-          Button(
-            onClick = { amount = String.format(Locale.US, "%.2f", unbilledPesos) },
-            colors = ButtonDefaults.buttonColors(containerColor = BluePrimaryDark, contentColor = Color.White),
-            modifier = Modifier
-              .fillMaxWidth()
-              .heightIn(min = 48.dp)
-              .testTag("pay_card_quick_unbilled")
-          ) {
-            Text(
-              text = "Adelantar post-corte (${FinancialEngine.money(unbilledPesos)})",
-              fontSize = 12.5.sp,
-              fontWeight = FontWeight.Bold,
-              maxLines = 1
-            )
-          }
-        }
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-          if (minPaymentCents > 0L) {
-            OutlinedButton(
-              onClick = { amount = String.format(Locale.US, "%.2f", minPaymentPesos) },
-              modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .testTag("pay_card_quick_min")
-            ) {
-              Text("Mínimo (${FinancialEngine.money(minPaymentPesos)})", fontSize = 11.sp, maxLines = 1)
-            }
-          }
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (isCreditCard && scheduledAmtPesos != null) {
           OutlinedButton(
-            onClick = { amount = String.format(Locale.US, "%.2f", totalDebtPesos) },
+            onClick = { amount = String.format(Locale.US, "%.2f", scheduledAmtPesos) },
+            modifier = Modifier
+              .weight(1f)
+              .heightIn(min = 48.dp)
+              .testTag("pay_card_quick_scheduled")
+          ) {
+            Text("Programado (${FinancialEngine.money0(scheduledAmtPesos)})", fontSize = 11.sp, maxLines = 1)
+          }
+        } else if (!isCreditCard && (debtAccount.monthlyPayment ?: 0.0) > 0.0) {
+          OutlinedButton(
+            onClick = { amount = debtAccount.monthlyPayment.toString() },
+            modifier = Modifier
+              .weight(1f)
+              .heightIn(min = 48.dp)
+          ) {
+            Text("Cuota (${FinancialEngine.money0(debtAccount.monthlyPayment ?: 0.0)})", fontSize = 11.sp, maxLines = 1)
+          }
+        }
+        if (debtPesos > 0.0) {
+          OutlinedButton(
+            onClick = { amount = String.format(Locale.US, "%.2f", debtPesos) },
             modifier = Modifier
               .weight(1f)
               .heightIn(min = 48.dp)
               .testTag("pay_card_quick_total")
           ) {
-            Text("Deuda total (${FinancialEngine.money(totalDebtPesos)})", fontSize = 11.sp, maxLines = 1)
-          }
-        }
-        Surface(
-          shape = RoundedCornerShape(10.dp),
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-        ) {
-          Column(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)
-          ) {
-            Text(
-              text = "Pago para no generar intereses: ${FinancialEngine.money(noInterestPesos)}",
-              fontSize = 11.5.sp,
-              fontWeight = FontWeight.SemiBold,
-              color = MaterialTheme.colorScheme.onSurface
-            )
-            Text(
-              text = "Pago mínimo: ${FinancialEngine.money(minPaymentPesos)} • Deuda total: ${FinancialEngine.money(totalDebtPesos)}",
-              fontSize = 11.sp,
-              color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (pendingPartialTotalCents > 0L) {
-              Text(
-                text = "Abono parcial acumulado aplicado a MSI: ${pendingPartialTotalCents.formatMxn()}",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = EmeraldAccent
-              )
-            }
-          }
-        }
-        if (statementSummary.unbilledRevolvingCents > 0L) {
-          Text(
-            text = "Saldo post-corte (próximo estado de cuenta): ${FinancialEngine.money(statementSummary.unbilledRevolving)} • Puedes adelantarlo libremente sin intereses.",
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-          )
-        }
-        if (eligibleMsiForCycle.isNotEmpty()) {
-          Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = BluePrimaryDark.copy(alpha = 0.10f),
-            border = BorderStroke(1.dp, BluePrimaryDark.copy(alpha = 0.35f))
-          ) {
-            Column(
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-              verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-              Text(
-                text = "Cuotas a meses que avanzarán (+1) con este pago:",
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
-              )
-              eligibleMsiForCycle.forEach { ob ->
-                val checked = ob.id in selectedMsiIds
-                val nextNum = max(0, ob.paidInstallments ?: 0) + 1
-                val totalInst = ob.totalInstallments ?: 1
-                Row(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                      val updated = if (checked) selectedMsiIds - ob.id else selectedMsiIds + ob.id
-                      selectedMsiIds = updated
-                      val updatedMsi = eligibleMsiForCycle
-                        .filter { it.id in updated }
-                        .sumOf { max(0L, it.amountCents) }
-                      val updatedNoInt = min(totalDebtCents, billedRevolvingCents + updatedMsi)
-                      if (updatedNoInt > 0L) {
-                        amount = String.format(Locale.US, "%.2f", updatedNoInt / 100.0)
-                      }
-                    }
-                    .padding(vertical = 2.dp),
-                  verticalAlignment = Alignment.CenterVertically
-                ) {
-                  Checkbox(
-                    checked = checked,
-                    onCheckedChange = { isNowChecked ->
-                      val updated = if (isNowChecked) selectedMsiIds + ob.id else selectedMsiIds - ob.id
-                      selectedMsiIds = updated
-                      val updatedMsi = eligibleMsiForCycle
-                        .filter { it.id in updated }
-                        .sumOf { max(0L, it.amountCents) }
-                      val updatedNoInt = min(totalDebtCents, billedRevolvingCents + updatedMsi)
-                      if (updatedNoInt > 0L) {
-                        amount = String.format(Locale.US, "%.2f", updatedNoInt / 100.0)
-                      }
-                    },
-                    modifier = Modifier.testTag("pay_card_msi_checkbox_${ob.id}")
-                  )
-                  Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                      text = "${ob.title} (cuota $nextNum/$totalInst)",
-                      fontSize = 11.5.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                      text = FinancialEngine.money(ob.amount),
-                      fontSize = 11.sp,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                  }
-                }
-              }
-              Text(
-                text = "Desmarca una compra a meses si aún no corresponde a este estado de cuenta.",
-                fontSize = 10.5.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-              )
-            }
-          }
-        }
-      } else {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          if ((debtAccount.monthlyPayment ?: 0.0) > 0.0) {
-            OutlinedButton(
-              onClick = { amount = debtAccount.monthlyPayment.toString() },
-              modifier = Modifier.weight(1f)
-            ) {
-              Text("Cuota (${FinancialEngine.money0(debtAccount.monthlyPayment ?: 0.0)})", fontSize = 11.sp)
-            }
-          }
-          OutlinedButton(
-            onClick = { amount = debtAccount.balance.toString() },
-            modifier = Modifier.weight(1f)
-          ) {
-            Text("Liquidar total", fontSize = 11.sp)
+            Text("Liquidar total (${FinancialEngine.money0(debtPesos)})", fontSize = 11.sp, maxLines = 1)
           }
         }
       }
@@ -1551,18 +1284,6 @@ fun PayCardDialog(
         value = amount,
         onValueChange = { amount = it },
         label = { Text(if (isCreditCard) "Monto a pagar ($)" else "Monto a abonar ($)") },
-        isError = exceedsTotalDebt,
-        supportingText = if (overDebtErrorText != null) {
-          {
-            Text(
-              text = overDebtErrorText,
-              color = RoseAccent,
-              fontSize = 11.5.sp,
-              fontWeight = FontWeight.SemiBold,
-              modifier = Modifier.testTag("pay_card_error_text")
-            )
-          }
-        } else null,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         modifier = Modifier
           .fillMaxWidth()
@@ -1635,8 +1356,7 @@ fun ObligationFormDialog(
   defaultReminderHour: Int = 9,
   onAddCategory: ((accountId: String, name: String, type: String, icon: String) -> Unit)? = null,
   onDismiss: () -> Unit,
-  onSave: (ObligationEntity) -> Unit,
-  onSaveWithDeferral: ((ObligationEntity, Cents) -> Unit)? = null
+  onSave: (ObligationEntity) -> Unit
 ) {
   val isNew = initialObligation == null
   val parsedInitialDayOfMonth = remember(initialDate) {
@@ -1700,9 +1420,6 @@ fun ObligationFormDialog(
   var installmentModality by remember {
     mutableStateOf("MSI")
   }
-  // Bloque 1.2: Diferir compra que ya estaba en el saldo revolvente de una tarjeta CREDIT
-  var deferExistingPurchase by remember { mutableStateOf(false) }
-  var deferOriginalAmount by remember { mutableStateOf("") }
 
   val activeAccounts = remember(accounts) { accounts.filter { it.status != "CANCELLED" } }
   val debtAccounts = remember(activeAccounts) { activeAccounts.filter { it.isDebtType } }
@@ -1714,7 +1431,7 @@ fun ObligationFormDialog(
   }
   val parsedTotalInst = totalInstallments.toIntOrNull()?.takeIf { it > 0 }
   val isMultiInstallmentPlan = type == "DEBT_INSTALLMENT" && (parsedTotalInst ?: 0) >= 2
-  val isCreditCardPlan = type == "DEBT_INSTALLMENT" && linkedAccount?.type == "CREDIT" && (parsedTotalInst ?: 0) >= 1
+  val isCreditCardPlan = linkedAccount?.type == "CREDIT" && (parsedTotalInst ?: 0) >= 1
 
   // Bloque 1.1: Cálculos en vivo con BigDecimal HALF_EVEN (en centavos exactos)
   val rawInputCents: Cents = (Money.parseDecimalInput(amount) ?: 0.0).toCents()
@@ -1730,72 +1447,17 @@ fun ObligationFormDialog(
     isMultiInstallmentPlan && installmentCaptureMode == "TOTAL" -> planSplit?.monthlyBaseCents ?: 0L
     else -> rawInputCents
   }
-  val resolvedTotalPlanCents: Cents = when {
-    isMultiInstallmentPlan && installmentCaptureMode == "TOTAL" -> rawInputCents
-    isMultiInstallmentPlan -> rawInputCents * (parsedTotalInst ?: 1).toLong()
-    else -> rawInputCents
-  }
 
-  // Bloque 2.1: Ciclos disponibles cuando la obligación es plan a meses en tarjeta CREDIT
   val referencePurchaseIso = remember(initialDate) {
     initialDate?.takeIf { FinancialEngine.isValidIsoDate(it) } ?: FinancialEngine.todayISO()
   }
-  val currentCycleDueIso = remember(linkedAccount, referencePurchaseIso) {
-    if (linkedAccount?.type == "CREDIT") {
-      FinancialEngine.statementCycleDueDate(
-        account = linkedAccount,
-        referenceDateIso = referencePurchaseIso
-      ).toString()
-    } else null
-  }
-  val nextCycleDueIso = remember(linkedAccount, referencePurchaseIso) {
-    if (linkedAccount?.type == "CREDIT") {
-      FinancialEngine.nextStatementCycleDueDate(
-        account = linkedAccount,
-        referenceDateIso = referencePurchaseIso
-      ).toString()
-    } else null
-  }
 
-  // Al elegir tarjeta CREDIT en un plan nuevo, prellenar automáticamente dayOfMonth = regla efectiva y primer vencimiento (dueDate)
+  // Al elegir tarjeta CREDIT en una obligación nueva, prellenar sugerencia de dayOfMonth = regla efectiva
   LaunchedEffect(linkedAccount?.id, type, isNew) {
-    if (isNew && type == "DEBT_INSTALLMENT" && linkedAccount?.type == "CREDIT") {
+    if (isNew && linkedAccount?.type == "CREDIT") {
       val preferredDueDay = FinancialEngine.effectiveCardPaymentDueDay(linkedAccount, referencePurchaseIso)
         ?: linkedAccount.cutoffDay ?: 15
       dayOfMonth = preferredDueDay.toString()
-      dueDate = FinancialEngine.defaultFirstInstallmentDueDateForCard(linkedAccount, referencePurchaseIso)
-    }
-  }
-
-  // Sincronizar siempre el día de pago mensual con la fecha límite efectiva cuando la obligación está vinculada a una TDC
-  LaunchedEffect(
-    linkedAccount?.id,
-    linkedAccount?.paymentDueDay,
-    linkedAccount?.paymentDueDaysAfterCutoff,
-    linkedAccount?.cutoffDay,
-    initialObligation?.isCutoffNotice
-  ) {
-    val cardPayDay = if (linkedAccount?.type == "CREDIT") {
-      FinancialEngine.effectiveCardPaymentDueDay(linkedAccount, referencePurchaseIso)
-    } else null
-    if (linkedAccount?.type == "CREDIT" && cardPayDay != null && cardPayDay in 1..31 && initialObligation?.isCutoffNotice != true) {
-      dayOfMonth = cardPayDay.toString()
-    }
-  }
-
-  // Reiniciar diferimiento si el usuario cambia de tarjeta
-  LaunchedEffect(linkedAccount?.id) {
-    deferExistingPurchase = false
-    deferOriginalAmount = ""
-  }
-
-  // Sincronizar sugerencia del monto original a diferir cuando se activa el switch
-  LaunchedEffect(deferExistingPurchase, resolvedTotalPlanCents, linkedAccount?.balanceCents) {
-    if (deferExistingPurchase && deferOriginalAmount.isBlank() && linkedAccount != null && resolvedTotalPlanCents > 0L) {
-      val suggestedDefer = min(resolvedTotalPlanCents, max(0L, linkedAccount.balanceCents))
-      if (suggestedDefer > 0L) {
-        deferOriginalAmount = String.format(Locale.US, "%.2f", suggestedDefer / 100.0)
-      }
     }
   }
 
@@ -1869,32 +1531,15 @@ fun ObligationFormDialog(
       TextButton(onClick = onDismiss) { Text("Cancelar") }
       Spacer(modifier = Modifier.width(8.dp))
       Button(
-        enabled = resolvedMonthlyAmountCents > 0L,
+        enabled = resolvedMonthlyAmountCents > 0L || (linkedAccount?.type == "CREDIT" && parsedTotalInst == null),
         onClick = {
           val cleanCategory = category.ifBlank { "Sin categoría" }
           val normalizedFirstDueDate = when {
             frequency == "ONCE" -> dueDate.trim().takeIf { FinancialEngine.isValidIsoDate(it) } ?: FinancialEngine.todayISO()
-            isCreditCardPlan && isNew -> dueDate.trim().takeIf { FinancialEngine.isValidIsoDate(it) }
-              ?: linkedAccount?.let { FinancialEngine.defaultFirstInstallmentDueDateForCard(it, referencePurchaseIso) }
-            isCreditCardPlan -> dueDate.trim().takeIf { FinancialEngine.isValidIsoDate(it) }
             else -> initialObligation?.dueDate
           }
-          val effectiveCreditDueDay = if (linkedAccount?.type == "CREDIT") {
-            FinancialEngine.effectiveCardPaymentDueDay(
-              linkedAccount,
-              normalizedFirstDueDate ?: referencePurchaseIso
-            )
-          } else null
-          val isCreditCardDayFixed = linkedAccount?.type == "CREDIT" &&
-            effectiveCreditDueDay != null &&
-            initialObligation?.isCutoffNotice != true
           val resolvedDayOfMonth = if (frequency in listOf("MONTHLY", "BIMONTHLY")) {
-            if (isCreditCardDayFixed) {
-              effectiveCreditDueDay!!.coerceIn(1, 31)
-            } else {
-              val fromFirstDue = if (isCreditCardPlan) FinancialEngine.parseIsoDateOrNull(normalizedFirstDueDate)?.dayOfMonth else null
-              (dayOfMonth.toIntOrNull() ?: fromFirstDue ?: effectiveCreditDueDay ?: 15).coerceIn(1, 31)
-            }
+            (dayOfMonth.toIntOrNull() ?: 15).coerceIn(1, 31)
           } else null
 
           val entity = ObligationEntity(
@@ -1923,16 +1568,7 @@ fun ObligationFormDialog(
             } else null,
             isCutoffNotice = initialObligation?.isCutoffNotice ?: false
           )
-          val deferCents = if (isNew && isCreditCardPlan && deferExistingPurchase && (linkedAccount?.balanceCents ?: 0L) > 0L) {
-            val typedDefer = (Money.parseDecimalInput(deferOriginalAmount) ?: 0.0).toCents()
-            min(max(0L, typedDefer), max(0L, linkedAccount?.balanceCents ?: 0L))
-          } else 0L
-
-          if (onSaveWithDeferral != null) {
-            onSaveWithDeferral(entity, deferCents)
-          } else {
-            onSave(entity)
-          }
+          onSave(entity)
           onDismiss()
         },
         colors = ButtonDefaults.buttonColors(containerColor = BluePrimaryDark, contentColor = Color.White),
@@ -1990,21 +1626,21 @@ fun ObligationFormDialog(
           singleLine = true
         )
       }
-      if (linkedAccount?.type == "CREDIT") {
+      if (isCreditCardPlan) {
         Surface(
           shape = RoundedCornerShape(10.dp),
-          color = AmberAccent.copy(alpha = 0.14f),
-          border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.45f)),
+          color = BluePrimaryDark.copy(alpha = 0.12f),
+          border = BorderStroke(1.dp, BluePrimaryDark.copy(alpha = 0.40f)),
           modifier = Modifier
             .fillMaxWidth()
-            .testTag("credit_msi_paid_installments_warning")
+            .testTag("credit_msi_info_note")
         ) {
           Text(
-            text = "En tarjetas, las cuotas avanzan al pagar la tarjeta. Editar este número a mano puede descuadrar el pago para no generar intereses.",
+            text = "Plan MSI informativo: no modifica la deuda ni el disponible de la tarjeta y no genera vencimientos ni notificaciones. Puedes editar cuotas pagadas libremente.",
             fontSize = 11.sp,
             lineHeight = 15.sp,
             fontWeight = FontWeight.Medium,
-            color = AmberAccent,
+            color = BluePrimaryDark,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
           )
         }
@@ -2144,134 +1780,6 @@ fun ObligationFormDialog(
       unlinkedOptionLabel = "Sin vincular (Elegir al confirmar)"
     )
 
-    // Bloque 1.2: Opción para diferir una compra ya existente en el saldo revolvente de la TDC (evita doble conteo)
-    if (isNew && isCreditCardPlan && linkedAccount != null && linkedAccount.balanceCents > 0L) {
-      Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = BluePrimaryDark.copy(alpha = 0.08f),
-        border = BorderStroke(1.dp, BluePrimaryDark.copy(alpha = 0.35f)),
-        modifier = Modifier.fillMaxWidth()
-      ) {
-        Column(
-          modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-          verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-              Text(
-                text = "Esta compra ya estaba cargada en el saldo de la tarjeta",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
-              )
-              Text(
-                text = "Diferir gasto existente en ${linkedAccount.name}: descuenta el monto original del saldo revolvente (${FinancialEngine.money(linkedAccount.balance)}) sin duplicar tu deuda.",
-                fontSize = 10.5.sp,
-                lineHeight = 14.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-              )
-            }
-            Switch(
-              checked = deferExistingPurchase,
-              onCheckedChange = { deferExistingPurchase = it },
-              modifier = Modifier.testTag("defer_existing_purchase_switch")
-            )
-          }
-          if (deferExistingPurchase) {
-            OutlinedTextField(
-              value = deferOriginalAmount,
-              onValueChange = { deferOriginalAmount = it },
-              label = { Text("Monto original a restar del saldo revolvente ($)") },
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("defer_original_amount_input"),
-              singleLine = true
-            )
-          }
-        }
-      }
-    }
-
-    // Bloque 2.1: Selector de ciclo / fecha de primer pago obligatorio para planes en tarjeta CREDIT
-    if (isCreditCardPlan && linkedAccount != null) {
-      Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
-        modifier = Modifier.fillMaxWidth()
-      ) {
-        Column(
-          modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-          verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-          Text(
-            text = "¿En qué estado de cuenta entra la 1.ª mensualidad?",
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface
-          )
-          Text(
-            text = "Corte día ${linkedAccount.cutoffDay ?: "--"} • Fecha límite ${FinancialEngine.creditDueRuleSummaryLabel(linkedAccount, referencePurchaseIso)}",
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-          )
-          FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-          ) {
-            if (currentCycleDueIso != null) {
-              FilterChip(
-                selected = dueDate.trim() == currentCycleDueIso,
-                onClick = {
-                  dueDate = currentCycleDueIso
-                  FinancialEngine.parseIsoDateOrNull(currentCycleDueIso)?.let { dayOfMonth = it.dayOfMonth.toString() }
-                },
-                label = {
-                  Text(
-                    "Corte actual (pago ${FinancialEngine.formatShortDayMonth(currentCycleDueIso)})",
-                    fontSize = 11.sp
-                  )
-                },
-                modifier = Modifier
-                  .heightIn(min = 48.dp)
-                  .testTag("credit_plan_current_cycle_chip")
-              )
-            }
-            if (nextCycleDueIso != null) {
-              FilterChip(
-                selected = dueDate.trim() == nextCycleDueIso,
-                onClick = {
-                  dueDate = nextCycleDueIso
-                  FinancialEngine.parseIsoDateOrNull(nextCycleDueIso)?.let { dayOfMonth = it.dayOfMonth.toString() }
-                },
-                label = {
-                  Text(
-                    "Próximo corte (pago ${FinancialEngine.formatShortDayMonth(nextCycleDueIso)})",
-                    fontSize = 11.sp
-                  )
-                },
-                modifier = Modifier
-                  .heightIn(min = 48.dp)
-                  .testTag("credit_plan_next_cycle_chip")
-              )
-            }
-          }
-          FlujoDatePickerField(
-            value = dueDate,
-            label = "Fecha del primer pago (YYYY-MM-DD)",
-            onDateSelectedIso = { dueDate = it },
-            fieldTestTag = "obligation_first_due_date_input",
-            allowClear = !isNew
-          )
-        }
-      }
-    }
-
     // LINKED ACCOUNT CATEGORY SELECTOR (FROM GESTOR DE CATEGORÍAS POR CUENTA + SIN CATEGORÍA)
     val linkedAccName = linkedAccount?.name
     FlujoOptionDropdownSelector(
@@ -2365,35 +1873,14 @@ fun ObligationFormDialog(
         )
       }
       else -> {
-        val creditRuleDueDay = if (linkedAccount?.type == "CREDIT") {
-          FinancialEngine.effectiveCardPaymentDueDay(linkedAccount, referencePurchaseIso)
-        } else null
-        val isCreditPaymentDayLocked = linkedAccount?.type == "CREDIT" &&
-          creditRuleDueDay != null &&
-          initialObligation?.isCutoffNotice != true
-        val displayedDayOfMonth = if (isCreditPaymentDayLocked) {
-          creditRuleDueDay.toString()
-        } else {
-          dayOfMonth
-        }
         OutlinedTextField(
-          value = displayedDayOfMonth,
-          onValueChange = { if (!isCreditPaymentDayLocked) dayOfMonth = it },
-          enabled = !isCreditPaymentDayLocked,
-          readOnly = isCreditPaymentDayLocked,
-          label = {
-            Text(
-              if (isCreditPaymentDayLocked) {
-                "Día de pago mensual (fijado por ${linkedAccount!!.name})"
-              } else {
-                "Día del mes (1 al 31)"
-              }
-            )
-          },
-          supportingText = if (isCreditPaymentDayLocked) {
+          value = dayOfMonth,
+          onValueChange = { dayOfMonth = it },
+          label = { Text("Día del mes (1 al 31)") },
+          supportingText = if (linkedAccount?.type == "CREDIT" && initialObligation?.isCutoffNotice != true) {
             {
               Text(
-                "Sincronizado con la fecha límite de la tarjeta (${FinancialEngine.creditDueRuleSummaryLabel(linkedAccount!!, referencePurchaseIso)})."
+                "Regla de la tarjeta: ${FinancialEngine.creditDueRuleSummaryLabel(linkedAccount, referencePurchaseIso)} (editable)"
               )
             }
           } else null,
@@ -2512,80 +1999,45 @@ fun ConfirmObligationDialog(
   accounts: List<AccountEntity>,
   accountCategories: List<AccountCategoryEntity> = emptyList(),
   onDismiss: () -> Unit,
-  onConfirm: (ObligationEntity, String, String) -> Unit,
-  onPayCreditCard: ((AccountEntity) -> Unit)? = null
+  onConfirm: (ObligationEntity, String, String, Double) -> Unit
 ) {
   val activeAccounts = remember(accounts) { accounts.filter { it.status != "CANCELLED" } }
   val linkedAccount = remember(obligation, activeAccounts) {
     activeAccounts.find { it.id == obligation.linkedAccountId }
   }
 
-  if (linkedAccount?.type == "CREDIT" && obligation.totalInstallments != null) {
-    AlertDialog(
-      onDismissRequest = onDismiss,
-      modifier = Modifier.testTag("credit_msi_block_dialog"),
-      title = {
-        Text(
-          text = "Mensualidad de tarjeta protegida",
-          fontWeight = FontWeight.Bold
-        )
-      },
-      text = {
-        Text(
-          text = "Las mensualidades de esta tarjeta avanzan solas al registrar el pago de la tarjeta",
-          fontSize = 13.5.sp,
-          lineHeight = 19.sp
-        )
-      },
-      confirmButton = {
-        Button(
-          onClick = {
-            onDismiss()
-            onPayCreditCard?.invoke(linkedAccount)
-          },
-          colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
-          modifier = Modifier.testTag("credit_msi_block_pay_card_button")
-        ) {
-          Icon(Icons.Default.CreditCard, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(modifier = Modifier.width(6.dp))
-          Text("Pagar tarjeta", fontWeight = FontWeight.Bold)
-        }
-      },
-      dismissButton = {
-        TextButton(
-          onClick = onDismiss,
-          modifier = Modifier.testTag("credit_msi_block_cancel_button")
-        ) {
-          Text("Cancelar")
-        }
-      }
-    )
-    return
-  }
+  // Abono/pago a deuda: préstamo, crédito departamental o Pago tarjeta (CREDIT con totalInstallments == null)
+  val isPayingOffDebt = linkedAccount != null &&
+    obligation.type != "INCOME" &&
+    !obligation.isCutoffNotice &&
+    (
+      (linkedAccount.type == "CREDIT" && obligation.totalInstallments == null) ||
+        ((linkedAccount.isDepartmentalCredit || linkedAccount.type == "LOAN") && obligation.type == "DEBT_INSTALLMENT")
+      )
 
-  // If the obligation is a DEBT_INSTALLMENT linked to a DEPARTMENTAL_CREDIT or LOAN,
-  // the user pays that installment FROM a liquid account (which reduces the departmental credit/loan balance).
-  val isPayingOffDepartmentalOrLoan = linkedAccount != null &&
-    (linkedAccount.isDepartmentalCredit || linkedAccount.type == "LOAN") &&
-    obligation.type == "DEBT_INSTALLMENT"
-
-  val eligibleAccounts = remember(obligation, activeAccounts, isPayingOffDepartmentalOrLoan) {
+  val eligibleAccounts = remember(obligation, activeAccounts, isPayingOffDebt) {
     when {
-      isPayingOffDepartmentalOrLoan -> activeAccounts.filter { it.canBeUsedForIncome }
+      isPayingOffDebt -> activeAccounts.filter { it.canBeUsedForIncome }
       obligation.type == "INCOME" -> activeAccounts.filter { it.canBeUsedForIncome }
       obligation.paymentRestriction == "CASH_DEBIT_ONLY" -> activeAccounts.filter { it.canBeUsedForIncome }
       else -> activeAccounts.filter { it.canBeUsedForExpense }
     }
   }
 
-  var chosenAccountId by remember(eligibleAccounts, linkedAccount, isPayingOffDepartmentalOrLoan) {
-    val defaultId = if (!isPayingOffDepartmentalOrLoan && linkedAccount != null && eligibleAccounts.any { it.id == linkedAccount.id }) {
+  var chosenAccountId by remember(eligibleAccounts, linkedAccount, isPayingOffDebt) {
+    val defaultId = if (!isPayingOffDebt && linkedAccount != null && eligibleAccounts.any { it.id == linkedAccount.id }) {
       linkedAccount.id
     } else {
       eligibleAccounts.firstOrNull()?.id ?: ""
     }
     mutableStateOf(defaultId)
   }
+
+  val initialAmountText = remember(obligation.id, obligation.amount) {
+    if (obligation.amount > 0.0) String.format(Locale.US, "%.2f", obligation.amount) else ""
+  }
+  var amountText by remember(obligation.id) { mutableStateOf(initialAmountText) }
+  val parsedAmount = Money.parseDecimalInput(amountText) ?: 0.0
 
   val confirmCategoryOptions = remember(chosenAccountId, obligation, accountCategories) {
     val targetCatType = if (obligation.type == "INCOME") "INCOME" else "EXPENSE"
@@ -2607,21 +2059,29 @@ fun ConfirmObligationDialog(
   }
 
   FlujoSafeModalDialog(
-    title = if (obligation.type == "INCOME") "Confirmar ingreso recibido" else "Confirmar pago programado",
-    subtitle = "${obligation.title} • ${FinancialEngine.money(obligation.amount)}",
+    title = when {
+      obligation.type == "INCOME" -> "Confirmar ingreso recibido"
+      linkedAccount?.type == "CREDIT" -> "Confirmar pago de tarjeta"
+      else -> "Confirmar pago programado"
+    },
+    subtitle = if (obligation.amount > 0.0) {
+      "${obligation.title} • ${FinancialEngine.money(obligation.amount)}"
+    } else {
+      "${obligation.title} • Captura el monto del banco"
+    },
     onDismiss = onDismiss,
     footer = {
       TextButton(onClick = onDismiss) { Text("Cerrar") }
       Spacer(modifier = Modifier.width(8.dp))
       Button(
-        enabled = chosenAccountId.isNotBlank(),
+        enabled = chosenAccountId.isNotBlank() && parsedAmount > 0.0,
         colors = ButtonDefaults.buttonColors(
           containerColor = if (obligation.type == "INCOME") EmeraldAccent else BluePrimaryDark,
           contentColor = Color.White
         ),
         onClick = {
-          if (chosenAccountId.isNotBlank()) {
-            onConfirm(obligation, chosenAccountId, chosenCategory)
+          if (chosenAccountId.isNotBlank() && parsedAmount > 0.0) {
+            onConfirm(obligation, chosenAccountId, chosenCategory, parsedAmount)
             onDismiss()
           }
         },
@@ -2650,20 +2110,44 @@ fun ConfirmObligationDialog(
       }
     }
 
-    if (isPayingOffDepartmentalOrLoan && linkedAccount != null) {
+    OutlinedTextField(
+      value = amountText,
+      onValueChange = { amountText = it },
+      label = {
+        Text(
+          if (linkedAccount?.type == "CREDIT") "Monto del pago (según tu banco) ($)"
+          else "Monto confirmado ($)"
+        )
+      },
+      isError = parsedAmount <= 0.0,
+      supportingText = if (parsedAmount <= 0.0) {
+        { Text("Captura un monto mayor a $0.00 para confirmar") }
+      } else null,
+      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+      modifier = Modifier
+        .fillMaxWidth()
+        .testTag("confirm_obligation_amount_input"),
+      singleLine = true
+    )
+
+    if (isPayingOffDebt && linkedAccount != null) {
       Card(
         colors = CardDefaults.cardColors(containerColor = EmeraldAccent.copy(alpha = 0.14f)),
         border = BorderStroke(1.dp, EmeraldAccent)
       ) {
         Text(
-          text = "Abono a ${linkedAccount.name}: selecciona la cuenta de Débito o Efectivo desde donde realizarás el pago para descontar automáticamente el saldo de tu crédito.",
+          text = if (linkedAccount.type == "CREDIT") {
+            "Pago a ${linkedAccount.name} (deuda actual: ${FinancialEngine.money(max(0.0, linkedAccount.balance))}): selecciona la cuenta de Débito o Efectivo desde donde pagarás."
+          } else {
+            "Abono a ${linkedAccount.name}: selecciona la cuenta de Débito o Efectivo desde donde realizarás el pago para descontar automáticamente el saldo de tu crédito."
+          },
           fontSize = 12.sp,
           lineHeight = 16.sp,
           color = EmeraldAccent,
           modifier = Modifier.padding(12.dp)
         )
       }
-    } else if (linkedAccount != null && !linkedAccount.isDepartmentalCredit) {
+    } else if (linkedAccount != null && !linkedAccount.isDebtType) {
       Card(
         colors = CardDefaults.cardColors(containerColor = EmeraldAccent.copy(alpha = 0.14f)),
         border = BorderStroke(1.dp, EmeraldAccent)
@@ -2679,8 +2163,9 @@ fun ConfirmObligationDialog(
             fontWeight = FontWeight.SemiBold
           )
           Button(
+            enabled = parsedAmount > 0.0,
             onClick = {
-              onConfirm(obligation, linkedAccount.id, chosenCategory)
+              onConfirm(obligation, linkedAccount.id, chosenCategory, parsedAmount)
               onDismiss()
             },
             colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
@@ -2702,8 +2187,8 @@ fun ConfirmObligationDialog(
       )
     } else {
       FlujoAccountDropdownSelector(
-        label = if (isPayingOffDepartmentalOrLoan) {
-          "Pagar cuota desde cuenta líquida:"
+        label = if (isPayingOffDebt) {
+          "Pagar desde cuenta líquida:"
         } else {
           "Seleccionar cuenta donde se aplicará el movimiento:"
         },

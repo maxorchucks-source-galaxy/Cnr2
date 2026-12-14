@@ -263,6 +263,7 @@ object PreMigrationBackupManager {
         put("url", c.str("url", ""))
         put("notes", c.str("notes", ""))
         put("status", c.str("status", "PENDING"))
+        c.nullableStr("imageUrl")?.let { put("imageUrl", it) }
       }
     })
 

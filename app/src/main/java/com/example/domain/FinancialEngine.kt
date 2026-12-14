@@ -9,7 +9,6 @@ import androidx.compose.ui.graphics.toArgb
 import com.example.data.local.AccountCategoryEntity
 import com.example.data.local.AccountEntity
 import com.example.data.local.BudgetEntity
-import com.example.data.local.CreditCardPaymentReceiptEntity
 import com.example.data.local.GoalEntity
 import com.example.data.local.MovementEntity
 import com.example.data.local.ObligationEntity
@@ -153,28 +152,6 @@ data class ObligationWithDue(
 )
 
 @Immutable
-data class CreditCardDebtBreakdown(
-  val accountId: String,
-  val revolvingBalanceCents: Cents = 0L,
-  val msiRemainingCents: Cents = 0L,
-  val msiMonthlyChargeCents: Cents = 0L,
-  val totalDebtCents: Cents = 0L,
-  val creditLimitCents: Cents = 0L,
-  val availableCreditCents: Cents = 0L,
-  val activeMsiCount: Int = 0,
-  val utilizationPct: Double = 0.0,
-  val displayUtilizationPct: Double = 0.0,
-  val unconsumedPartialMsiCents: Cents = 0L
-) {
-  val revolvingBalance: Double get() = revolvingBalanceCents.toPesos()
-  val msiRemaining: Double get() = msiRemainingCents.toPesos()
-  val msiMonthlyCharge: Double get() = msiMonthlyChargeCents.toPesos()
-  val totalDebt: Double get() = totalDebtCents.toPesos()
-  val availableCredit: Double get() = availableCreditCents.toPesos()
-  val unconsumedPartialMsi: Double get() = unconsumedPartialMsiCents.toPesos()
-}
-
-@Immutable
 data class InstallmentPlanSplit(
   val totalPlanCents: Cents,
   val installments: Int,
@@ -188,66 +165,12 @@ data class InstallmentPlanSplit(
   val lastInstallment: Double get() = lastInstallmentCents.toPesos()
 }
 
-/**
- * Auditoría bancaria (Bloques 1.2 & 3.1) — Única fuente de verdad del estado de cuenta de una tarjeta CREDIT.
- * Separa exactamente:
- * - Saldo facturado al corte actual (`billedRevolvingCents`) vs revolvente post-corte por facturar (`unbilledRevolvingCents`),
- * - Cargo MSI/meses exigible en el ciclo actual (`msiPeriodChargeCents`) vs el del próximo corte (`nextCycleMsiChargeCents`),
- * - Pago para no generar intereses (`paymentNoInterestCents`), pago mínimo (`minimumPaymentCents`),
- * - Estimado del próximo estado de cuenta (`nextStatementEstimateCents = unbilledRevolvingCents + nextCycleMsiChargeCents`),
- * - Deuda total (`totalDebtCents`) y crédito disponible (`availableCreditCents`).
- */
-@Immutable
-data class CreditCardStatementSummary(
-  val accountId: String,
-  val revolvingTotalCents: Cents = 0L,
-  val purchasesSinceCutoffCents: Cents = 0L,
-  val unbilledRevolvingCents: Cents = 0L,
-  val billedRevolvingCents: Cents = 0L,
-  val msiPeriodChargeCents: Cents = 0L,
-  val paymentNoInterestCents: Cents = 0L,
-  val minimumPaymentCents: Cents = 0L,
-  val nextCycleMsiChargeCents: Cents = 0L,
-  val nextStatementEstimateCents: Cents = 0L,
-  val msiRemainingPrincipalCents: Cents = 0L,
-  val totalDebtCents: Cents = 0L,
-  val availableCreditCents: Cents = 0L,
-  val creditLimitCents: Cents = 0L,
-  val rawUtilizationPct: Double = 0.0,
-  val displayUtilizationPct: Double = 0.0,
-  val lastCutoffDateIso: String = "",
-  val nextCutoffDateIso: String = "",
-  val currentPaymentDueDateIso: String = "",
-  val nextCyclePaymentDueDateIso: String = "",
-  val statementCycleKey: String = "",
-  val eligibleMsiObligations: List<ObligationEntity> = emptyList(),
-  val unconsumedPartialMsiCents: Cents = 0L
-) {
-  val revolvingTotal: Double get() = revolvingTotalCents.toPesos()
-  val purchasesSinceCutoff: Double get() = purchasesSinceCutoffCents.toPesos()
-  val unbilledRevolving: Double get() = unbilledRevolvingCents.toPesos()
-  val billedRevolving: Double get() = billedRevolvingCents.toPesos()
-  val msiPeriodCharge: Double get() = msiPeriodChargeCents.toPesos()
-  val paymentNoInterest: Double get() = paymentNoInterestCents.toPesos()
-  val minimumPayment: Double get() = minimumPaymentCents.toPesos()
-  val nextCycleMsiCharge: Double get() = nextCycleMsiChargeCents.toPesos()
-  val nextStatementEstimate: Double get() = nextStatementEstimateCents.toPesos()
-  val msiRemainingPrincipal: Double get() = msiRemainingPrincipalCents.toPesos()
-  val totalDebt: Double get() = totalDebtCents.toPesos()
-  val availableCredit: Double get() = availableCreditCents.toPesos()
-  val unconsumedPartialMsi: Double get() = unconsumedPartialMsiCents.toPesos()
-}
-
 @Immutable
 data class FinancialMetrics(
   val activeAccounts: List<AccountEntity> = emptyList(),
   val cancelledAccounts: List<AccountEntity> = emptyList(),
   val liquid: Double = 0.0,
   val debtCards: Double = 0.0,
-  val debtCardsRevolving: Double = 0.0,
-  val debtCardsMsi: Double = 0.0,
-  val creditCardBreakdowns: Map<String, CreditCardDebtBreakdown> = emptyMap(),
-  val creditCardStatements: Map<String, CreditCardStatementSummary> = emptyMap(),
   val debtLoans: Double = 0.0,
   val debt: Double = 0.0,
   val goalsSaved: Double = 0.0,
@@ -1456,77 +1379,6 @@ object FinancialEngine {
   )
 
   /**
-   * Auditoría de producción (Bloque 2.1) — Calcula automáticamente el primer vencimiento (`dueDate`)
-   * de una compra a meses en tarjeta `CREDIT` según la fecha de la compra y la regla de vencimiento.
-   */
-  fun defaultFirstInstallmentDueDateForCard(
-    account: AccountEntity,
-    purchaseDateIso: String = todayISO()
-  ): String {
-    val purchaseDate = parseIsoDateOrNull(purchaseDateIso) ?: todayLocalDate()
-    val cutoff = account.cutoffDay
-    if (cutoff != null && cutoff in 1..31) {
-      val lastCut = lastCutoffDate(cutoff, purchaseDateIso)
-      val firstDue = if (!purchaseDate.isAfter(lastCut)) {
-        statementCycleDueDate(account, purchaseDateIso)
-      } else {
-        nextStatementCycleDueDate(account, purchaseDateIso)
-      }
-      return firstDue.format(strictIsoFormatter)
-    }
-    val dueDay = effectiveCardPaymentDueDay(account, purchaseDateIso) ?: cutoff
-    val candidate = statementCycleDueDate(cutoff, dueDay, purchaseDateIso, account.paymentDueDaysAfterCutoff)
-    val resolved = if (candidate.isBefore(purchaseDate)) {
-      val nextYm = YearMonth.from(candidate).plusMonths(1)
-      nextYm.atDay(resolveEffectiveDayOfMonth(nextYm, dueDay))
-    } else {
-      candidate
-    }
-    return resolved.format(strictIsoFormatter)
-  }
-
-  /**
-   * Normaliza una obligación `DEBT_INSTALLMENT` vinculada a tarjeta `CREDIT`:
-   * - Si se recibe `totalFinancedCents`, divide `totalFinanced / cuotas` con redondeo `HALF_EVEN`.
-   * - Si no trae `dueDate` explícito, asigna automáticamente el vencimiento del corte vigente o del
-   *   próximo corte (`nextCyclePaymentDueDateIso` cuando `purchaseDateIso > lastCutoffDate`).
-   */
-  fun normalizeInstallmentObligationForCreditCard(
-    ob: ObligationEntity,
-    cardAccount: AccountEntity?,
-    purchaseDateIso: String = todayISO(),
-    totalFinancedCents: Cents? = null,
-    assignDefaultDueDateIfMissing: Boolean = true
-  ): ObligationEntity {
-    if (cardAccount == null || cardAccount.type != "CREDIT") return ob
-    if (ob.type != "DEBT_INSTALLMENT" || ob.isCutoffNotice) return ob
-    val totalInst = ob.totalInstallments ?: return ob
-    if (totalInst <= 0) return ob
-
-    val resolvedMonthlyCents = if (totalFinancedCents != null && totalFinancedCents > 0L) {
-      splitInstallmentPlanTotal(totalFinancedCents, totalInst).monthlyBaseCents
-    } else {
-      ob.amountCents
-    }
-    val resolvedDueDate = ob.dueDate?.takeIf { isValidIsoDate(it) }
-      ?: if (assignDefaultDueDateIfMissing) {
-        defaultFirstInstallmentDueDateForCard(cardAccount, purchaseDateIso)
-      } else {
-        null
-      }
-    val resolvedDayOfMonth = effectiveCardPaymentDueDay(cardAccount, resolvedDueDate ?: purchaseDateIso)
-      ?: parseIsoDateOrNull(resolvedDueDate)?.dayOfMonth
-      ?: ob.dayOfMonth
-      ?: cardAccount.cutoffDay
-
-    return ob.copy(
-      amountCents = resolvedMonthlyCents,
-      dueDate = resolvedDueDate,
-      dayOfMonth = resolvedDayOfMonth
-    )
-  }
-
-  /**
    * Formatea una fecha ISO (`2026-12-15`) a etiqueta corta legible (`15 dic`).
    */
   fun formatShortDayMonth(dateIso: String?): String {
@@ -1561,28 +1413,23 @@ object FinancialEngine {
     )
   }
 
-  /**
-   * Auditoría bancaria (Bloque 1.3) — Clave única del ciclo de estado de cuenta de una tarjeta CREDIT.
-   * Basada en la fecha límite del último corte cerrado (p. ej. "M-2026-12" tras el corte del 12-nov),
-   * eliminando los 18 días ciegos cuando `paymentDueDay < cutoffDay`.
-   */
-  fun creditStatementCycleKey(
+  fun isCreditCardMsiObligation(
+    ob: ObligationEntity,
+    linkedAccount: AccountEntity?
+  ): Boolean = !ob.isCutoffNotice && ob.totalInstallments != null && linkedAccount?.type == "CREDIT"
+
+  fun creditPaymentPeriodKey(
     account: AccountEntity,
-    ob: ObligationEntity? = null,
+    ob: ObligationEntity,
     referenceDateIso: String = todayISO()
   ): String {
     val cycleDue = statementCycleDueDate(
       cutoffDay = account.cutoffDay,
-      paymentDueDay = account.paymentDueDay ?: ob?.dayOfMonth,
+      paymentDueDay = account.paymentDueDay ?: ob.dayOfMonth,
       referenceDateIso = referenceDateIso,
       paymentDueDaysAfterCutoff = account.paymentDueDaysAfterCutoff
     )
-    val cycleDueIso = cycleDue.format(strictIsoFormatter)
-    return if (ob != null) {
-      periodKey(ob, cycleDueIso)
-    } else {
-      "M-%04d-%02d".format(Locale.US, cycleDue.year, cycleDue.monthValue)
-    }
+    return periodKey(ob, cycleDue.format(strictIsoFormatter))
   }
 
   internal fun comparePeriodKeys(keyA: String?, keyB: String?): Int? {
@@ -1864,8 +1711,10 @@ object FinancialEngine {
     if (ob.done) return true
     if (ob.totalInstallments != null && (ob.paidInstallments ?: 0) >= ob.totalInstallments) return true
     val paidKey = ob.lastPaidKey ?: return false
-    if (linkedAccount != null && linkedAccount.type == "CREDIT" && linkedAccount.cutoffDay != null && linkedAccount.cutoffDay in 1..31) {
-      return isPeriodKeyCovered(paidKey, creditStatementCycleKey(linkedAccount, ob, referenceDateIso))
+    if (linkedAccount != null && linkedAccount.type == "CREDIT" && !ob.isCutoffNotice &&
+      linkedAccount.cutoffDay != null && linkedAccount.cutoffDay in 1..31
+    ) {
+      return isPeriodKeyCovered(paidKey, creditPaymentPeriodKey(linkedAccount, ob, referenceDateIso))
     }
     if (isPeriodKeyCovered(paidKey, periodKey(ob, referenceDateIso))) return true
     val upcomingIso = upcomingImmediateDueDateIso(ob, referenceDateIso)
@@ -1985,11 +1834,20 @@ object FinancialEngine {
     return "${remDate.format(strictIsoFormatter)} a las $hourStr"
   }
 
-  fun nextReminderDelaySeconds(ob: ObligationEntity, forceNextCycle: Boolean = false): Long? {
+  fun nextReminderDelaySeconds(
+    ob: ObligationEntity,
+    forceNextCycle: Boolean = false,
+    linkedAccount: AccountEntity? = null
+  ): Long? {
     if (!ob.reminderEnabled || ob.done) return null
-    if (!forceNextCycle && isObligationPaidThisPeriod(ob)) return null
+    if (isCreditCardMsiObligation(ob, linkedAccount)) return null
+    if (!forceNextCycle && isObligationPaidThisPeriod(ob, linkedAccount = linkedAccount)) return null
     return try {
-      val dueStr = nextDueDate(ob)
+      val dueStr = if (linkedAccount?.type == "CREDIT") {
+        nextUnpaidDueDateIso(ob, cardAccount = linkedAccount)
+      } else {
+        nextDueDate(ob)
+      }
       val dueDate = parseIsoDateOrNull(dueStr) ?: return null
       val hour = ob.reminderHour.coerceIn(0, 23)
       val daysBefore = ob.reminderDaysBefore.coerceIn(0, 14).toLong()
@@ -2015,8 +1873,14 @@ object FinancialEngine {
           nextYm.atDay(resolveEffectiveDayOfMonth(nextYm, ob.dayOfMonth))
         }
         else -> {
-          val nextYm = YearMonth.from(dueDate).plusMonths(1)
-          nextYm.atDay(resolveEffectiveDayOfMonth(nextYm, ob.dayOfMonth))
+          val cutoff = linkedAccount?.cutoffDay
+          val afterDays = linkedAccount?.paymentDueDaysAfterCutoff
+          if (linkedAccount?.type == "CREDIT" && cutoff != null && cutoff in 1..31 && afterDays != null && afterDays in 1..31) {
+            nextStatementCycleDueDate(linkedAccount, dueStr)
+          } else {
+            val nextYm = YearMonth.from(dueDate).plusMonths(1)
+            nextYm.atDay(resolveEffectiveDayOfMonth(nextYm, ob.dayOfMonth))
+          }
         }
       }
       val nextCycleTarget = LocalDateTime.of(nextCycleDueDate.minusDays(daysBefore), LocalTime.of(hour, 0))
@@ -2115,172 +1979,6 @@ object FinancialEngine {
     goals: List<GoalEntity> = emptyList()
   ): ScoreBreakdown = m.scoreBreakdown
 
-  /**
-   * Ronda 5A — Fuente única del capital MSI pendiente para una cuenta específica (en centavos exactos).
-   * Suma ÚNICAMENTE obligaciones que cumplen TODAS estas condiciones:
-   * - linkedAccountId == accountId
-   * - type == "DEBT_INSTALLMENT"
-   * - !done
-   * - !isCutoffNotice
-   * - totalInstallments != null
-   * - (paidInstallments ?: 0) < totalInstallments
-   *
-   * Cada obligación aporta `max(0L, amountCents) * (totalInstallments - paidInstallments)`.
-   * Excluye automáticamente avisos de corte (`isCutoffNotice == true`) y recordatorios automáticos
-   * de pago de tarjeta (`totalInstallments == null`), sin depender nunca del título.
-   */
-  fun msiRemainingPrincipalCents(
-    obligations: List<ObligationEntity>,
-    accountId: String
-  ): Cents {
-    var total: Cents = 0L
-    for (ob in obligations) {
-      if (ob.linkedAccountId != accountId) continue
-      if (ob.type != "DEBT_INSTALLMENT") continue
-      if (ob.done) continue
-      if (ob.isCutoffNotice) continue
-      val totalInst = ob.totalInstallments ?: continue
-      val paidInst = max(0, ob.paidInstallments ?: 0)
-      if (paidInst >= totalInst) continue
-      val remainingCount = (totalInst - paidInst).toLong()
-      total += max(0L, ob.amountCents) * remainingCount
-    }
-    return total
-  }
-
-  /**
-   * Ronda 5A — Crédito ocupado real de una cuenta (en centavos exactos).
-   * Para tarjetas de crédito (`type == "CREDIT"`): suma el saldo revolvente (`max(0, balanceCents)`)
-   * más el capital MSI pendiente (`msiRemainingPrincipalCents`).
-   * Para préstamos y créditos departamentales (`LOAN`, `DEPARTMENTAL_CREDIT`, `CREDIT_DEPT`) y otras
-   * cuentas: devuelve únicamente `max(0, balanceCents)` porque su saldo ya representa la deuda total
-   * y sus obligaciones son el plan de pagos de esa misma deuda (evitando duplicación).
-   */
-  fun computePendingPartialMapForAccount(
-    receipts: List<CreditCardPaymentReceiptEntity>
-  ): Pair<Cents, Map<String, Cents>> {
-    if (receipts.isEmpty()) return 0L to emptyMap()
-    var total: Cents = 0L
-    val byOb = LinkedHashMap<String, Cents>()
-    for (r in receipts) {
-      val rem = max(0L, r.partialMsiRemainingCents)
-      if (rem <= 0L) continue
-      total += rem
-      val obId = r.partialMsiObligationId?.takeIf { it.isNotBlank() } ?: continue
-      byOb[obId] = (byOb[obId] ?: 0L) + rem
-    }
-    return total to byOb
-  }
-
-  fun creditOccupiedCents(
-    account: AccountEntity,
-    obligations: List<ObligationEntity>,
-    unconsumedPartialMsiCents: Cents = 0L
-  ): Cents {
-    val baseBalance = max(0L, account.balanceCents)
-    return if (account.type == "CREDIT") {
-      val rawMsi = msiRemainingPrincipalCents(obligations, account.id)
-      val appliedPartial = min(rawMsi, max(0L, unconsumedPartialMsiCents))
-      baseBalance + (rawMsi - appliedPartial)
-    } else {
-      baseBalance
-    }
-  }
-
-  /**
-   * Ronda 5A — Crédito disponible real de una cuenta (en centavos exactos), topeado inferiormente en 0.
-   */
-  fun creditAvailableCents(
-    account: AccountEntity,
-    obligations: List<ObligationEntity>,
-    unconsumedPartialMsiCents: Cents = 0L
-  ): Cents {
-    val limitCents = max(0L, account.creditLimitCents ?: 0L)
-    return max(0L, limitCents - creditOccupiedCents(account, obligations, unconsumedPartialMsiCents))
-  }
-
-  /**
-   * Ronda 5A — Porcentaje real (sin tope superior) de uso de línea de crédito usando crédito ocupado.
-   */
-  fun creditUtilizationPct(
-    account: AccountEntity,
-    obligations: List<ObligationEntity>,
-    unconsumedPartialMsiCents: Cents = 0L
-  ): Double {
-    val limitCents = account.creditLimitCents ?: 0L
-    if (limitCents <= 0L) return 0.0
-    return (creditOccupiedCents(account, obligations, unconsumedPartialMsiCents).toDouble() / limitCents.toDouble()) * 100.0
-  }
-
-  /**
-   * Ronda 5A — Porcentaje de uso para barra/UI (topeado a 0..100%), manteniendo montos reales sin topar.
-   */
-  fun creditDisplayUtilizationPct(
-    account: AccountEntity,
-    obligations: List<ObligationEntity>,
-    unconsumedPartialMsiCents: Cents = 0L
-  ): Double = creditUtilizationPct(account, obligations, unconsumedPartialMsiCents).coerceIn(0.0, 100.0)
-
-  /**
-   * Desglose completo de deuda de una tarjeta de crédito construido sobre la fuente única
-   * (`msiRemainingPrincipalCents`, `creditOccupiedCents`, `creditAvailableCents`).
-   */
-  fun computeCreditCardDebtBreakdown(
-    account: AccountEntity,
-    obligations: List<ObligationEntity>,
-    unconsumedPartialMsiCents: Cents = 0L
-  ): CreditCardDebtBreakdown {
-    val revolvingCents = max(0L, account.balanceCents)
-    val rawMsiRemaining = if (account.type == "CREDIT") {
-      msiRemainingPrincipalCents(obligations, account.id)
-    } else 0L
-    val appliedPartial = min(rawMsiRemaining, max(0L, unconsumedPartialMsiCents))
-    val msiRemaining = rawMsiRemaining - appliedPartial
-    var monthlyCharge: Cents = 0L
-    var activeCount = 0
-    if (account.type == "CREDIT") {
-      for (ob in obligations) {
-        if (ob.linkedAccountId != account.id) continue
-        if (ob.type != "DEBT_INSTALLMENT") continue
-        if (ob.done || ob.isCutoffNotice) continue
-        val totalInst = ob.totalInstallments ?: continue
-        val paidInst = max(0, ob.paidInstallments ?: 0)
-        if (paidInst >= totalInst) continue
-        monthlyCharge += max(0L, ob.amountCents)
-        activeCount++
-      }
-    }
-    val totalOccupied = creditOccupiedCents(account, obligations, unconsumedPartialMsiCents)
-    val limitCents = max(0L, account.creditLimitCents ?: 0L)
-    val availCents = creditAvailableCents(account, obligations, unconsumedPartialMsiCents)
-    val rawPct = creditUtilizationPct(account, obligations, unconsumedPartialMsiCents)
-    val dispPct = rawPct.coerceIn(0.0, 100.0)
-    return CreditCardDebtBreakdown(
-      accountId = account.id,
-      revolvingBalanceCents = revolvingCents,
-      msiRemainingCents = msiRemaining,
-      msiMonthlyChargeCents = monthlyCharge,
-      totalDebtCents = totalOccupied,
-      creditLimitCents = limitCents,
-      availableCreditCents = availCents,
-      activeMsiCount = activeCount,
-      utilizationPct = rawPct,
-      displayUtilizationPct = dispPct,
-      unconsumedPartialMsiCents = appliedPartial
-    )
-  }
-
-  /**
-   * Ronda 6 (1c) — Porcentaje del saldo revolvente aplicado al cálculo del pago mínimo bancario.
-   * Centralizado como constante de dominio para ajustarlo sin migrar el esquema de base de datos.
-   */
-  const val MIN_PAYMENT_REVOLVING_PCT: Int = 3
-
-  /**
-   * Ronda 6 (1b) — Calcula la fecha del último corte (`<= referenceDateIso`) para un `cutoffDay` dado.
-   * Si `cutoffDay` es nulo o fuera de 1..31, devuelve el primer día del mes actual.
-   * Si hoy es el día de corte, devuelve la fecha de hoy.
-   */
   fun lastCutoffDate(
     cutoffDay: Int?,
     referenceDateIso: String = todayISO()
@@ -2297,309 +1995,6 @@ object FinancialEngine {
       val prevYm = thisYm.minusMonths(1)
       prevYm.atDay(resolveEffectiveDayOfMonth(prevYm, cutoffDay))
     }
-  }
-
-  /**
-   * Auditoría bancaria (Bloque 1.1) — "Compras desde el corte" (en centavos exactos):
-   * Suma de movimientos `EXPENSE` de ESA tarjeta con fecha posterior al último corte y hasta `referenceDateIso`.
-   * - Cuando `cutoffDay` es válido (1..31): cuenta SIEMPRE fechas ESTRICTAMENTE posteriores
-   *   (`movDate > lastCutoffDate` y `movDate <= referenceDateIso`). Las compras del mero día de corte
-   *   pertenecen al corte que cierra ese día, NO al siguiente mes.
-   * - Cuando `cutoffDay` es null: cuenta desde el día 1 del mes actual inclusive (`>= día 1` y `<= hoy`).
-   */
-  fun creditPurchasesSinceCutoffCents(
-    account: AccountEntity,
-    movements: List<MovementEntity>,
-    referenceDateIso: String = todayISO()
-  ): Cents {
-    val today = parseIsoDateOrNull(referenceDateIso) ?: todayLocalDate()
-    val cutoff = lastCutoffDate(account.cutoffDay, referenceDateIso)
-    val includeStartBoundary = account.cutoffDay == null || account.cutoffDay !in 1..31
-
-    var sumCents: Cents = 0L
-    for (mov in movements) {
-      if (mov.accountId != account.id) continue
-      if (mov.type != "EXPENSE") continue
-      if (isInstallmentPlanTraceMovement(mov)) continue
-      if (mov.amountCents <= 0L) continue
-      val movDate = parseIsoDateOrNull(mov.date) ?: continue
-      if (movDate.isAfter(today)) continue
-      val afterStart = if (includeStartBoundary) !movDate.isBefore(cutoff) else movDate.isAfter(cutoff)
-      if (afterStart) {
-        sumCents += mov.amountCents
-      }
-    }
-    return sumCents
-  }
-
-  /**
-   * Auditoría bancaria / producción (Bloques 1.2, 1.3 y 2.2) — Lista determinista de obligaciones MSI / planes
-   * fijos activos de la tarjeta exigibles en el ciclo de estado de cuenta actual y aún NO cubiertos.
-   * - Excluye obligaciones cuya fecha de primer cobro (`dueDate`) es posterior a la fecha límite del corte actual.
-   * - Protección legacy (Bloque 2.2): si una obligación existente en BD tiene `dueDate == null` y
-   *   `paidInstallments == 0`, NO se cobra de golpe en un ciclo cerrado cuyo `lastCutoffDate` ya pasó si además
-   *   la tarjeta ya tiene compras post-corte (queda proyectada para el próximo corte hasta que se asigne fecha).
-   */
-  fun creditEligibleMsiForStatementCycle(
-    account: AccountEntity,
-    obligations: List<ObligationEntity>,
-    referenceDateIso: String = todayISO(),
-    movements: List<MovementEntity> = emptyList()
-  ): List<ObligationEntity> {
-    if (account.type != "CREDIT") return emptyList()
-    val refDate = parseIsoDateOrNull(referenceDateIso) ?: todayLocalDate()
-    val statementDue = statementCycleDueDate(account, referenceDateIso)
-    val statementYm = YearMonth.from(statementDue)
-    val refYm = YearMonth.from(refDate)
-    val hasValidCutoff = account.cutoffDay != null && account.cutoffDay in 1..31
-    val lastCut = lastCutoffDate(account.cutoffDay, referenceDateIso)
-    val hasPostCutoffPurchases = hasValidCutoff &&
-      refDate.isAfter(lastCut) &&
-      movements.isNotEmpty() &&
-      creditPurchasesSinceCutoffCents(account, movements, referenceDateIso) > 0L
-
-    return obligations
-      .asSequence()
-      .filter { ob ->
-        if (ob.linkedAccountId != account.id) return@filter false
-        if (ob.type != "DEBT_INSTALLMENT") return@filter false
-        if (ob.done || ob.isCutoffNotice) return@filter false
-        val totalInst = ob.totalInstallments ?: return@filter false
-        val paidInst = max(0, ob.paidInstallments ?: 0)
-        if (paidInst >= totalInst) return@filter false
-        if (isObligationPaidThisPeriod(ob, referenceDateIso, account)) return@filter false
-
-        val explicitDue = parseIsoDateOrNull(ob.dueDate)
-        if (explicitDue != null && explicitDue.isAfter(statementDue)) return@filter false
-        if (explicitDue == null && paidInst == 0 && hasPostCutoffPurchases) return@filter false
-
-        when (ob.frequency) {
-          "ONCE" -> explicitDue != null && !explicitDue.isAfter(statementDue)
-          "BIMONTHLY" -> isBimonthlyDueMonth(ob, statementYm.year, statementYm.monthValue) ||
-            isBimonthlyDueMonth(ob, refYm.year, refYm.monthValue)
-          else -> true
-        }
-      }
-      .sortedWith(
-        compareBy<ObligationEntity>(
-          { parseIsoDateOrNull(it.dueDate)?.toEpochDay() ?: Long.MAX_VALUE },
-          { it.dayOfMonth ?: 31 },
-          { it.id }
-        )
-      )
-      .toList()
-  }
-
-  /**
-   * Auditoría bancaria (Bloque 1.2/1.3) — Suma de 1 mensualidad de cada obligación MSI activa de la tarjeta
-   * exigible en el ciclo de estado de cuenta actual y aún no cubierta (en centavos exactos).
-   */
-  fun creditPeriodMsiChargeCents(
-    account: AccountEntity,
-    obligations: List<ObligationEntity>,
-    referenceDateIso: String = todayISO(),
-    movements: List<MovementEntity> = emptyList()
-  ): Cents = creditEligibleMsiForStatementCycle(account, obligations, referenceDateIso, movements)
-    .sumOf { max(0L, it.amountCents) }
-
-  /**
-   * Auditoría bancaria (Bloque 1.2) — Fórmula pura del "Pago mínimo" bancario (en centavos exactos):
-   * `min(topePago, cargoMsiPeriodo + roundHalfEven(saldoFacturado * MIN_PAYMENT_REVOLVING_PCT / 100))`.
-   * Usa `BigDecimal` con `RoundingMode.HALF_EVEN` para evitar errores de punto flotante.
-   */
-  fun creditMinimumPaymentCents(
-    totalDebtCents: Cents,
-    revolvingBalanceCents: Cents,
-    msiPeriodChargeCents: Cents,
-    minimumPaymentFixedCents: Cents? = null
-  ): Cents {
-    val safeTotalDebt = max(0L, totalDebtCents)
-    if (safeTotalDebt <= 0L) return 0L
-    val safeMsiCharge = max(0L, msiPeriodChargeCents)
-    if (minimumPaymentFixedCents != null) {
-      val fixedPlusMsi = max(0L, minimumPaymentFixedCents) + safeMsiCharge
-      return min(safeTotalDebt, fixedPlusMsi)
-    }
-    val safeRevolving = max(0L, revolvingBalanceCents)
-    val revolvingPctCents = if (safeRevolving > 0L) {
-      BigDecimal.valueOf(safeRevolving)
-        .multiply(BigDecimal.valueOf(MIN_PAYMENT_REVOLVING_PCT.toLong()))
-        .divide(BigDecimal.valueOf(100L), 0, RoundingMode.HALF_EVEN)
-        .toLong()
-    } else {
-      0L
-    }
-    val rawMin = safeMsiCharge + revolvingPctCents
-    return min(safeTotalDebt, rawMin)
-  }
-
-  /**
-   * Auditoría bancaria / producción (Bloques 1.2 y 3.1) — Única fuente de verdad del resumen de estado de cuenta
-   * de una tarjeta `CREDIT` en México:
-   * - `unbilledRevolvingCents = min(revolvingTotalCents, purchasesSinceCutoffCents)` (soporta prepagos y diferimientos)
-   * - `billedRevolvingCents = max(0L, revolvingTotalCents - unbilledRevolvingCents)`
-   * - `paymentNoInterestCents = min(totalDebtCents, billedRevolvingCents + msiPeriodChargeCents)`
-   * - `nextCycleMsiChargeCents`: cuotas MSI/planes fijos que caerán en el siguiente corte
-   * - `nextStatementEstimateCents = unbilledRevolvingCents + nextCycleMsiChargeCents`
-   */
-  fun computeCreditCardStatementSummary(
-    account: AccountEntity,
-    movements: List<MovementEntity>,
-    obligations: List<ObligationEntity>,
-    referenceDateIso: String = todayISO(),
-    unconsumedPartialMsiCents: Cents = 0L,
-    partialByObligationId: Map<String, Cents> = emptyMap()
-  ): CreditCardStatementSummary {
-    val lastCut = lastCutoffDate(account.cutoffDay, referenceDateIso)
-    val nextCut = nextCutoffDate(account.cutoffDay, referenceDateIso)
-    val nextCutIso = nextCut.format(strictIsoFormatter)
-    val dueDate = statementCycleDueDate(account, referenceDateIso)
-    val nextCycleDueDate = statementCycleDueDate(account, nextCutIso)
-    val nextCycleDueIso = nextCycleDueDate.format(strictIsoFormatter)
-    val nextCycleYm = YearMonth.from(nextCycleDueDate)
-    val cycleKey = creditStatementCycleKey(account, null, referenceDateIso)
-
-    val revolvingTotalCents = max(0L, account.balanceCents)
-    val purchasesSinceCutoffCents = if (account.type == "CREDIT") {
-      creditPurchasesSinceCutoffCents(account, movements, referenceDateIso)
-    } else {
-      0L
-    }
-    val unbilledRevolvingCents = min(revolvingTotalCents, purchasesSinceCutoffCents)
-    val billedRevolvingCents = max(0L, revolvingTotalCents - unbilledRevolvingCents)
-    val eligibleMsi = if (account.type == "CREDIT") {
-      creditEligibleMsiForStatementCycle(account, obligations, referenceDateIso, movements)
-    } else {
-      emptyList()
-    }
-    val eligibleMsiIds = eligibleMsi.map { it.id }.toSet()
-    val rawMsiPeriodChargeCents = eligibleMsi.sumOf { max(0L, it.amountCents) }
-    val msiPeriodPartialApplied = eligibleMsi.sumOf { ob ->
-      min(max(0L, ob.amountCents), max(0L, partialByObligationId[ob.id] ?: 0L))
-    }
-    val msiPeriodChargeCents = max(0L, rawMsiPeriodChargeCents - msiPeriodPartialApplied)
-
-    // Bloque 3.1: Cargo MSI/planes fijos que corresponderá al próximo estado de cuenta (`nextCycleDueDate`)
-    var nextCycleMsiChargeCents: Cents = 0L
-    if (account.type == "CREDIT") {
-      for (ob in obligations) {
-        if (ob.linkedAccountId != account.id) continue
-        if (ob.type != "DEBT_INSTALLMENT") continue
-        if (ob.done || ob.isCutoffNotice) continue
-        val totalInst = ob.totalInstallments ?: continue
-        val paidInst = max(0, ob.paidInstallments ?: 0)
-        val remaining = totalInst - paidInst
-        if (remaining <= 0) continue
-
-        val explicitDue = parseIsoDateOrNull(ob.dueDate)
-        if (explicitDue != null && explicitDue.isAfter(nextCycleDueDate)) continue
-
-        val nextCycleObKey = periodKey(ob, nextCycleDueIso)
-        if (isPeriodKeyCovered(ob.lastPaidKey, nextCycleObKey)) continue
-
-        val freqMatches = when (ob.frequency) {
-          "ONCE" -> explicitDue != null && explicitDue.isAfter(dueDate) && !explicitDue.isAfter(nextCycleDueDate)
-          "BIMONTHLY" -> isBimonthlyDueMonth(ob, nextCycleYm.year, nextCycleYm.monthValue)
-          else -> true
-        }
-        if (!freqMatches) continue
-
-        val isPendingInCurrentCycle = ob.id in eligibleMsiIds
-        val qualifiesForNextCycle = if (isPendingInCurrentCycle) remaining >= 2 else remaining >= 1
-        if (qualifiesForNextCycle) {
-          val obMonthly = max(0L, ob.amountCents)
-          val partialCreditForNext = if (!isPendingInCurrentCycle) {
-            min(obMonthly, max(0L, partialByObligationId[ob.id] ?: 0L))
-          } else {
-            0L
-          }
-          nextCycleMsiChargeCents += max(0L, obMonthly - partialCreditForNext)
-        }
-      }
-    }
-
-    val nextStatementEstimateCents = unbilledRevolvingCents + nextCycleMsiChargeCents
-    val rawMsiRemainingCents = if (account.type == "CREDIT") {
-      msiRemainingPrincipalCents(obligations, account.id)
-    } else {
-      0L
-    }
-    val appliedPartialCents = min(rawMsiRemainingCents, max(0L, unconsumedPartialMsiCents))
-    val msiRemainingCents = rawMsiRemainingCents - appliedPartialCents
-    val totalDebtCents = revolvingTotalCents + msiRemainingCents
-    val paymentNoInterestCents = min(totalDebtCents, billedRevolvingCents + msiPeriodChargeCents)
-    val minimumPaymentCents = creditMinimumPaymentCents(
-      totalDebtCents = paymentNoInterestCents,
-      revolvingBalanceCents = billedRevolvingCents,
-      msiPeriodChargeCents = msiPeriodChargeCents,
-      minimumPaymentFixedCents = account.minimumPaymentFixedCents
-    )
-    val limitCents = max(0L, account.creditLimitCents ?: 0L)
-    val availableCents = max(0L, limitCents - totalDebtCents)
-    val rawUtil = if (limitCents > 0L) {
-      (totalDebtCents.toDouble() / limitCents.toDouble()) * 100.0
-    } else {
-      0.0
-    }
-    val displayUtil = rawUtil.coerceIn(0.0, 100.0)
-
-    return CreditCardStatementSummary(
-      accountId = account.id,
-      revolvingTotalCents = revolvingTotalCents,
-      purchasesSinceCutoffCents = purchasesSinceCutoffCents,
-      unbilledRevolvingCents = unbilledRevolvingCents,
-      billedRevolvingCents = billedRevolvingCents,
-      msiPeriodChargeCents = msiPeriodChargeCents,
-      paymentNoInterestCents = paymentNoInterestCents,
-      minimumPaymentCents = minimumPaymentCents,
-      nextCycleMsiChargeCents = nextCycleMsiChargeCents,
-      nextStatementEstimateCents = nextStatementEstimateCents,
-      msiRemainingPrincipalCents = msiRemainingCents,
-      totalDebtCents = totalDebtCents,
-      availableCreditCents = availableCents,
-      creditLimitCents = limitCents,
-      rawUtilizationPct = rawUtil,
-      displayUtilizationPct = displayUtil,
-      lastCutoffDateIso = lastCut.format(strictIsoFormatter),
-      nextCutoffDateIso = nextCutIso,
-      currentPaymentDueDateIso = dueDate.format(strictIsoFormatter),
-      nextCyclePaymentDueDateIso = nextCycleDueIso,
-      statementCycleKey = cycleKey,
-      eligibleMsiObligations = eligibleMsi,
-      unconsumedPartialMsiCents = appliedPartialCents
-    )
-  }
-
-  /**
-   * Sobrecarga de "Pago mínimo" delegando en `computeCreditCardStatementSummary`.
-   */
-  fun creditMinimumPaymentCents(
-    account: AccountEntity,
-    obligations: List<ObligationEntity>,
-    referenceDateIso: String = todayISO()
-  ): Cents {
-    if (account.type != "CREDIT") return max(0L, account.balanceCents)
-    return computeCreditCardStatementSummary(
-      account = account,
-      movements = emptyList(),
-      obligations = obligations,
-      referenceDateIso = referenceDateIso
-    ).minimumPaymentCents
-  }
-
-  fun creditMinimumPaymentCents(
-    account: AccountEntity,
-    movements: List<MovementEntity>,
-    obligations: List<ObligationEntity>,
-    referenceDateIso: String = todayISO()
-  ): Cents {
-    if (account.type != "CREDIT") return max(0L, account.balanceCents)
-    return computeCreditCardStatementSummary(
-      account = account,
-      movements = movements,
-      obligations = obligations,
-      referenceDateIso = referenceDateIso
-    ).minimumPaymentCents
   }
 
   /**
@@ -2641,7 +2036,6 @@ object FinancialEngine {
     obligations: List<ObligationEntity>,
     budgets: List<BudgetEntity>,
     goals: List<GoalEntity>,
-    creditCardReceipts: List<CreditCardPaymentReceiptEntity> = emptyList(),
     referenceDateIso: String? = null
   ): FinancialMetrics {
     // 1. Una sola pasada O(A) sobre cuentas en centavos exactos (`Cents`)
@@ -2652,41 +2046,12 @@ object FinancialEngine {
     val accountsById = accounts.associateBy { it.id }
     var liquidCents: Cents = 0L
     var debtCardsCents: Cents = 0L
-    var debtCardsRevolvingCents: Cents = 0L
-    var debtCardsMsiCents: Cents = 0L
-    val creditCardBreakdowns = LinkedHashMap<String, CreditCardDebtBreakdown>()
-    val creditCardStatements = LinkedHashMap<String, CreditCardStatementSummary>()
     var debtLoansCents: Cents = 0L
     var creditLimitCents: Cents = 0L
     var interestMonthlyPesos = 0.0
     var interestAnnualEffectivePesos = 0.0
     var weightedEffectiveAnnualSum = 0.0
     var debtWithAprPesos = 0.0
-
-    val hasActiveCreditCards = accounts.any { it.status != "CANCELLED" && it.type == "CREDIT" }
-    val movementsByAccountId: Map<String, List<MovementEntity>> = if (hasActiveCreditCards) {
-      movements.groupBy { it.accountId }
-    } else {
-      emptyMap()
-    }
-    val obligationsByAccountId: Map<String, List<ObligationEntity>> = if (hasActiveCreditCards) {
-      val grouped = LinkedHashMap<String, MutableList<ObligationEntity>>()
-      for (ob in obligations) {
-        val accId = ob.linkedAccountId ?: continue
-        grouped.getOrPut(accId) { ArrayList() }.add(ob)
-      }
-      grouped
-    } else {
-      emptyMap()
-    }
-    val pendingReceiptsByAccountId: Map<String, List<CreditCardPaymentReceiptEntity>> =
-      if (hasActiveCreditCards && creditCardReceipts.isNotEmpty()) {
-        creditCardReceipts
-          .filter { it.partialMsiRemainingCents > 0L }
-          .groupBy { it.creditAccountId }
-      } else {
-        emptyMap()
-      }
 
     for (acc in accounts) {
       if (acc.status == "CANCELLED") {
@@ -2696,26 +2061,8 @@ object FinancialEngine {
         when (acc.type) {
           "DEBIT", "CASH" -> liquidCents += acc.balanceCents
           "CREDIT" -> {
-            // Ronda 5A + Auditoría bancaria: única fuente de verdad (estado de cuenta + desglose de deuda)
-            val cardMovements = movementsByAccountId[acc.id].orEmpty()
-            val cardObligations = obligationsByAccountId[acc.id].orEmpty()
-            val (partialTotalCents, partialByObId) = computePendingPartialMapForAccount(
-              pendingReceiptsByAccountId[acc.id].orEmpty()
-            )
-            val bd = computeCreditCardDebtBreakdown(acc, cardObligations, partialTotalCents)
-            val stmt = computeCreditCardStatementSummary(
-              account = acc,
-              movements = cardMovements,
-              obligations = cardObligations,
-              referenceDateIso = todayIso,
-              unconsumedPartialMsiCents = partialTotalCents,
-              partialByObligationId = partialByObId
-            )
-            creditCardBreakdowns[acc.id] = bd
-            creditCardStatements[acc.id] = stmt
-            debtCardsRevolvingCents += bd.revolvingBalanceCents
-            debtCardsMsiCents += bd.msiRemainingCents
-            debtCardsCents += bd.totalDebtCents
+            // Regla 6.2.17: deuda de tarjeta CREDIT = acc.balanceCents (sin sumar MSI)
+            debtCardsCents += max(0L, acc.balanceCents)
             creditLimitCents += max(0L, acc.creditLimitCents ?: 0L)
           }
           "LOAN", "DEPARTMENTAL_CREDIT", "CREDIT_DEPT" -> {
@@ -2847,11 +2194,12 @@ object FinancialEngine {
       )
     }
 
-    // 3. Obligaciones próximas (14 días) con ciclo bancario real y sin doble conteo de tarjeta CREDIT
+    // 3. Obligaciones próximas (14 días): MSI en tarjeta CREDIT son solo informativas (se excluyen de vencidos/próximos/proyecciones)
     val activeObs = ArrayList<ObligationWithDue>(obligations.size)
     for (o in obligations) {
       if (!o.done && (o.totalInstallments == null || (o.paidInstallments ?: 0) < o.totalInstallments)) {
         val linkedAcc = o.linkedAccountId?.let { accountsById[it] }
+        if (isCreditCardMsiObligation(o, linkedAcc)) continue
         val due = nextUnpaidDueDateIso(o, todayIso, linkedAcc)
         activeObs.add(
           ObligationWithDue(
@@ -2870,30 +2218,19 @@ object FinancialEngine {
     val next14 = ArrayList<ObligationWithDue>()
     var upcomingExpCents: Cents = 0L
     var upcomingIncCents: Cents = 0L
-    val projectedCreditCardIds = HashSet<String>()
 
     for (item in activeObs) {
       if (!item.paid) {
-        val linkedAcc = item.obligation.linkedAccountId?.let { accountsById[it] }
-        val isCreditMsi = linkedAcc?.type == "CREDIT" && item.obligation.totalInstallments != null
-        if (!item.obligation.isCutoffNotice && !isCreditMsi && item.days < 0) {
+        if (!item.obligation.isCutoffNotice && item.days < 0) {
           overdue.add(item)
         }
         if (item.days <= 14) {
           next14.add(item)
           if (!item.obligation.isCutoffNotice) {
+            val occurrencesIn14Days = if (item.obligation.frequency == "WEEKLY" && item.days in 0..7) 2L else 1L
             if (item.obligation.type == "INCOME") {
-              val occurrencesIn14Days = if (item.obligation.frequency == "WEEKLY" && item.days in 0..7) 2L else 1L
               upcomingIncCents += item.obligation.amountCents * occurrencesIn14Days
-            } else if (linkedAcc?.type == "CREDIT") {
-              // Auditoría (Bloque 2.4): Proyectar una sola vez por tarjeta el pago para no generar intereses
-              // (`billedRevolvingCents + msiPeriodChargeCents`) sin duplicar `"Pago tarjeta X"` + MSI.
-              if (projectedCreditCardIds.add(linkedAcc.id)) {
-                val stmt = creditCardStatements[linkedAcc.id]
-                upcomingExpCents += stmt?.paymentNoInterestCents ?: item.obligation.amountCents
-              }
             } else {
-              val occurrencesIn14Days = if (item.obligation.frequency == "WEEKLY" && item.days in 0..7) 2L else 1L
               upcomingExpCents += item.obligation.amountCents * occurrencesIn14Days
             }
           }
@@ -2961,10 +2298,6 @@ object FinancialEngine {
       cancelledAccounts = cancelledAccounts,
       liquid = liquidCents.toPesos(),
       debtCards = debtCardsCents.toPesos(),
-      debtCardsRevolving = debtCardsRevolvingCents.toPesos(),
-      debtCardsMsi = debtCardsMsiCents.toPesos(),
-      creditCardBreakdowns = creditCardBreakdowns,
-      creditCardStatements = creditCardStatements,
       debtLoans = debtLoansCents.toPesos(),
       debt = debtCents.toPesos(),
       goalsSaved = goalsSavedCents.toPesos(),

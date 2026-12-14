@@ -38,8 +38,26 @@ object WishlistExcelExporter {
     "Fecha salida",
     "Estado",
     "Enlace",
-    "Notas"
+    "Notas",
+    "Imagen (URL)"
   )
+
+  fun sanitizeExcelPlainText(raw: String): String {
+    if (raw.isEmpty()) return ""
+    val rawFirst = raw.firstOrNull()
+    val trimmedFirst = raw.trimStart().firstOrNull()
+    val needsPrefix = rawFirst == '\t' ||
+      rawFirst == '\r' ||
+      (trimmedFirst != null && (
+        trimmedFirst == '=' ||
+          trimmedFirst == '+' ||
+          trimmedFirst == '-' ||
+          trimmedFirst == '@' ||
+          trimmedFirst == '\t' ||
+          trimmedFirst == '\r'
+        ))
+    return if (needsPrefix) "'$raw" else raw
+  }
 
   fun defaultFileName(exportDateIso: String = FinancialEngine.todayISO()): String {
     val cleanDate = exportDateIso.trim().ifBlank { FinancialEngine.todayISO() }
@@ -227,17 +245,18 @@ object WishlistExcelExporter {
         val row = sheet.createRow(nextRowIndex++).apply { heightInPoints = 20f }
 
         val textValues = mapOf(
-          0 to item.title,
-          1 to item.store,
-          2 to item.currency,
-          5 to item.preorderDate,
-          6 to item.releaseDate,
-          7 to statusLabel,
-          8 to item.url,
-          9 to item.notes
+          0 to sanitizeExcelPlainText(item.title),
+          1 to sanitizeExcelPlainText(item.store),
+          2 to sanitizeExcelPlainText(item.currency),
+          5 to sanitizeExcelPlainText(item.preorderDate),
+          6 to sanitizeExcelPlainText(item.releaseDate),
+          7 to sanitizeExcelPlainText(statusLabel),
+          8 to sanitizeExcelPlainText(item.url),
+          9 to sanitizeExcelPlainText(item.notes),
+          10 to sanitizeExcelPlainText(item.imageUrl.orEmpty())
         )
         textValues.forEach { (col, value) ->
-          val cell = row.createCell(col)
+          val cell = row.createCell(col, org.apache.poi.ss.usermodel.CellType.STRING)
           cell.setCellValue(value)
           cell.cellStyle = textStyle
           if (value.length > maxCharWidths[col]) {

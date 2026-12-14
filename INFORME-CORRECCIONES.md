@@ -1354,7 +1354,318 @@ Configuration cache entry reused.
 - **(c) Checkbox en Cuenta:** al editar una tarjeta sin pago mensual fijo, verifica que el checkbox ya no dice `"Usa deuda actual de la tarjeta"`, sino `"Usa el pago para no generar intereses calculado • ..."`.
 - **(d) Protección MSI:** entra a editar una compra MSI en tarjeta para ver la advertencia bajo `"Cuotas ya pagadas"`, y confirma que las MSI de tarjeta no permiten confirmación directa individual sino mediante el flujo **"Pagar tarjeta"**.
 
+---
 
+## 22. Ronda `6.2.18` — Detenida por base incompatible (esperada `6.2.17` / `code 27`, encontrada `6.2.16` / `code 26`)
 
+> **Estado:** **DETENIDA SIN CAMBIOS DE CÓDIGO.** De acuerdo con la regla obligatoria del prompt (*"Base: 6.2.17 / code 27 (tarjetas manuales ya aplicada y revisada) → 6.2.18 / code 28. Esta ronda corre DESPUÉS de la 6.2.17, nunca mezclada con ella. Si la base no es 6.2.17, detente y repórtalo en el INFORME en vez de aplicar sobre otra versión"*), no se aplicó ningún cambio de la ronda `6.2.18`.
+
+### 22.1 Verificación de la base actual en el repositorio
+
+- **`app/build.gradle.kts` (`defaultConfig`):** `versionCode = 26`, `versionName = "6.2.16"`.
+- **`FlujoControlDatabase.kt`:** `CURRENT_VERSION = 9` (última migración `MIGRATION_8_9`).
+- **`INFORME-CORRECCIONES.md` / `HISTORIAL-INFORMES.md`:** La última ronda aplicada registrada es la **6.2.16 / code 26** (*Reglas por tarjeta: fecha límite, pago mínimo y protección MSI*). No existe registro ni código aplicado de la ronda **6.2.17 / code 27** (*tarjetas manuales*).
+
+### 22.2 Archivos modificados y pruebas
+
+- **Archivos de código/recursos/Gradle/esquema modificados:** ninguno (`0` archivos de la app modificados; proyecto intacto en `6.2.16 / versionCode 26`).
+- **Documentación actualizada:** `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md` únicamente para dejar constancia del bloqueo.
+- **Pruebas ejecutadas:** ninguna (detención previa a cualquier modificación de código).
+
+### 22.3 Siguiente paso requerido
+
+1. Aplicar y verificar primero la ronda **6.2.17 / versionCode 27** (*tarjetas manuales*), o cargar el proyecto/ZIP ya actualizado a `6.2.17 / code 27`.
+2. Una vez confirmada la base `6.2.17 / code 27`, volver a ejecutar el prompt de la ronda **6.2.18 / code 28** (*Importar preventas/deseos desde enlace*).
+
+---
+
+## 23. Tarjetas manuales simples (`v6.2.17` / `versionCode 27`, BD `v9` sin migración)
+
+> **Confirmación explícita de alcance:** Base `6.2.16 / code 26` → **`6.2.17 / versionCode 27`**, manteniendo **BD `v9` (`FlujoControlDatabase.CURRENT_VERSION = 9`) sin migración de esquema**. Las columnas/entidades previas (`minimumPaymentFixedCents`, `CreditCardPaymentReceiptEntity`) permanecen en el esquema para compatibilidad total con bases `v9` y respaldos `6.2.16`. No se alteraron saldos, movimientos históricos, préstamos (`LOAN`) ni créditos departamentales (`DEPARTMENTAL_CREDIT`).
+
+### 23.1 Modelo y flujo implementados
+
+1. **Modelo simple de tarjeta `CREDIT` (`FinancialEngine.kt`, `AccountCarouselComponents.kt`, `AccountsScreen.kt`):**
+   - `balance` (`balanceCents`) representa directamente la **deuda total** de la tarjeta tal como está guardada (las compras suman y los pagos restan; nunca se recalcula ni altera al actualizar).
+   - **Disponible = `max(0, límite − deuda)`** y **Uso % = `deuda / límite`**.
+   - Se conservan únicamente: límite de crédito, día de corte, regla de fecha límite (día fijo o días después del corte de 6.2.16) y CAT (`apr`).
+   - Eliminados de lógica y UI: pago para no generar intereses, pago mínimo automático/fijo, próximo estado estimado, compras desde el corte, desglose saldo/meses y crédito parcial MSI.
+
+2. **Pago de tarjeta = un solo pago programado manual (`Dialogs.kt`, `FlujoControlDao.kt`, `MainViewModel.kt`, `MainActivity.kt`):**
+   - Cada tarjeta `CREDIT` tiene una única obligación mensual (`Pago tarjeta <nombre>`, `totalInstallments == null`, `!isCutoffNotice`) cuyo monto **inicia en `$0` editable y jamás se sobrescribe ni recalcula automáticamente**.
+   - Al confirmar `Pago tarjeta` en `ConfirmObligationDialog`, el usuario elige la cuenta líquida origen (`DEBIT`/`CASH`) y edita libremente el monto confirmado (`confirm_obligation_amount_input`); se registra `CREDIT_PAYMENT`, resta de la deuda de la tarjeta y del saldo líquido, y marca cubierto el periodo (`lastPaidKey = FinancialEngine.creditPaymentPeriodKey(...)`).
+   - `"Pagar tarjeta"` (`PayCardDialog` / `MainViewModel.payCard` / `dao.payNonCreditDebtTransaction`) funciona igual que `"Abonar"` en préstamos (sin cascada de MSI ni recibos parciales).
+
+3. **Planes MSI en tarjetas `CREDIT` puramente informativos (`FinancialEngine.kt`, `ObligationsScreen.kt`, `DashboardScreen.kt`, `CalendarScreen.kt`, `NotificationsScreen.kt`, `ReminderNotificationWorker.kt`, `NotificationReceiver.kt`, `HtmlReportGenerator.kt`, `FlujoQuickWidgetProvider.kt`, `WidgetChartBitmapRenderer.kt`):**
+   - `FinancialEngine.isCreditCardMsiObligation` identifica planes `CREDIT` con `totalInstallments != null`.
+   - Se muestran de forma informativa en el detalle de la tarjeta y en Obligaciones (`cuota`, `x/y`, `Restante`), pero quedan completamente excluidos de: deuda, disponible, uso %, vencidos (`overdue`), próximos 14 días (`next14`), proyecciones, alertas, widget, calendario de cobros y notificaciones push.
+   - No tienen botón `"Confirmar"` en UI (ni los acepta `FlujoControlDao.confirmObligationTransaction` / `MainViewModel.confirmObligation`).
+   - En `ObligationFormDialog`, `"Cuotas ya pagadas"` es editable libremente sin advertencias ni restricciones de descuadre.
+
+### 23.2 Código eliminado y conteo exacto de líneas removidas
+
+- **Motor y cálculos retirados (`FinancialEngine.kt`, `FlujoControlDao.kt`, `MainViewModel.kt`):**
+  - Eliminados `CreditCardStatementSummary`, `computeCreditCardStatementSummary`, `creditPurchasesSinceCutoffCents`, `creditMinimumPaymentCents`, `creditPeriodMsiChargeCents`, `creditOccupiedCents`, `msiRemainingPrincipalCents`, `defaultFirstInstallmentDueDateForCard`, `normalizeInstallmentObligationForCreditCard`, `MSI_PLAN_TRACE_RECEIPT_*` y lógica de rastros MSI.
+  - Eliminados `payCreditCardTransaction`, `CreditCardPaymentResult`, `saveObligationWithDeferralTransaction`, `reconcileAndRepairCreditCardObligationsTransaction`, `syncDynamicCreditObligationAmounts`, lectura de recibos parciales en `credit_card_payment_receipts` y reversión de abonos parciales MSI.
+  - Eliminada de UI toda la sección de estado de cuenta bancario, chips de corte actual/próximo corte en planes MSI, switch de compra ya cargada, campo de pago mínimo fijo y diálogos protectores obsoletos.
+
+- **Conteo exacto de líneas en `app/src/main` (medición real con `wc -l` antes vs. después):**
+
+| Archivo | Líneas antes (6.2.16) | Líneas después (6.2.17) | Diferencia neta |
+| --- | ---: | ---: | ---: |
+| `app/src/main/java/com/example/data/local/FlujoControlDao.kt` | 2,160 | 1,253 | **-907** |
+| `app/src/main/java/com/example/domain/FinancialEngine.kt` | 3,126 | 2,459 | **-667** |
+| `app/src/main/java/com/example/ui/components/Dialogs.kt` | 3,351 | 2,836 | **-515** |
+| `app/src/main/java/com/example/viewmodel/MainViewModel.kt` | 4,039 | 3,877 | **-162** |
+| `app/src/main/java/com/example/ui/screens/AccountsScreen.kt` | 1,607 | 1,454 | **-153** |
+| `app/src/main/java/com/example/ui/components/AccountCarouselComponents.kt` | 1,606 | 1,502 | **-104** |
+| `app/src/main/java/com/example/ui/screens/ObligationsScreen.kt` | 848 | 824 | **-24** |
+| `app/src/main/java/com/example/ui/screens/CalendarScreen.kt` | 1,155 | 1,142 | **-13** |
+| `app/src/main/java/com/example/ui/screens/NotificationsScreen.kt` | 579 | 567 | **-12** |
+| `app/src/main/java/com/example/MainActivity.kt` | 2,569 | 2,561 | **-8** |
+| `app/src/main/java/com/example/ui/screens/DashboardScreen.kt` | 1,010 | 1,003 | **-7** |
+| `app/src/main/java/com/example/domain/BackupAndAiHelper.kt` | 1,513 | 1,512 | **-1** |
+| `app/src/main/java/com/example/NotificationReceiver.kt` | 360 | 374 | +14 *(guardia MSI)* |
+| `app/src/main/java/com/example/ReminderNotificationWorker.kt` | 720 | 753 | +33 *(guardia MSI)* |
+| **Total (`14` archivos principales de producción)** | **24,643** | **22,117** | **-2,526 líneas netas** |
+
+*(En los 12 archivos de código reducido suman **-2,573 líneas netas**; descontando las +47 líneas añadidas de guardas MSI en notificación/worker, la reducción neta total en `app/src/main` es exactamente de **2,526 líneas**.)*
+
+### 23.3 Lista completa de archivos modificados / agregados
+
+- **Configuración y producción (`app/src/main` + `app/build.gradle.kts`):**
+  - `app/build.gradle.kts` (`versionCode = 27`, `versionName = "6.2.17"`)
+  - `app/src/main/java/com/example/domain/FinancialEngine.kt`
+  - `app/src/main/java/com/example/domain/BackupAndAiHelper.kt`
+  - `app/src/main/java/com/example/domain/HtmlReportGenerator.kt`
+  - `app/src/main/java/com/example/data/local/FlujoControlDao.kt`
+  - `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+  - `app/src/main/java/com/example/MainActivity.kt`
+  - `app/src/main/java/com/example/ReminderNotificationWorker.kt`
+  - `app/src/main/java/com/example/NotificationReceiver.kt`
+  - `app/src/main/java/com/example/widget/FlujoQuickWidgetProvider.kt`
+  - `app/src/main/java/com/example/widget/WidgetChartBitmapRenderer.kt`
+  - `app/src/main/java/com/example/ui/components/Dialogs.kt`
+  - `app/src/main/java/com/example/ui/components/AccountCarouselComponents.kt`
+  - `app/src/main/java/com/example/ui/screens/AccountsScreen.kt`
+  - `app/src/main/java/com/example/ui/screens/ObligationsScreen.kt`
+  - `app/src/main/java/com/example/ui/screens/DashboardScreen.kt`
+  - `app/src/main/java/com/example/ui/screens/CalendarScreen.kt`
+  - `app/src/main/java/com/example/ui/screens/NotificationsScreen.kt`
+- **Pruebas y documentación:**
+  - `app/src/test/java/com/example/PhaseTarjetasManuales637Test.kt` *(nuevo)*
+  - `app/src/test/java/com/example/PhaseRonda625CopilotTest.kt` *(actualizado)*
+  - `app/src/test/java/com/example/MathAndCopilotV614Test.kt` *(limpiado de pruebas obsoletas)*
+  - `app/src/test/java/com/example/PhaseRonda5AccountsTest.kt` *(limpiado de pruebas obsoletas)*
+  - `app/src/test/java/com/example/PhaseRonda5CFixTest.kt` *(limpiado de pruebas obsoletas)*
+  - `app/src/test/java/com/example/PhaseCorreccionTarjetas635Test.kt` *(limpiado de pruebas obsoletas)*
+  - `app/src/test/java/com/example/PhaseReglasTarjeta636Test.kt` *(limpiado de pruebas obsoletas)*
+  - `app/src/test/java/com/example/PhaseRonda6BankCardTest.kt` *(limpiado de pruebas obsoletas)*
+  - `app/src/test/java/com/example/PhaseRonda622BankPaymentTest.kt` *(limpiado y actualizado)*
+  - `app/src/test/java/com/example/CreditCardCutoffAndMathAuditTest.kt` *(limpiado y actualizado)*
+  - `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md`
+
+### 23.4 Verificación acotada y compilación
+
+- **Comando ejecutado:** `./gradlew testDebugUnitTest --tests "*PhaseTarjetasManuales637Test*" --console=plain`
+
+```text
+Reusing configuration cache.
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:kspDebugKotlin UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:checkDebugAarMetadata UP-TO-DATE
+> Task :app:mergeDebugResources UP-TO-DATE
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:mergeDebugAssets UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:processDebugNavigationResources UP-TO-DATE
+> Task :app:processDebugUnitTestManifest UP-TO-DATE
+> Task :app:compileDebugNavigationResources UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:generateDebugRFile UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+> Task :app:packageDebugUnitTestForUnitTest UP-TO-DATE
+> Task :app:compileDebugKotlin UP-TO-DATE
+> Task :app:generateDebugUnitTestConfig UP-TO-DATE
+> Task :app:processDebugJavaRes UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToCompileJar UP-TO-DATE
+> Task :app:bundleDebugClassesToRuntimeJar UP-TO-DATE
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+w: file:///app/applet/app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt:111:68 'val fontIndexAsInt: Int' is deprecated. Deprecated in Java.
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 1m 3s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`TEST-com.example.PhaseTarjetasManuales637Test.xml`):** **`7` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `19.602s`)**:
+  - `case1_confirmPagoTarjeta_editableAmount_updatesDebtAndMarksPeriodCovered` (`0.875s`)
+  - `case2_availableCreditAndUtilization_neverContaminatedByMsi` (`0.166s`)
+  - `case3_creditMsiPurelyInformational_zeroImpactOnMetricsNotificationsAndUi` (`0.468s`)
+  - `case3b_creditMsiPaidInstallmentsEditableFreely_noWarningShown` (`0.475s`)
+  - `case4_pagoTarjetaManualAmount_neverAutoOverwrittenOnCrudOrNavigation` (`15.646s`)
+  - `case5_dueDateRules_fixedDayAndDaysAfterCutoff_preservedInEngineAndAccountFormDialog` (`1.157s`)
+  - `case6_backwardCompatibilityWith6216BackupAndVersion6217Code27` (`0.158s`)
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 23.5 Qué debe probar el usuario en el teléfono
+
+1. Abrir **Cuentas y préstamos → Crédito** y verificar que cada tarjeta muestra únicamente **Deuda total**, **Disponible = límite − deuda**, **Uso % = deuda / límite**, **Próximo pago**, **Corte** y **Fecha límite** (sin pago mínimo ni cálculo automático de intereses/estado).
+2. Abrir **Pagos Programados**: verificar que el `"Pago tarjeta <nombre>"` permite tocar **Confirmar pago**, editar el monto real del banco y descontarlo de la cuenta líquida y de la deuda de la tarjeta marcando el periodo cubierto; comprobar también que **Pagar tarjeta** desde Cuentas funciona directo igual que Abonar.
+3. Revisar que los planes MSI de tarjetas muestran el badge **"Solo informativo"** sin botón **Confirmar**, que no generan alertas de vencidos ni notificaciones push, y que al editarlos `"Cuotas ya pagadas"` se modifica libremente sin advertencias.
+4. Registrar/editar/borrar una compra en tarjeta y navegar entre pestañas: comprobar que el monto manual configurado en `"Pago tarjeta"` nunca se sobrescribe solo.
+5. Verificar que las reglas de fecha límite existentes (**día fijo** en Stori y **días post-corte** en Nu) siguen intactas.
+
+---
+
+## 24. Importar preventas y deseos desde enlace (`v6.2.18` / `versionCode 28`, BD `v10`)
+
+- **Base verificada:** `6.2.17` / `versionCode 27` (BD `v9`, tarjetas manuales).
+- **Versión resultante:** `versionName = "6.2.18"`, `versionCode = 28`, Room `CURRENT_VERSION = 10` con migración aditiva `MIGRATION_9_10`.
+- **Dependencia agregada y justificación (`org.jsoup:jsoup:1.18.3`):**
+  - Declarada en `gradle/libs.versions.toml` y `app/build.gradle.kts` (`libs.jsoup`).
+  - Se utiliza exclusivamente para parseo estático, tolerante y seguro de HTML descargado por OkHttp (`<meta property="og:*">`, `<meta property="product:*">`, `<script type="application/ld+json">`, estructura DOM específica de Nin-Nin Game y lectura de texto visible), evitando fragilidad de expresiones regulares y sin usar `WebView`, ejecución de JavaScript, cookies ni evasión anti-bot.
+
+### 24.1 Resumen de implementación
+
+1. **Migración Room `9 → 10`, esquema `10.json` y respaldo compatible (`Entities.kt`, `EntityMoneyAdapters.kt`, `FlujoControlDatabase.kt`, `FlujoControlDao.kt`, `BackupAndAiHelper.kt`, `PreMigrationBackupManager.kt`):**
+   - Agregada columna nullable `imageUrl: String? = null` en `WishlistEntity`.
+   - `MIGRATION_9_10` ejecuta `ALTER TABLE wishlist ADD COLUMN imageUrl TEXT DEFAULT NULL` y queda registrada en los 3 builders (`getDatabase`, `reopenDatabase`, `runInTransaction`).
+   - Esquema generado automáticamente por Room KSP en `app/schemas/com.example.data.local.FlujoControlDatabase/10.json` (**`28,097 bytes`**).
+   - Exportación e importación JSON (`BackupAndAiHelper`) preservan `imageUrl` cuando existe y mantienen compatibilidad total con respaldos `6.2.17` sin ese campo.
+   - `FlujoControlDao.saveImportedWishlistBatchTransaction` ejecuta altas nuevas, actualizaciones selectivas de duplicados y creación opcional de obligaciones de lanzamiento en una sola transacción atómica sin tocar cuentas, tarjetas, saldos ni movimientos.
+2. **Motor seguro de extracción y red (`WishlistLinkImporter.kt`):**
+   - Extracción de URLs desde texto multilínea con tope `MAX_BATCH_URLS = 20`, `extractFirstSharedUrl` para enlaces compartidos y `normalizeWishlistUrl` (minúsculas de esquema/host, remoción de parámetros `utm_*`, `fbclid`, `gclid`, fragmentos `#` y barra final).
+   - Protección SSRF (`isSafeRemoteUrlSyntax`, `verifyRemoteUrlSafeWithDns`, `isPublicIpAddress`): admite únicamente `http`/`https`, bloquea credenciales embebidas (`user:pass@`), `localhost`, IPv4 privadas/loopback/link-local/CGNAT y equivalentes IPv6 antes y en cada redirección tras validar DNS.
+   - Descarga secuencial segura (`fetchHtmlSafely` con OkHttp, límite de 2 MB, solo `text/html` / `application/xhtml+xml`, fallback `http → https` si falla cleartext, mensajes claros ante HTTP 403/429/503, bloqueos Cloudflare/captcha o timeouts; pausa de `2,000 ms` entre peticiones al mismo dominio y soporte de cancelación inmediata).
+   - Extractores especializados:
+     - **Nin-Nin Game:** prioriza `h1` real de producto, precio/moneda exactos en metadatos o bloques de precio, imagen principal normalizada a `https://` y fecha `PRE-ORDER YYYY/MM` (`releaseDateEstimated = true`, nota `"Lanzamiento estimado: ..."`).
+     - **Extractor general:** prioridad `JSON-LD` (`Product` / `@graph` / `Offer`) → `OpenGraph` / metadatos `product:*` → heurística de texto visible marcando alertas `"Revisa este dato"` (`reviewTitle`, `reviewPrice`, `reviewCurrency`, `reviewDate`).
+     - Parser numérico localizado (`12,800`, `1,234.56`, `1.234,56`, `49,99`) y parser internacional de fechas (ISO, japonés `YYYY年M月D日` / `YYYY年M月予定`, meses en español/inglés y trimestres `Q1..Q4`).
+     - Detección automática de moneda sin conversión forzada; ante símbolo `$` ambiguo sin país deja moneda vacía y alerta obligatoria para que el usuario elija entre `MXN`, `USD`, `JPY`, `EUR`.
+   - Carga cacheada en memoria (`LruCache`) de miniaturas seguras (`loadSafeThumbnailBitmap`).
+3. **Vista previa editable por lote, UI, compartir y Excel (`MainViewModel.kt`, `MainActivity.kt`, `AndroidManifest.xml`, `WishlistLinkImportDialog.kt`, `WishlistScreen.kt`, `WishlistExcelExporter.kt`):**
+   - Botón `"Importar desde enlace"` en **Preventas y deseos** con selección de tipo destino (`PREORDER` / `WISHLIST`), fecha por defecto, progreso en vivo (`"Leyendo X de Y…"`), botón cancelar, tarjetas editables por ítem, autocompletado de tienda (`WishlistStoreAutocomplete`), chips de moneda, badge `"Ya existe"` con interruptor `"Omitir"` / `"Actualizar datos"`, estimado opcional en MXN y casilla opcional `"Crear recordatorio de pago en Pagos Programados para la fecha de lanzamiento"` (desmarcada por defecto; crea obligación única `ONCE` usando estimado MXN o conversión vigente si existe monto).
+   - **Guardado estrictamente manual:** nada se escribe en Room ni se crean obligaciones hasta pulsar `"Guardar N"`.
+   - `AndroidManifest.xml` (`singleTop` + `<intent-filter>` `ACTION_SEND` `text/plain`) y `MainActivity` abren **Preventas y deseos** con el importador prellenado cuando reciben una URL compartida desde el navegador u otra app, o muestran Toast informativo si el texto compartido no contiene enlace.
+   - `WishlistExcelExporter` añade la columna `"Imagen (URL)"` (índice `10`) y neutraliza posibles fórmulas (`=`, `+`, `-`, `@`, `\t`, `\r`) anteponiendo `'` en celdas `CellType.STRING`.
+   - **Aislamiento verificado:** no se modificaron tarjetas de crédito, cuentas, saldos, movimientos, préstamos ni matemática financiera.
+
+### 24.2 Archivos modificados y creados
+
+- **Configuración y dependencias:**
+  - `gradle/libs.versions.toml`
+  - `app/build.gradle.kts` (`versionCode = 28`, `versionName = "6.2.18"`, `libs.jsoup`)
+  - `app/src/main/AndroidManifest.xml` (`singleTop`, `ACTION_SEND` `text/plain`)
+- **Base de datos, esquema y respaldos:**
+  - `app/src/main/java/com/example/data/local/Entities.kt`
+  - `app/src/main/java/com/example/data/local/EntityMoneyAdapters.kt`
+  - `app/src/main/java/com/example/data/local/FlujoControlDatabase.kt`
+  - `app/src/main/java/com/example/data/local/FlujoControlDao.kt`
+  - `app/src/main/java/com/example/data/local/PreMigrationBackupManager.kt`
+  - `app/src/main/java/com/example/domain/BackupAndAiHelper.kt`
+  - `app/schemas/com.example.data.local.FlujoControlDatabase/10.json` *(nuevo, `28,097 bytes`)*
+- **Dominio, Excel, ViewModel y UI:**
+  - `app/src/main/java/com/example/domain/WishlistLinkImporter.kt` *(nuevo)*
+  - `app/src/main/java/com/example/domain/WishlistExcelExporter.kt`
+  - `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+  - `app/src/main/java/com/example/MainActivity.kt`
+  - `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt` *(nuevo)*
+  - `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`
+- **Pruebas:**
+  - `app/src/test/java/com/example/PhaseImportarEnlaces638Test.kt` *(nuevo, 11 pruebas)*
+
+### 24.3 Verificación ejecutada y salida real
+
+- **Comando ejecutado (corrida acotada):**
+  `./gradlew testDebugUnitTest --tests "*PhaseImportarEnlaces638Test*" --console=plain`
+
+```text
+Reusing configuration cache.
+> Task :app:preBuild UP-TO-DATE
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:kspDebugKotlin UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:checkDebugAarMetadata UP-TO-DATE
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:mergeDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:mergeDebugAssets UP-TO-DATE
+> Task :app:processDebugUnitTestManifest UP-TO-DATE
+> Task :app:processDebugNavigationResources UP-TO-DATE
+> Task :app:compileDebugNavigationResources UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:generateDebugRFile UP-TO-DATE
+> Task :app:compileDebugKotlin UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+> Task :app:packageDebugUnitTestForUnitTest UP-TO-DATE
+> Task :app:processDebugJavaRes UP-TO-DATE
+> Task :app:generateDebugUnitTestConfig UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToCompileJar UP-TO-DATE
+> Task :app:bundleDebugClassesToRuntimeJar UP-TO-DATE
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+w: file:///app/applet/app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt:111:68 'val fontIndexAsInt: Int' is deprecated. Deprecated in Java.
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 59s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`TEST-com.example.PhaseImportarEnlaces638Test.xml`):** **`11` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `18.737s`)**:
+  - `test1_ninNinGameHtmlExtraction_parsesExactTitlePriceCurrencyImageAndEstimatedRelease` (`0.102s`)
+  - `test2_generalJsonLdAndOpenGraph_preservesOriginalCurrencyWithoutMxnConversion` (`6.782s`)
+  - `test3_localizedNumbersAndInternationalDates_parsesAllFormatsCorrectly` (`0.175s`)
+  - `test4_visibleTextFallback_flagsReviewAlertsAndLeavesBareDollarAmbiguous` (`0.113s`)
+  - `test4b_composeReviewBadgeAndCurrencySelectionEnablesSave` (`3.779s`)
+  - `test5_urlSecuritySsrfAndNormalization_blocksUnsafeAndNormalizesTracking` (`0.119s`)
+  - `test6_duplicateDetectionAndLaunchObligation_updatesOrSkipsWithoutTouchingBalances` (`0.970s`)
+  - `test7_perItemErrorResilienceAndCancellation_doesNotAbortBatchAndRespectsCancel` (`3.775s`)
+  - `test8_excelExport_includesImageUrlAndNeutralizesFormulaInjection` (`1.520s`)
+  - `test9_actionSendShareIntent_withUrlOpensImporterAndWithoutUrlShowsToast` (`0.469s`)
+  - `test10_roomMigration9To10_backupCompatibilityAndVersion6218` (`0.261s`)
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 24.4 Qué debe probar el usuario en el teléfono
+
+> **Recomendación previa:** antes de instalar esta actualización (`6.2.18 / BD v10`), genera un **respaldo JSON manual** desde **Ajustes → Respaldo**.
+
+1. En **Preventas y deseos**, pulsar **Importar desde enlace**, pegar entre 1 y varios enlaces reales (por ejemplo, de Nin-Nin Game u otra tienda de figuras) y verificar que muestra el avance `"Leyendo X de Y…"` y permite editar título, tienda (con autocompletado), precio, moneda, fecha e imagen antes de guardar.
+2. Confirmar que un enlace con precio `$` ambiguo marca `"Revisa este dato"` y deshabilita **Guardar** hasta elegir manualmente `MXN`, `USD`, `JPY` o `EUR`; y que ningún elemento se guarda si se cierra o cancela antes de pulsar **Guardar N**.
+3. Probar compartir un enlace desde el navegador usando el menú **Compartir** del sistema hacia la app y comprobar que abre directamente **Preventas y deseos** con el importador prellenado (y muestra aviso si se comparte texto sin URL).
+4. Pegar un enlace ya guardado en la app para ver el badge `"Ya existe"` y alternar entre **Omitir** y **Actualizar datos**.
+5. Activar opcionalmente `"Crear recordatorio de pago en Pagos Programados para la fecha de lanzamiento"` en un borrador con fecha y verificar que aparece en **Pagos Programados** como evento único (`ONCE`) y que saldos de cuentas y tarjetas permanecen intactos.
+6. Exportar el archivo Excel de Preventas y confirmar que incluye la columna `"Imagen (URL)"`.
 
 

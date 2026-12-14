@@ -284,7 +284,8 @@ fun WishlistEntity(
   url: String = "",
   notes: String = "",
   status: String = "PENDING",
-  finalPaidAmountMxn: Double? = null
+  finalPaidAmountMxn: Double? = null,
+  imageUrl: String? = null
 ): WishlistEntity = WishlistEntity(
   id = id,
   type = type,
@@ -297,7 +298,8 @@ fun WishlistEntity(
   url = url,
   notes = notes,
   status = status,
-  finalPaidAmountMxnCents = finalPaidAmountMxn?.toCents()
+  finalPaidAmountMxnCents = finalPaidAmountMxn?.toCents(),
+  imageUrl = imageUrl
 )
 
 fun WishlistEntity.copy(
@@ -312,7 +314,8 @@ fun WishlistEntity.copy(
   url: String = this.url,
   notes: String = this.notes,
   status: String = this.status,
-  finalPaidAmountMxnCents: Cents? = this.finalPaidAmountMxnCents
+  finalPaidAmountMxnCents: Cents? = this.finalPaidAmountMxnCents,
+  imageUrl: String? = this.imageUrl
 ): WishlistEntity = WishlistEntity(
   id = id,
   type = type,
@@ -325,5 +328,6 @@ fun WishlistEntity.copy(
   url = url,
   notes = notes,
   status = status,
-  finalPaidAmountMxnCents = finalPaidAmountMxnCents
+  finalPaidAmountMxnCents = finalPaidAmountMxnCents,
+  imageUrl = imageUrl
 )

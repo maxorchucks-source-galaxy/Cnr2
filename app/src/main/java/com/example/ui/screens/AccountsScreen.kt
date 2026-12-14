@@ -73,7 +73,6 @@ import com.example.data.local.AccountCategoryEntity
 import com.example.data.local.AccountEntity
 import com.example.data.local.MovementEntity
 import com.example.data.local.ObligationEntity
-import com.example.domain.CreditCardStatementSummary
 import com.example.domain.FinancialEngine
 import com.example.ui.components.AccountMovementHistorySection
 import com.example.ui.components.AccountSectionHeader
@@ -374,14 +373,7 @@ fun AccountsScreen(
         // 1. Pestaña: Crédito (CREDIT)
         1 -> {
           item(key = "tab_credit") {
-            val sectionTotalCents = creditAccounts.sumOf { acc ->
-              state.metrics.creditCardStatements[acc.id]?.totalDebtCents
-                ?: FinancialEngine.computeCreditCardStatementSummary(
-                  account = acc,
-                  movements = state.movements,
-                  obligations = state.obligations
-                ).totalDebtCents
-            }
+            val sectionTotalCents = creditAccounts.sumOf { max(0L, it.balanceCents) }
             if (creditAccounts.isEmpty()) {
               AccountTabEmptyState(
                 sectionKey = "credit",
@@ -390,7 +382,7 @@ fun AccountsScreen(
                 accentColor = RoseAccent,
                 icon = Icons.Default.CreditCard,
                 emptyTitle = "Sin tarjetas de crédito registradas",
-                emptySubtitle = "Registra tus tarjetas bancarias con límite, día de corte y compras a MSI para ver tu uso real de línea.",
+                emptySubtitle = "Registra tus tarjetas bancarias con límite, día de corte y fecha límite de pago.",
                 onNewAccount = onNewAccount
               )
             } else {
@@ -413,11 +405,10 @@ fun AccountsScreen(
                   onDeleteAccount = onDeleteAccount,
                   onConfirmObligation = onConfirmObligation
                 ) { acc ->
+                  val linkedObs = state.obligations.filter { it.linkedAccountId == acc.id && !it.done }
                   CreditCardVisual(
                     account = acc,
-                    allObligations = state.obligations,
-                    allMovements = state.movements,
-                    statementSummary = state.metrics.creditCardStatements[acc.id]
+                    linkedObligations = linkedObs
                   )
                 }
               }
@@ -428,9 +419,7 @@ fun AccountsScreen(
         // 2. Pestaña: Departamental (DEPARTMENTAL_CREDIT, CREDIT_DEPT)
         2 -> {
           item(key = "tab_departmental") {
-            val sectionTotalCents = departmentalAccounts.sumOf {
-              FinancialEngine.creditOccupiedCents(it, state.obligations)
-            }
+            val sectionTotalCents = departmentalAccounts.sumOf { max(0L, it.balanceCents) }
             if (departmentalAccounts.isEmpty()) {
               AccountTabEmptyState(
                 sectionKey = "departmental",
@@ -476,9 +465,7 @@ fun AccountsScreen(
         // 3. Pestaña: Préstamos (LOAN)
         3 -> {
           item(key = "tab_loans") {
-            val sectionTotalCents = loanAccounts.sumOf {
-              FinancialEngine.creditOccupiedCents(it, state.obligations)
-            }
+            val sectionTotalCents = loanAccounts.sumOf { max(0L, it.balanceCents) }
             if (loanAccounts.isEmpty()) {
               AccountTabEmptyState(
                 sectionKey = "loans",
@@ -563,9 +550,6 @@ fun AccountsScreen(
             items(m.cancelledAccounts, key = { it.id }) { acc ->
               AccountCardItem(
                 account = acc,
-                allObligations = state.obligations,
-                allMovements = state.movements,
-                precomputedStatement = state.metrics.creditCardStatements[acc.id],
                 categories = state.accountCategories.filter { it.accountId == acc.id },
                 linkedObligations = state.obligations.filter { it.linkedAccountId == acc.id && !it.done },
                 onEdit = { onEditAccount(acc) },
@@ -757,9 +741,6 @@ private fun AccountCarouselSection(
     // Panel de detalle debajo del carrusel para la cuenta actualmente seleccionada
     SelectedAccountDetailPanel(
       account = selectedAccount,
-      allObligations = state.obligations,
-      allMovements = state.movements,
-      precomputedStatement = state.metrics.creditCardStatements[selectedAccount.id],
       categories = state.accountCategories.filter { it.accountId == selectedAccount.id },
       linkedObligations = state.obligations.filter { it.linkedAccountId == selectedAccount.id && !it.done },
       movementsRevisionKey = movementsRevisionKey,
@@ -778,9 +759,6 @@ private fun AccountCarouselSection(
 @Composable
 private fun SelectedAccountDetailPanel(
   account: AccountEntity,
-  allObligations: List<ObligationEntity>,
-  allMovements: List<MovementEntity> = emptyList(),
-  precomputedStatement: CreditCardStatementSummary? = null,
   categories: List<AccountCategoryEntity>,
   linkedObligations: List<ObligationEntity>,
   movementsRevisionKey: Int,
@@ -796,23 +774,6 @@ private fun SelectedAccountDetailPanel(
   val isCancelled = account.status == "CANCELLED"
   val headerColor = if (isCancelled) Color.Gray else brandColor
   val readableBrandColor = FinancialEngine.readableAccentColor(headerColor, false)
-  val resolvedCreditStatement = if (account.type == "CREDIT") {
-    precomputedStatement ?: run {
-      val accountMovements = remember(account.id, allMovements) {
-        allMovements.filter { it.accountId == account.id }
-      }
-      val accountObligations = remember(account.id, allObligations) {
-        allObligations.filter { it.linkedAccountId == account.id }
-      }
-      remember(account, accountMovements, accountObligations) {
-        FinancialEngine.computeCreditCardStatementSummary(
-          account = account,
-          movements = accountMovements,
-          obligations = accountObligations
-        )
-      }
-    }
-  } else null
 
   FlujoAmoledCard(
     modifier = Modifier
@@ -829,8 +790,6 @@ private fun SelectedAccountDetailPanel(
       // Acciones existentes preservadas (todas con área táctil accesible)
       AccountActionsBar(
         account = account,
-        allObligations = allObligations,
-        precomputedStatement = resolvedCreditStatement,
         isCancelled = isCancelled,
         onPayDebt = onPayDebt,
         onAdjustBalance = onAdjustBalance,
@@ -843,9 +802,6 @@ private fun SelectedAccountDetailPanel(
       if (linkedObligations.isNotEmpty()) {
         LinkedObligationsBreakdownBox(
           account = account,
-          allObligations = allObligations,
-          allMovements = allMovements,
-          precomputedStatement = resolvedCreditStatement,
           linkedObligations = linkedObligations,
           brandColor = brandColor,
           readableBrandColor = readableBrandColor,
@@ -872,8 +828,6 @@ private fun SelectedAccountDetailPanel(
 @Composable
 private fun AccountActionsBar(
   account: AccountEntity,
-  allObligations: List<ObligationEntity> = emptyList(),
-  precomputedStatement: CreditCardStatementSummary? = null,
   isCancelled: Boolean,
   onPayDebt: () -> Unit,
   onAdjustBalance: () -> Unit,
@@ -882,24 +836,7 @@ private fun AccountActionsBar(
   onDelete: () -> Unit
 ) {
   val isCreditCard = account.type == "CREDIT"
-  val resolvedStatement = if (isCreditCard) {
-    precomputedStatement ?: run {
-      val accountObligations = remember(account.id, allObligations) {
-        allObligations.filter { it.linkedAccountId == account.id }
-      }
-      remember(account, accountObligations) {
-        FinancialEngine.computeCreditCardStatementSummary(
-          account = account,
-          movements = emptyList(),
-          obligations = accountObligations
-        )
-      }
-    }
-  } else null
-  val totalCreditDebtCents = resolvedStatement?.totalDebtCents ?: account.balanceCents
-  val showPayAction = !isCancelled && account.isDebtType && (
-    if (isCreditCard) totalCreditDebtCents > 0L else account.balance > 0.0
-  )
+  val showPayAction = !isCancelled && account.isDebtType && account.balanceCents > 0L
 
   Row(
     modifier = Modifier.fillMaxWidth(),
@@ -977,78 +914,38 @@ private fun AccountActionsBar(
 @Composable
 private fun LinkedObligationsBreakdownBox(
   account: AccountEntity,
-  allObligations: List<ObligationEntity>,
-  allMovements: List<MovementEntity> = emptyList(),
-  precomputedStatement: CreditCardStatementSummary? = null,
   linkedObligations: List<ObligationEntity>,
   brandColor: Color,
   readableBrandColor: Color,
   onConfirmObligation: (ObligationEntity) -> Unit
 ) {
-  val creditStatement = if (account.type == "CREDIT") {
-    precomputedStatement ?: run {
-      val accountMovements = remember(account.id, allMovements) {
-        allMovements.filter { it.accountId == account.id }
-      }
-      val accountObligations = remember(account.id, allObligations) {
-        allObligations.filter { it.linkedAccountId == account.id }
-      }
-      remember(account, accountMovements, accountObligations) {
-        FinancialEngine.computeCreditCardStatementSummary(
-          account = account,
-          movements = accountMovements,
-          obligations = accountObligations
-        )
-      }
+  val monthlyCommittedCharges = linkedObligations
+    .filter { ob ->
+      ob.type != "INCOME" &&
+        !ob.isCutoffNotice &&
+        !(account.type == "CREDIT" && ob.totalInstallments != null)
     }
-  } else null
-  val monthlyCommittedCharges = if (account.type == "CREDIT") {
-    0.0
-  } else {
-    linkedObligations
-      .filter { it.type != "INCOME" && !it.isCutoffNotice }
-      .sumOf { FinancialEngine.monthlyWeightedAmount(it) }
-  }
+    .sumOf { FinancialEngine.monthlyWeightedAmount(it) }
   val monthlyCommittedIncomes = linkedObligations
     .filter { it.type == "INCOME" && !it.isCutoffNotice }
     .sumOf { FinancialEngine.monthlyWeightedAmount(it) }
 
-  // Ronda 5A / Bloque 3.2: para CREDIT usa la fuente única `creditStatement`
-  val totalRemainingMsi = if (account.type == "CREDIT" && creditStatement != null) {
-    creditStatement.msiRemainingPrincipal
-  } else {
-    linkedObligations
-      .filter { !it.isCutoffNotice && (it.totalInstallments ?: 0) > 0 }
-      .sumOf { ob ->
-        if (account.isDebtType && account.balance > 0.0) {
-          FinancialEngine.remainingInstallments(
-            totalOriginal = account.totalOriginal ?: account.balance,
-            currentBalance = account.balance,
-            monthlyPayment = ob.amount
-          ).remainingBalance
-        } else {
-          max(0, (ob.totalInstallments ?: 0) - max(0, ob.paidInstallments ?: 0)) * ob.amount
-        }
+  val totalRemainingMsi = linkedObligations
+    .filter { !it.isCutoffNotice && (it.totalInstallments ?: 0) > 0 }
+    .sumOf { ob ->
+      if (account.type != "CREDIT" && account.isDebtType && account.balance > 0.0) {
+        FinancialEngine.remainingInstallments(
+          totalOriginal = account.totalOriginal ?: account.balance,
+          currentBalance = account.balance,
+          monthlyPayment = ob.amount
+        ).remainingBalance
+      } else {
+        max(0, (ob.totalInstallments ?: 0) - max(0, ob.paidInstallments ?: 0)) * ob.amount
       }
-  }
-
-  val periodChargeLabel: String
-  val periodChargeAmount: Double
-  if (account.type == "CREDIT" && creditStatement != null) {
-    if (creditStatement.msiPeriodChargeCents > 0L) {
-      periodChargeLabel = "Meses este corte"
-      periodChargeAmount = creditStatement.msiPeriodCharge
-    } else if (creditStatement.nextCycleMsiChargeCents > 0L) {
-      periodChargeLabel = "Meses próx. corte"
-      periodChargeAmount = creditStatement.nextCycleMsiCharge
-    } else {
-      periodChargeLabel = "Meses este corte"
-      periodChargeAmount = 0.0
     }
-  } else {
-    periodChargeLabel = "Pagos mensuales prog."
-    periodChargeAmount = monthlyCommittedCharges
-  }
+
+  val periodChargeLabel = if (account.type == "CREDIT") "Pago mensual prog." else "Pagos mensuales prog."
+  val periodChargeAmount = monthlyCommittedCharges
 
   Surface(
     shape = RoundedCornerShape(12.dp),
@@ -1134,11 +1031,12 @@ private fun LinkedObligationsBreakdownBox(
         if (idx > 0) {
           HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
         }
+        val isCreditMsi = account.type == "CREDIT" && ob.totalInstallments != null
+        val isZeroManualCard = account.type == "CREDIT" && !isCreditMsi && !ob.isCutoffNotice && ob.amountCents <= 0L
         val isPaid = FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = account)
         val nextDue = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = account)
         val daysLeft = FinancialEngine.daysUntil(nextDue)
-        val isCreditMsi = account.type == "CREDIT" && ob.totalInstallments != null
-        val isOverdue = !isPaid && !ob.isCutoffNotice && !isCreditMsi && daysLeft < 0
+        val isOverdue = !isPaid && !ob.isCutoffNotice && !isCreditMsi && !isZeroManualCard && daysLeft < 0
         val totalInst = ob.totalInstallments ?: 0
         val paidInst = max(0, ob.paidInstallments ?: 0)
 
@@ -1162,10 +1060,9 @@ private fun LinkedObligationsBreakdownBox(
                   shape = RoundedCornerShape(4.dp),
                   color = when {
                     ob.isCutoffNotice -> AmberAccent.copy(alpha = 0.16f)
+                    isCreditMsi -> BluePrimaryDark.copy(alpha = 0.14f)
                     isPaid -> EmeraldAccent.copy(alpha = 0.16f)
                     isOverdue -> RoseAccent.copy(alpha = 0.16f)
-                    account.type == "CREDIT" && totalInst > 0 -> BluePrimaryDark.copy(alpha = 0.14f)
-                    account.type == "CREDIT" -> AmberAccent.copy(alpha = 0.16f)
                     else -> AmberAccent.copy(alpha = 0.16f)
                   }
                 ) {
@@ -1174,7 +1071,7 @@ private fun LinkedObligationsBreakdownBox(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                   ) {
-                    if (!ob.isCutoffNotice && isPaid) {
+                    if (!ob.isCutoffNotice && !isCreditMsi && isPaid) {
                       Icon(
                         Icons.Default.CheckCircle,
                         contentDescription = null,
@@ -1185,10 +1082,10 @@ private fun LinkedObligationsBreakdownBox(
                     Text(
                       text = when {
                         ob.isCutoffNotice -> "Informativo"
+                        isCreditMsi -> "MSI informativo"
                         isPaid -> "Cubierto"
                         isOverdue -> "Atrasado"
-                        account.type == "CREDIT" && totalInst > 0 -> "MSI informativo"
-                        account.type == "CREDIT" -> "Recordatorio"
+                        isZeroManualCard -> "Monto manual"
                         else -> "Pendiente"
                       },
                       fontSize = 11.sp,
@@ -1196,9 +1093,9 @@ private fun LinkedObligationsBreakdownBox(
                       maxLines = 1,
                       softWrap = false,
                       color = when {
-                        !ob.isCutoffNotice && isPaid -> EmeraldAccent
+                        !ob.isCutoffNotice && !isCreditMsi && isPaid -> EmeraldAccent
                         isOverdue -> RoseAccent
-                        account.type == "CREDIT" && totalInst > 0 -> BluePrimaryDark
+                        isCreditMsi -> BluePrimaryDark
                         else -> AmberAccent
                       }
                     )
@@ -1221,10 +1118,10 @@ private fun LinkedObligationsBreakdownBox(
               } else ""
               val shortDue = FinancialEngine.formatShortDayMonth(nextDue).ifBlank { nextDue }
               Text(
-                text = if (isOverdue) {
-                  "${FinancialEngine.frequencyLabel(ob.frequency)} • Vencido el $shortDue ($nextDue)$msiInfo"
-                } else {
-                  "${FinancialEngine.frequencyLabel(ob.frequency)} • Próx: $nextDue$msiInfo"
+                text = when {
+                  isCreditMsi -> "Solo informativo${msiInfo.ifBlank { "" }}"
+                  isOverdue -> "${FinancialEngine.frequencyLabel(ob.frequency)} • Vencido el $shortDue ($nextDue)$msiInfo"
+                  else -> "${FinancialEngine.frequencyLabel(ob.frequency)} • Próx: $nextDue$msiInfo"
                 },
                 fontSize = 11.sp,
                 fontWeight = if (isOverdue) FontWeight.SemiBold else FontWeight.Normal,
@@ -1243,9 +1140,7 @@ private fun LinkedObligationsBreakdownBox(
                   color = if (ob.type == "INCOME") EmeraldAccent else MaterialTheme.colorScheme.onSurface
                 )
               }
-              // Ronda 6 / 6.2.3: En CREDIT no existe confirmar por obligación. En LOAN / DEPARTMENTAL_CREDIT
-              // solo se muestra botón "Confirmar" explícito mientras esté pendiente (!isPaid).
-              if (!isPaid && !ob.isCutoffNotice && account.type != "CREDIT") {
+              if (!isPaid && !ob.isCutoffNotice && !isCreditMsi) {
                 OutlinedButton(
                   onClick = { onConfirmObligation(ob) },
                   contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
@@ -1315,17 +1210,10 @@ private fun AccountCategoriesPreviewRow(
   }
 }
 
-/**
- * Conservado para cuentas canceladas/archivadas y compatibilidad con otros usos,
- * ahora alineado a `creditOccupiedCents`, `creditAvailableCents` y desglose "Saldo $X + MSI $Y".
- */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AccountCardItem(
   account: AccountEntity,
-  allObligations: List<ObligationEntity> = emptyList(),
-  allMovements: List<MovementEntity> = emptyList(),
-  precomputedStatement: CreditCardStatementSummary? = null,
   categories: List<AccountCategoryEntity>,
   linkedObligations: List<ObligationEntity>,
   onEdit: () -> Unit,
@@ -1341,28 +1229,7 @@ internal fun AccountCardItem(
   val onHeaderColor = FinancialEngine.contentColorForBackground(headerColor)
   val readableBrandColor = FinancialEngine.readableAccentColor(headerColor, false)
   val cleanBankName = account.bankName.trim()
-
-  val sourceObligations = if (allObligations.isNotEmpty()) allObligations else linkedObligations
-  val creditStatement = if (account.type == "CREDIT") {
-    precomputedStatement ?: run {
-      val accountMovements = remember(account.id, allMovements) {
-        allMovements.filter { it.accountId == account.id }
-      }
-      val accountObligations = remember(account.id, sourceObligations) {
-        sourceObligations.filter { it.linkedAccountId == account.id }
-      }
-      remember(account, accountMovements, accountObligations) {
-        FinancialEngine.computeCreditCardStatementSummary(
-          account = account,
-          movements = accountMovements,
-          obligations = accountObligations
-        )
-      }
-    }
-  } else null
-  val occupiedCents = creditStatement?.totalDebtCents ?: account.balanceCents
-  val msiCents = creditStatement?.msiRemainingPrincipalCents ?: 0L
-  val displayedAmountPesos = if (account.type == "CREDIT") occupiedCents / 100.0 else account.balance
+  val displayedAmountPesos = if (account.isDebtType) max(0.0, account.balance) else account.balance
 
   FlujoAmoledCard(
     cornerRadius = 18.dp,
@@ -1476,10 +1343,11 @@ internal fun AccountCardItem(
         modifier = Modifier.padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
       ) {
-        if (account.type == "CREDIT" && creditStatement != null && creditStatement.creditLimitCents > 0L) {
-          val limit = creditStatement.creditLimitCents / 100.0
-          val usedPct = creditStatement.displayUtilizationPct
-          val avail = creditStatement.availableCredit
+        if (account.type == "CREDIT" && (account.creditLimit ?: 0.0) > 0.0) {
+          val limit = account.creditLimit ?: 0.0
+          val debt = max(0.0, account.balance)
+          val usedPct = min(100.0, (debt / limit) * 100.0)
+          val avail = max(0.0, limit - debt)
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -1498,22 +1366,6 @@ internal fun AccountCardItem(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
               )
             }
-            if (msiCents > 0L) {
-              Text(
-                text = "Saldo ${FinancialEngine.money(creditStatement.revolvingTotal)} + Meses ${FinancialEngine.money(creditStatement.msiRemainingPrincipal)}",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-              )
-            }
-            Text(
-              text = if (creditStatement.paymentNoInterestCents > 0L) {
-                "Pago s/int: ${FinancialEngine.money(creditStatement.paymentNoInterest)} • Próx. corte: ${FinancialEngine.money(creditStatement.nextStatementEstimate)}"
-              } else {
-                "Corte al corriente ($0.00) • Próx. estado de cuenta: ${FinancialEngine.money(creditStatement.nextStatementEstimate)}"
-              },
-              fontSize = 11.sp,
-              color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
             FlujoProgressBar(
               progress = (usedPct / 100.0).toFloat(),
               color = when {
@@ -1574,9 +1426,6 @@ internal fun AccountCardItem(
         if (linkedObligations.isNotEmpty()) {
           LinkedObligationsBreakdownBox(
             account = account,
-            allObligations = sourceObligations,
-            allMovements = allMovements,
-            precomputedStatement = creditStatement,
             linkedObligations = linkedObligations,
             brandColor = brandColor,
             readableBrandColor = readableBrandColor,
@@ -1592,8 +1441,6 @@ internal fun AccountCardItem(
 
         AccountActionsBar(
           account = account,
-          allObligations = sourceObligations,
-          precomputedStatement = creditStatement,
           isCancelled = isCancelled,
           onPayDebt = onPayDebt,
           onAdjustBalance = onAdjustBalance,

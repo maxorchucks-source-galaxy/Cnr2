@@ -464,7 +464,9 @@ private fun NotificationDetailDialog(
   onPayDebtAccount: (AccountEntity) -> Unit
 ) {
   val isCutoff = log.kind == "CUTOFF" || linkedObligation?.isCutoffNotice == true
+  val isCreditMsi = linkedObligation != null && FinancialEngine.isCreditCardMsiObligation(linkedObligation, linkedAccount)
   val isPendingPayment = !isCutoff &&
+    !isCreditMsi &&
     linkedObligation != null &&
     !linkedObligation.done &&
     !FinancialEngine.isObligationPaidThisPeriod(linkedObligation, linkedAccount = linkedAccount)
@@ -531,30 +533,16 @@ private fun NotificationDetailDialog(
     },
     confirmButton = {
       if (isPendingPayment && linkedObligation != null) {
-        if (linkedAccount?.type == "CREDIT") {
-          Button(
-            onClick = { onPayDebtAccount(linkedAccount) },
-            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
-            modifier = Modifier
-              .height(48.dp)
-              .testTag("notif_pay_card_${linkedObligation.id}")
-          ) {
-            Icon(Icons.Default.CreditCard, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Pagar tarjeta", fontWeight = FontWeight.Bold)
-          }
-        } else {
-          Button(
-            onClick = { onConfirmObligation(linkedObligation) },
-            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
-            modifier = Modifier
-              .height(48.dp)
-              .testTag("notif_confirm_obligation_${linkedObligation.id}")
-          ) {
-            Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Confirmar pago", fontWeight = FontWeight.Bold)
-          }
+        Button(
+          onClick = { onConfirmObligation(linkedObligation) },
+          colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
+          modifier = Modifier
+            .height(48.dp)
+            .testTag("notif_confirm_obligation_${linkedObligation.id}")
+        ) {
+          Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Confirmar pago", fontWeight = FontWeight.Bold)
         }
       } else {
         TextButton(

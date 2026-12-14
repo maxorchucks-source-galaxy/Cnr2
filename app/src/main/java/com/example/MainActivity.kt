@@ -823,6 +823,16 @@ class MainActivity : FragmentActivity() {
           }
           currentIntent.removeExtra(ReminderNotificationWorker.EXTRA_OPEN_SCREEN)
         }
+        if (currentIntent.action == Intent.ACTION_SEND &&
+          (currentIntent.type == null || currentIntent.type?.startsWith("text/", ignoreCase = true) == true)
+        ) {
+          lastSharedIntentForTests = Intent(currentIntent)
+          val sharedText = currentIntent.getStringExtra(Intent.EXTRA_TEXT)
+            ?: currentIntent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+          currentIntent.action = null
+          currentIntent.removeExtra(Intent.EXTRA_TEXT)
+          vm.openWishlistLinkImporterFromSharedText(sharedText)
+        }
         incomingIntentFlow.value = null
       }
 
@@ -848,12 +858,13 @@ class MainActivity : FragmentActivity() {
       }
 
       // Fase 3 (Sección 5.2.3): Sincronización en hilo de fondo (Dispatchers.IO) con diff incremental por obligación
-      LaunchedEffect(state.obligations, state.requireBatteryNotLowForNotifications) {
+      LaunchedEffect(state.obligations, state.accounts, state.requireBatteryNotLowForNotifications) {
         withContext(Dispatchers.IO) {
           NotificationReceiver.syncAllObligationAlarms(
             context = this@MainActivity,
             obligations = state.obligations,
-            requiresBatteryNotLow = state.requireBatteryNotLowForNotifications
+            requiresBatteryNotLow = state.requireBatteryNotLowForNotifications,
+            accounts = state.accounts
           )
         }
       }
@@ -933,7 +944,8 @@ class MainActivity : FragmentActivity() {
                     context = this@MainActivity,
                     obligations = obligations,
                     requiresBatteryNotLow = state.requireBatteryNotLowForNotifications,
-                    forceAll = true
+                    forceAll = true,
+                    accounts = state.accounts
                   )
                   withContext(Dispatchers.Main) {
                     Toast.makeText(
@@ -1970,21 +1982,35 @@ fun FlujoControlNativeApp(
             onCreateEmergencyFund = { vm.createEmergencyGoal(it) }
           )
 
-          AppScreen.WISHLIST -> WishlistScreen(
-            state = state,
-            onRefreshRates = { vm.refreshExchangeRates(silent = false) },
-            onOpenCurrencyHistory = { vm.navigateTo(AppScreen.CURRENCY_HISTORY) },
-            onConvertToMxn = { amt, curr -> vm.convertToMxn(amt, curr) },
-            onSaveItem = { vm.saveWishlistItem(it) },
-            onDeleteItem = { vm.deleteWishlistItem(it) },
-            onAcquireItem = { item, accId, mxnAmt -> vm.acquireWishlistItem(item, accId, mxnAmt) },
-            onReopenItem = { vm.reopenWishlistItem(it) },
-            onExportExcel = {
-              vm.exportWishlistExcelAsync { fileName, bytes ->
-                onSaveBinaryDocumentFile(fileName, bytes, WishlistExcelExporter.XLSX_MIME_TYPE)
-              }
-            }
-          )
+          AppScreen.WISHLIST -> {
+            val importUiState by vm.wishlistLinkImportState.collectAsStateWithLifecycle()
+            WishlistScreen(
+              state = state,
+              onRefreshRates = { vm.refreshExchangeRates(silent = false) },
+              onOpenCurrencyHistory = { vm.navigateTo(AppScreen.CURRENCY_HISTORY) },
+              onConvertToMxn = { amt, curr -> vm.convertToMxn(amt, curr) },
+              onSaveItem = { vm.saveWishlistItem(it) },
+              onDeleteItem = { vm.deleteWishlistItem(it) },
+              onAcquireItem = { item, accId, mxnAmt -> vm.acquireWishlistItem(item, accId, mxnAmt) },
+              onReopenItem = { vm.reopenWishlistItem(it) },
+              onExportExcel = {
+                vm.exportWishlistExcelAsync { fileName, bytes ->
+                  onSaveBinaryDocumentFile(fileName, bytes, WishlistExcelExporter.XLSX_MIME_TYPE)
+                }
+              },
+              linkImportState = importUiState,
+              onOpenLinkImporter = { defaultType -> vm.openWishlistLinkImporter(defaultType = defaultType) },
+              onCloseLinkImporter = { vm.closeWishlistLinkImporter() },
+              onLinkImportInputChanged = { vm.updateWishlistImportInputText(it) },
+              onLinkImportTypeChanged = { vm.updateWishlistImportTargetType(it) },
+              onLinkImportPreorderDateChanged = { vm.updateWishlistImportPreorderDate(it) },
+              onStartLinkFetch = { vm.startWishlistLinkFetch() },
+              onCancelLinkFetch = { vm.cancelWishlistLinkFetch() },
+              onUpdateImportDraft = { draftId, transform -> vm.updateWishlistImportDraft(draftId, transform) },
+              onRemoveImportDraft = { vm.removeWishlistImportDraft(it) },
+              onConfirmSaveImportBatch = { vm.confirmSaveWishlistImportBatch() }
+            )
+          }
 
           AppScreen.CURRENCY_HISTORY -> CurrencyMarketScreen(
             state = state,
@@ -2177,13 +2203,8 @@ fun FlujoControlNativeApp(
       liquidAccounts = liquidAccounts,
       accountCategories = state.accountCategories,
       obligations = state.obligations,
-      movements = state.movements,
       onDismiss = { payDebtTarget = null },
-      onPay = { fromId, toId, amt, date, cat -> vm.payCard(fromId, toId, amt, date, cat) },
-      onPayWithMsiSelection = { fromId, toId, amt, date, cat, msiIds ->
-        vm.payCard(fromId, toId, amt, date, cat, msiIds)
-      },
-      pendingPartialReceipts = state.pendingPartialReceipts
+      onPay = { fromId, toId, amt, date, cat -> vm.payCard(fromId, toId, amt, date, cat) }
     )
   }
 
@@ -2213,12 +2234,6 @@ fun FlujoControlNativeApp(
         if (savedOb.reminderEnabled) {
           onSyncObligationReminders(listOf(savedOb))
         }
-      },
-      onSaveWithDeferral = { savedOb, deferCents ->
-        vm.saveObligation(savedOb, deferExistingPrincipalCents = deferCents)
-        if (savedOb.reminderEnabled) {
-          onSyncObligationReminders(listOf(savedOb))
-        }
       }
     )
   }
@@ -2229,8 +2244,9 @@ fun FlujoControlNativeApp(
       accounts = state.accounts,
       accountCategories = state.accountCategories,
       onDismiss = { confirmingObligation = null },
-      onConfirm = { targetOb, accId, chosenCat -> vm.confirmObligation(targetOb, accId, chosenCat) },
-      onPayCreditCard = { targetAcc -> payDebtTarget = targetAcc }
+      onConfirm = { targetOb, accId, chosenCat, editedAmt ->
+        vm.confirmObligation(targetOb, accId, chosenCat, amountOverride = editedAmt)
+      }
     )
   }
 

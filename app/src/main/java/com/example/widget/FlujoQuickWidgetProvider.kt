@@ -99,7 +99,12 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
       val accountsById = accounts.associateBy { it.id }
       val obligations = dao.getAllObligationsList()
       val upcoming = obligations
-        .filter { !it.done && !FinancialEngine.isObligationPaidThisPeriod(it, linkedAccount = it.linkedAccountId?.let { id -> accountsById[id] }) }
+        .filter { ob ->
+          val linkedAcc = ob.linkedAccountId?.let { id -> accountsById[id] }
+          !ob.done &&
+            !FinancialEngine.isCreditCardMsiObligation(ob, linkedAcc) &&
+            !FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = linkedAcc)
+        }
         .map { ob ->
           val linkedAcc = ob.linkedAccountId?.let { id -> accountsById[id] }
           val due = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = linkedAcc)
@@ -109,11 +114,9 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
         .firstOrNull()
 
       val nextDueText = if (upcoming != null) {
-        val isCreditMsi = upcoming.first.linkedAccountId?.let { accountsById[it]?.type == "CREDIT" } == true &&
-          upcoming.first.totalInstallments != null
         val prefix = when {
           upcoming.first.isCutoffNotice -> "Corte:"
-          !isCreditMsi && upcoming.third < 0 -> "Vencido:"
+          upcoming.third < 0 -> "Vencido:"
           else -> "Próx:"
         }
         "$prefix ${upcoming.first.title} (${upcoming.second.takeLast(5)})"

@@ -534,7 +534,7 @@ fun DashboardScreen(
                     )
                     if (ob.isCutoffNotice && linkedAcc != null) {
                       Text(
-                        text = "Solo aviso informativo • Día límite pago: ${linkedAcc.paymentDueDay ?: "-"}",
+                        text = "Solo aviso informativo • Pago: ${FinancialEngine.creditDueRuleSummaryLabel(linkedAcc)}",
                         fontSize = 11.sp,
                         color = AmberAccent,
                         fontWeight = FontWeight.Medium
@@ -581,39 +581,32 @@ fun DashboardScreen(
                         color = if (ob.type == "INCOME") EmeraldAccent else MaterialTheme.colorScheme.onSurface
                       )
                       Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (linkedAcc != null && linkedAcc.type == "CREDIT") {
-                          Button(
+                        if (linkedAcc != null && linkedAcc.isDebtType) {
+                          OutlinedButton(
                             onClick = { onPayDebtAccount(linkedAcc) },
-                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
-                            modifier = Modifier
-                              .height(32.dp)
-                              .testTag("dashboard_pay_card_${ob.id}"),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                          ) {
-                            Text("Pagar tarjeta", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                          }
-                        } else {
-                          if (linkedAcc != null && linkedAcc.isDebtType) {
-                            OutlinedButton(
-                              onClick = { onPayDebtAccount(linkedAcc) },
-                              modifier = Modifier
-                                .height(30.dp)
-                                .testTag("dashboard_abonar_debt_${ob.id}"),
-                              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                              Text("Abonar", fontSize = 11.sp)
-                            }
-                          }
-                          Button(
-                            onClick = { onConfirmObligation(ob) },
-                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
                             modifier = Modifier
                               .height(30.dp)
-                              .testTag("dashboard_confirm_obligation_${ob.id}"),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                              .testTag(
+                                if (linkedAcc.type == "CREDIT") "dashboard_pay_card_${ob.id}"
+                                else "dashboard_abonar_debt_${ob.id}"
+                              ),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                           ) {
-                            Text("Confirmar", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                              text = if (linkedAcc.type == "CREDIT") "Pagar tarjeta" else "Abonar",
+                              fontSize = 11.sp
+                            )
                           }
+                        }
+                        Button(
+                          onClick = { onConfirmObligation(ob) },
+                          colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
+                          modifier = Modifier
+                            .height(30.dp)
+                            .testTag("dashboard_confirm_obligation_${ob.id}"),
+                          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                          Text("Confirmar", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                       }
                     }

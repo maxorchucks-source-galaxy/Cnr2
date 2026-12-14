@@ -140,10 +140,13 @@ object WidgetChartBitmapRenderer {
       acc.cutoffDay?.let { cutoffDays.add(FinancialEngine.resolveEffectiveDayOfMonth(ym, it)) }
       paymentDays.addAll(FinancialEngine.creditCardCalendarPaymentDaysInMonth(acc, ym))
     }
+    val accountsById = accounts.associateBy { it.id }
     val dateFmt = DateTimeFormatter.ISO_LOCAL_DATE
     for (day in 1..ym.lengthOfMonth()) {
       val iso = ym.atDay(day).format(dateFmt)
       for (ob in obligations) {
+        val linkedAcc = ob.linkedAccountId?.let { accountsById[it] }
+        if (FinancialEngine.isCreditCardMsiObligation(ob, linkedAcc)) continue
         if (FinancialEngine.isObligationDueInPeriod(ob, iso, excludeAlreadyPaid = false)) {
           if (ob.isCutoffNotice) cutoffDays.add(day) else paymentDays.add(day)
         }
