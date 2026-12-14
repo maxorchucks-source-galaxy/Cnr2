@@ -109,9 +109,11 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
         .firstOrNull()
 
       val nextDueText = if (upcoming != null) {
+        val isCreditMsi = upcoming.first.linkedAccountId?.let { accountsById[it]?.type == "CREDIT" } == true &&
+          upcoming.first.totalInstallments != null
         val prefix = when {
           upcoming.first.isCutoffNotice -> "Corte:"
-          upcoming.third < 0 -> "Vencido:"
+          !isCreditMsi && upcoming.third < 0 -> "Vencido:"
           else -> "Próx:"
         }
         "$prefix ${upcoming.first.title} (${upcoming.second.takeLast(5)})"

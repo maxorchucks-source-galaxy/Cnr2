@@ -1553,7 +1553,13 @@ fun ObligationFormDialog(
     mutableStateOf((initialObligation?.dayOfWeek ?: parsedInitialDayOfWeek ?: 1).toString())
   }
   var dueDate by remember {
-    mutableStateOf(initialObligation?.dueDate ?: initialDate ?: FinancialEngine.todayISO())
+    mutableStateOf(
+      if (isNew) {
+        initialDate ?: FinancialEngine.todayISO()
+      } else {
+        initialObligation?.dueDate ?: ""
+      }
+    )
   }
   var totalInstallments by remember { mutableStateOf(initialObligation?.totalInstallments?.toString() ?: "") }
   var paidInstallments by remember { mutableStateOf(initialObligation?.paidInstallments?.toString() ?: "0") }
@@ -1651,6 +1657,14 @@ fun ObligationFormDialog(
     }
   }
 
+  // Sincronizar siempre el día de pago mensual con paymentDueDay cuando la obligación está vinculada a una TDC
+  LaunchedEffect(linkedAccount?.id, linkedAccount?.paymentDueDay, initialObligation?.isCutoffNotice) {
+    val cardPayDay = linkedAccount?.paymentDueDay
+    if (linkedAccount?.type == "CREDIT" && cardPayDay != null && cardPayDay in 1..31 && initialObligation?.isCutoffNotice != true) {
+      dayOfMonth = cardPayDay.toString()
+    }
+  }
+
   // Reiniciar diferimiento si el usuario cambia de tarjeta
   LaunchedEffect(linkedAccount?.id) {
     deferExistingPurchase = false
@@ -1742,13 +1756,21 @@ fun ObligationFormDialog(
           val cleanCategory = category.ifBlank { "Sin categoría" }
           val normalizedFirstDueDate = when {
             frequency == "ONCE" -> dueDate.trim().takeIf { FinancialEngine.isValidIsoDate(it) } ?: FinancialEngine.todayISO()
-            isCreditCardPlan -> dueDate.trim().takeIf { FinancialEngine.isValidIsoDate(it) }
+            isCreditCardPlan && isNew -> dueDate.trim().takeIf { FinancialEngine.isValidIsoDate(it) }
               ?: linkedAccount?.let { FinancialEngine.defaultFirstInstallmentDueDateForCard(it, referencePurchaseIso) }
+            isCreditCardPlan -> dueDate.trim().takeIf { FinancialEngine.isValidIsoDate(it) }
             else -> initialObligation?.dueDate
           }
+          val isCreditCardDayFixed = linkedAccount?.type == "CREDIT" &&
+            linkedAccount.paymentDueDay != null &&
+            initialObligation?.isCutoffNotice != true
           val resolvedDayOfMonth = if (frequency in listOf("MONTHLY", "BIMONTHLY")) {
-            val fromFirstDue = if (isCreditCardPlan) FinancialEngine.parseIsoDateOrNull(normalizedFirstDueDate)?.dayOfMonth else null
-            (dayOfMonth.toIntOrNull() ?: fromFirstDue ?: linkedAccount?.paymentDueDay ?: 15).coerceIn(1, 31)
+            if (isCreditCardDayFixed) {
+              linkedAccount!!.paymentDueDay!!.coerceIn(1, 31)
+            } else {
+              val fromFirstDue = if (isCreditCardPlan) FinancialEngine.parseIsoDateOrNull(normalizedFirstDueDate)?.dayOfMonth else null
+              (dayOfMonth.toIntOrNull() ?: fromFirstDue ?: linkedAccount?.paymentDueDay ?: 15).coerceIn(1, 31)
+            }
           } else null
 
           val entity = ObligationEntity(
@@ -1774,7 +1796,8 @@ fun ObligationFormDialog(
               initialObligation?.anchorMonth
                 ?: FinancialEngine.parseIsoDateOrNull(dueDate)?.monthValue
                 ?: FinancialEngine.todayLocalDate().monthValue
-            } else null
+            } else null,
+            isCutoffNotice = initialObligation?.isCutoffNotice ?: false
           )
           val deferCents = if (isNew && isCreditCardPlan && deferExistingPurchase && (linkedAccount?.balanceCents ?: 0L) > 0L) {
             val typedDefer = (Money.parseDecimalInput(deferOriginalAmount) ?: 0.0).toCents()
@@ -2099,7 +2122,8 @@ fun ObligationFormDialog(
             value = dueDate,
             label = "Fecha del primer pago (YYYY-MM-DD)",
             onDateSelectedIso = { dueDate = it },
-            fieldTestTag = "obligation_first_due_date_input"
+            fieldTestTag = "obligation_first_due_date_input",
+            allowClear = !isNew
           )
         }
       }
@@ -2198,12 +2222,35 @@ fun ObligationFormDialog(
         )
       }
       else -> {
+        val isCreditPaymentDayLocked = linkedAccount?.type == "CREDIT" &&
+          linkedAccount.paymentDueDay != null &&
+          initialObligation?.isCutoffNotice != true
+        val displayedDayOfMonth = if (isCreditPaymentDayLocked) {
+          linkedAccount!!.paymentDueDay.toString()
+        } else {
+          dayOfMonth
+        }
         OutlinedTextField(
-          value = dayOfMonth,
-          onValueChange = { dayOfMonth = it },
-          label = { Text("Día del mes (1 al 31)") },
+          value = displayedDayOfMonth,
+          onValueChange = { if (!isCreditPaymentDayLocked) dayOfMonth = it },
+          enabled = !isCreditPaymentDayLocked,
+          readOnly = isCreditPaymentDayLocked,
+          label = {
+            Text(
+              if (isCreditPaymentDayLocked) {
+                "Día de pago mensual (fijado por ${linkedAccount!!.name})"
+              } else {
+                "Día del mes (1 al 31)"
+              }
+            )
+          },
+          supportingText = if (isCreditPaymentDayLocked) {
+            { Text("Sincronizado con la fecha límite de pago de la tarjeta (día ${linkedAccount!!.paymentDueDay}).") }
+          } else null,
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("obligation_day_of_month_input"),
           singleLine = true
         )
       }

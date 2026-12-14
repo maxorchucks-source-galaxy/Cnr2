@@ -453,7 +453,8 @@ fun ObligationsScreen(
       val due = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = linkedAccount)
       val days = FinancialEngine.daysUntil(due)
       val paidThisPeriod = FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = linkedAccount)
-      val isOverdue = !paidThisPeriod && !ob.isCutoffNotice && days < 0
+      val isCreditMsi = linkedAccount?.type == "CREDIT" && ob.totalInstallments != null
+      val isOverdue = !paidThisPeriod && !ob.isCutoffNotice && !isCreditMsi && days < 0
 
       FlujoAmoledCard(
         borderColor = when {
@@ -651,20 +652,22 @@ fun ObligationsScreen(
                 Spacer(modifier = Modifier.height(4.dp))
                 val statusText = when {
                   paidThisPeriod -> "Cubierto este periodo"
-                  days < 0 -> "Atrasado • hace ${-days}d"
+                  isOverdue -> "Atrasado • hace ${-days}d"
+                  isCreditMsi -> if (days <= 0) "En estado de cuenta" else "En $days días"
                   days == 0 -> "Vence hoy"
                   else -> "En $days días"
                 }
                 val statusColor = when {
                   paidThisPeriod -> EmeraldAccent
-                  days < 0 -> RoseAccent
+                  isOverdue -> RoseAccent
+                  isCreditMsi -> BluePrimaryDark
                   days <= 3 -> AmberAccent
                   else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 Text(
                   text = statusText,
                   fontSize = 11.sp,
-                  fontWeight = if (days < 0 && !paidThisPeriod) FontWeight.Bold else FontWeight.SemiBold,
+                  fontWeight = if (isOverdue) FontWeight.Bold else FontWeight.SemiBold,
                   color = statusColor
                 )
               }

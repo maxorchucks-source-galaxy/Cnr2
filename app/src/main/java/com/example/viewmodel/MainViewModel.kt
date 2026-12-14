@@ -921,6 +921,18 @@ class MainViewModel(
     viewModelScope.launch(Dispatchers.IO) {
       runCatching { dao.reconcilePendingNonCreditObligationsTransaction() }
         .onFailure { AppLogger.w("LoanSync", "Error en reconciliación inicial de préstamos", it) }
+      runCatching {
+        val repair = dao.reconcileAndRepairCreditCardObligationsTransaction(
+          defaultReminderDaysBefore = _defaultReminderDaysBefore.value,
+          defaultReminderHour = _defaultReminderHour.value
+        )
+        if (repair.totalWrites > 0) {
+          AppLogger.i(
+            "CreditSync",
+            "Auto-reparación inicial TDC: tarjetas=${repair.cardsProcessed}, msiDia=${repair.msiDayRepairedCount}, cortesConv=${repair.cutoffConvertedCount}, cortesDup=${repair.cutoffDuplicateDeletedCount}, cortesCreados=${repair.cutoffCreatedCount}, autoPagoNorm=${repair.autoPaymentCreatedOrNormalizedCount}, montosAct=${repair.autoPaymentAmountUpdatedCount}"
+          )
+        }
+      }.onFailure { AppLogger.w("CreditSync", "Error en auto-reparación inicial de tarjetas", it) }
       runCatching { restoreInitialCopilotSessionSync() }
         .onFailure { AppLogger.w("AiCopilot", "Error al restaurar sesión activa del Copiloto", it) }
       NotificationLogTracker.refreshMissedStatuses(appContext)
@@ -975,6 +987,18 @@ class MainViewModel(
       viewModelScope.launch(Dispatchers.IO) {
         runCatching { dao.reconcilePendingNonCreditObligationsTransaction() }
           .onFailure { AppLogger.w("LoanSync", "Error al reconciliar préstamos al abrir Cuentas", it) }
+        runCatching {
+          val repair = dao.reconcileAndRepairCreditCardObligationsTransaction(
+            defaultReminderDaysBefore = _defaultReminderDaysBefore.value,
+            defaultReminderHour = _defaultReminderHour.value
+          )
+          if (repair.totalWrites > 0) {
+            AppLogger.i(
+              "CreditSync",
+              "Auto-reparación al abrir Cuentas TDC: tarjetas=${repair.cardsProcessed}, msiDia=${repair.msiDayRepairedCount}, cortesConv=${repair.cutoffConvertedCount}, cortesDup=${repair.cutoffDuplicateDeletedCount}, cortesCreados=${repair.cutoffCreatedCount}, autoPagoNorm=${repair.autoPaymentCreatedOrNormalizedCount}, montosAct=${repair.autoPaymentAmountUpdatedCount}"
+            )
+          }
+        }.onFailure { AppLogger.w("CreditSync", "Error al reparar obligaciones TDC al abrir Cuentas", it) }
       }
     } else if (screen == AppScreen.NOTIFICATIONS) {
       markNotificationsBellOpened()
@@ -1634,7 +1658,11 @@ class MainViewModel(
       if (acc.type == "CREDIT" && (mp == null || mp <= 0.0)) {
         val accountObligations = dao.getObligationsForAccount(acc.id)
         val autoPaymentObs = accountObligations.filter {
-          !it.done && !it.isCutoffNotice && it.totalInstallments == null
+          !it.done &&
+            !it.isCutoffNotice &&
+            it.totalInstallments == null &&
+            !it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true) &&
+            (it.title.trim().startsWith("Pago tarjeta", ignoreCase = true) || it.type == "DEBT_INSTALLMENT")
         }
         if (autoPaymentObs.isEmpty()) {
           AppLogger.d(
@@ -1895,7 +1923,9 @@ class MainViewModel(
                   it.linkedAccountId == account.id &&
                     !it.done &&
                     !it.isCutoffNotice &&
-                    it.totalInstallments == null
+                    it.totalInstallments == null &&
+                    !it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true) &&
+                    (it.title.trim().startsWith("Pago tarjeta", ignoreCase = true) || it.type == "DEBT_INSTALLMENT")
                 }
               } else {
                 accountObligations.firstOrNull {
@@ -2248,11 +2278,13 @@ class MainViewModel(
           obligation
         }
         withContext(Dispatchers.IO) {
+          val existingOb = dao.getObligationById(preNormalized.id)
           val linkedAcc = preNormalized.linkedAccountId?.takeIf { it.isNotBlank() }?.let { dao.getAccountById(it) }
           val normalizedOb = FinancialEngine.normalizeInstallmentObligationForCreditCard(
             ob = preNormalized,
             cardAccount = linkedAcc,
-            purchaseDateIso = normalizedPurchaseDate
+            purchaseDateIso = normalizedPurchaseDate,
+            assignDefaultDueDateIfMissing = (existingOb == null)
           )
           dao.saveObligationWithDeferralTransaction(
             obligation = normalizedOb,

@@ -7,6 +7,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import com.example.data.security.AppLogger
 import com.example.domain.Cents
 import com.example.domain.FinancialEngine
 import com.example.domain.Money
@@ -49,6 +50,24 @@ data class CreditCardPaymentResult(
   val partialConsumedCents: Cents = 0L,
   val partialObligationId: String? = null
 )
+
+data class CreditCardObligationRepairResult(
+  val cardsProcessed: Int = 0,
+  val msiDayRepairedCount: Int = 0,
+  val cutoffConvertedCount: Int = 0,
+  val cutoffDuplicateDeletedCount: Int = 0,
+  val cutoffCreatedCount: Int = 0,
+  val autoPaymentCreatedOrNormalizedCount: Int = 0,
+  val autoPaymentAmountUpdatedCount: Int = 0
+) {
+  val totalWrites: Int
+    get() = msiDayRepairedCount +
+      cutoffConvertedCount +
+      cutoffDuplicateDeletedCount +
+      cutoffCreatedCount +
+      autoPaymentCreatedOrNormalizedCount +
+      autoPaymentAmountUpdatedCount
+}
 
 @Dao
 interface FlujoControlDao {
@@ -1219,7 +1238,12 @@ interface FlujoControlDao {
     // Paso E: Actualizar recordatorio automático "Pago tarjeta X" (solo cuando existe saldo exigible en el ciclo
     // y el pago cubre el mínimo; si es un prepago cuando el corte ya está en $0, no altera el ciclo actual).
     val autoPaymentObs = workingObs.values.filter {
-      it.linkedAccountId == creditAcc.id && !it.done && !it.isCutoffNotice && it.totalInstallments == null
+      it.linkedAccountId == creditAcc.id &&
+        !it.done &&
+        !it.isCutoffNotice &&
+        it.totalInstallments == null &&
+        !it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true) &&
+        (it.title.trim().startsWith("Pago tarjeta", ignoreCase = true) || it.type == "DEBT_INSTALLMENT")
     }
     if (summary.paymentNoInterestCents > 0L && amountCents >= summary.minimumPaymentCents) {
       for (autoOb in autoPaymentObs) {
@@ -1524,7 +1548,8 @@ interface FlujoControlDao {
       FinancialEngine.normalizeInstallmentObligationForCreditCard(
         ob = obligation,
         cardAccount = linkedAcc,
-        purchaseDateIso = normalizedPurchaseDate
+        purchaseDateIso = normalizedPurchaseDate,
+        assignDefaultDueDateIfMissing = (existingOb == null)
       )
     } else {
       obligation
@@ -1819,6 +1844,272 @@ interface FlujoControlDao {
       }
     }
     return reconciledCount
+  }
+
+  /**
+   * Corrección v6.2.15 — Auto-reparación idempotente de obligaciones vinculadas a tarjetas `CREDIT` activas:
+   * 1. MSI activas con `dayOfMonth != paymentDueDay` se corrigen al `paymentDueDay` (sin tocar montos/cuotas/fechas).
+   * 2. Avisos legacy `"Corte de tarjeta..."` con `isCutoffNotice = false` se convierten en aviso informativo real
+   *    (o se eliminan si ya existe uno válido `isCutoffNotice = true`, nunca borrando otros títulos).
+   * 3. Garantiza exactamente 1 aviso de corte (`isCutoffNotice = true`, `dayOfMonth = cutoffDay`, `$0`) y
+   *    1 recordatorio automático `"Pago tarjeta {nombre}"` (`totalInstallments = null`, `dayOfMonth = paymentDueDay`).
+   * 4. Refresca el monto de `"Pago tarjeta {nombre}"` con `monthlyPayment` (> 0) o `computeCreditCardStatementSummary(...).paymentNoInterestCents`.
+   */
+  @Transaction
+  suspend fun reconcileAndRepairCreditCardObligationsTransaction(
+    referenceDateIso: String = FinancialEngine.todayISO(),
+    defaultReminderDaysBefore: Int = 1,
+    defaultReminderHour: Int = 9
+  ): CreditCardObligationRepairResult {
+    val creditCards = getAllAccountsList().filter {
+      it.status == "ACTIVE" &&
+        it.type == "CREDIT" &&
+        it.cutoffDay != null && it.cutoffDay in 1..31 &&
+        it.paymentDueDay != null && it.paymentDueDay in 1..31
+    }
+    if (creditCards.isEmpty()) return CreditCardObligationRepairResult()
+
+    var cardsProcessed = 0
+    var msiDayRepairedCount = 0
+    var cutoffConvertedCount = 0
+    var cutoffDuplicateDeletedCount = 0
+    var cutoffCreatedCount = 0
+    var autoPaymentCreatedOrNormalizedCount = 0
+    var autoPaymentAmountUpdatedCount = 0
+
+    for (acc in creditCards) {
+      cardsProcessed++
+      val cutoffDay = acc.cutoffDay!!
+      val paymentDueDay = acc.paymentDueDay!!
+      var cardMsiRepaired = 0
+      var cardCutoffConverted = 0
+      var cardCutoffDupDeleted = 0
+      var cardCutoffCreated = 0
+      var cardAutoNormalized = 0
+      var cardAmtUpdated = 0
+
+      val initialObs = getObligationsForAccount(acc.id).filter { it.linkedAccountId == acc.id }
+      val defaultCat = getCategoriesForAccount(acc.id).firstOrNull()?.name ?: "Deudas / MSI"
+
+      // 1. MSI activas con dayOfMonth desfasado -> paymentDueDay
+      for (ob in initialObs) {
+        if (!ob.done && !ob.isCutoffNotice && ob.type == "DEBT_INSTALLMENT" && ob.totalInstallments != null) {
+          if (ob.dayOfMonth != paymentDueDay) {
+            upsertObligation(ob.copy(dayOfMonth = paymentDueDay))
+            msiDayRepairedCount++
+            cardMsiRepaired++
+          }
+        }
+      }
+
+      // 2. Avisos legacy mal marcados ("Corte de tarjeta..." con isCutoffNotice = false)
+      val cutoffTitle = "Corte de tarjeta: ${acc.name}"
+      val validCutoffs = initialObs.filter { !it.done && it.isCutoffNotice }
+      val legacyCutoffs = initialObs.filter {
+        !it.done &&
+          it.totalInstallments == null &&
+          !it.isCutoffNotice &&
+          it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true)
+      }
+
+      if (validCutoffs.isEmpty()) {
+        val toConvert = legacyCutoffs.firstOrNull()
+        if (toConvert != null) {
+          val converted = toConvert.copy(
+            title = cutoffTitle,
+            type = "DEBT_INSTALLMENT",
+            amountCents = 0L,
+            frequency = "MONTHLY",
+            dayOfMonth = cutoffDay,
+            totalInstallments = null,
+            paidInstallments = null,
+            isCutoffNotice = true
+          )
+          upsertObligation(converted)
+          cutoffConvertedCount++
+          cardCutoffConverted++
+          for (extraLegacy in legacyCutoffs.drop(1)) {
+            deleteObligationById(extraLegacy.id)
+            cutoffDuplicateDeletedCount++
+            cardCutoffDupDeleted++
+          }
+        } else {
+          val createdCutoff = ObligationEntity(
+            id = FinancialEngine.uid(),
+            title = cutoffTitle,
+            type = "DEBT_INSTALLMENT",
+            category = defaultCat,
+            amountCents = 0L,
+            frequency = "MONTHLY",
+            dayOfMonth = cutoffDay,
+            dueDate = acc.endDate,
+            totalInstallments = null,
+            paidInstallments = null,
+            done = false,
+            paymentRestriction = "CASH_DEBIT_ONLY",
+            linkedAccountId = acc.id,
+            lastPaidKey = null,
+            reminderEnabled = true,
+            reminderDaysBefore = defaultReminderDaysBefore.coerceIn(0, 14),
+            reminderHour = defaultReminderHour.coerceIn(0, 23),
+            isCutoffNotice = true
+          )
+          upsertObligation(createdCutoff)
+          cutoffCreatedCount++
+          cardCutoffCreated++
+        }
+      } else {
+        // Garantizar que el aviso de corte existente tenga día/monto/campos consistentes y eliminar duplicados exactos de corte
+        val primaryCutoff = validCutoffs.first()
+        val normalizedCutoff = primaryCutoff.copy(
+          title = cutoffTitle,
+          type = "DEBT_INSTALLMENT",
+          amountCents = 0L,
+          frequency = "MONTHLY",
+          dayOfMonth = cutoffDay,
+          totalInstallments = null,
+          paidInstallments = null,
+          isCutoffNotice = true
+        )
+        if (normalizedCutoff != primaryCutoff) {
+          upsertObligation(normalizedCutoff)
+          cutoffConvertedCount++
+          cardCutoffConverted++
+        }
+        for (extraValid in validCutoffs.drop(1)) {
+          deleteObligationById(extraValid.id)
+          cutoffDuplicateDeletedCount++
+          cardCutoffDupDeleted++
+        }
+        for (legacyDup in legacyCutoffs) {
+          deleteObligationById(legacyDup.id)
+          cutoffDuplicateDeletedCount++
+          cardCutoffDupDeleted++
+        }
+      }
+
+      // 3 & 4. Garantizar singleton "Pago tarjeta {nombre}" y refrescar su monto
+      val refreshedObs = getObligationsForAccount(acc.id).filter { it.linkedAccountId == acc.id }
+      val expectedPayTitle = "Pago tarjeta ${acc.name}"
+      val mp = acc.monthlyPayment
+      val targetAmountCents = if (mp != null && mp > 0.0) {
+        mp.toCents()
+      } else {
+        val cutoffIso = FinancialEngine.lastCutoffDate(cutoffDay, referenceDateIso).toString()
+        val accountMovements = getMovementsForAccountSince(acc.id, cutoffIso)
+        FinancialEngine.computeCreditCardStatementSummary(
+          account = acc,
+          movements = accountMovements,
+          obligations = refreshedObs,
+          referenceDateIso = referenceDateIso
+        ).paymentNoInterestCents
+      }
+
+      val explicitAutoPaymentCandidates = refreshedObs.filter {
+        !it.done &&
+          !it.isCutoffNotice &&
+          it.totalInstallments == null &&
+          it.title.trim().startsWith("Pago tarjeta", ignoreCase = true)
+      }
+      val legacyAutoPaymentCandidate = if (explicitAutoPaymentCandidates.isEmpty()) {
+        refreshedObs.firstOrNull {
+          !it.done &&
+            !it.isCutoffNotice &&
+            it.totalInstallments == null &&
+            it.type == "DEBT_INSTALLMENT" &&
+            it.frequency == "MONTHLY" &&
+            it.paymentRestriction == "CASH_DEBIT_ONLY" &&
+            !it.title.trim().startsWith("Corte de tarjeta", ignoreCase = true)
+        }
+      } else {
+        null
+      }
+      val primaryAuto = explicitAutoPaymentCandidates.firstOrNull {
+        it.title.trim().equals(expectedPayTitle, ignoreCase = true)
+      } ?: explicitAutoPaymentCandidates.firstOrNull()
+        ?: legacyAutoPaymentCandidate
+
+      if (primaryAuto == null) {
+        val newAuto = ObligationEntity(
+          id = FinancialEngine.uid(),
+          title = expectedPayTitle,
+          type = "DEBT_INSTALLMENT",
+          category = defaultCat,
+          amountCents = max(0L, targetAmountCents),
+          frequency = "MONTHLY",
+          dayOfMonth = paymentDueDay,
+          dueDate = acc.endDate,
+          totalInstallments = null,
+          paidInstallments = null,
+          done = false,
+          paymentRestriction = "CASH_DEBIT_ONLY",
+          linkedAccountId = acc.id,
+          lastPaidKey = null,
+          reminderEnabled = true,
+          reminderDaysBefore = defaultReminderDaysBefore.coerceIn(0, 14),
+          reminderHour = defaultReminderHour.coerceIn(0, 23),
+          isCutoffNotice = false
+        )
+        upsertObligation(newAuto)
+        autoPaymentCreatedOrNormalizedCount++
+        cardAutoNormalized++
+        if (targetAmountCents > 0L) {
+          autoPaymentAmountUpdatedCount++
+          cardAmtUpdated++
+        }
+      } else {
+        val normalizedAuto = primaryAuto.copy(
+          title = expectedPayTitle,
+          type = "DEBT_INSTALLMENT",
+          category = primaryAuto.category.ifBlank { defaultCat },
+          amountCents = max(0L, targetAmountCents),
+          frequency = "MONTHLY",
+          dayOfMonth = paymentDueDay,
+          totalInstallments = null,
+          paidInstallments = null,
+          isCutoffNotice = false
+        )
+        val structuralChanged = primaryAuto.copy(amountCents = normalizedAuto.amountCents) != normalizedAuto
+        val amountChanged = primaryAuto.amountCents != normalizedAuto.amountCents
+        if (structuralChanged || amountChanged) {
+          upsertObligation(normalizedAuto)
+          if (structuralChanged) {
+            autoPaymentCreatedOrNormalizedCount++
+            cardAutoNormalized++
+          }
+          if (amountChanged) {
+            autoPaymentAmountUpdatedCount++
+            cardAmtUpdated++
+          }
+        }
+        for (extraAuto in explicitAutoPaymentCandidates) {
+          if (extraAuto.id != primaryAuto.id) {
+            deleteObligationById(extraAuto.id)
+            cutoffDuplicateDeletedCount++
+            cardCutoffDupDeleted++
+          }
+        }
+      }
+
+      val cardWrites = cardMsiRepaired + cardCutoffConverted + cardCutoffDupDeleted +
+        cardCutoffCreated + cardAutoNormalized + cardAmtUpdated
+      if (cardWrites > 0) {
+        AppLogger.i(
+          "CreditRepair",
+          "cardId=${acc.id} msiDayRepaired=$cardMsiRepaired cutoffConv=$cardCutoffConverted cutoffDupDel=$cardCutoffDupDeleted cutoffCreated=$cardCutoffCreated autoNorm=$cardAutoNormalized amtRefreshed=$cardAmtUpdated"
+        )
+      }
+    }
+
+    return CreditCardObligationRepairResult(
+      cardsProcessed = cardsProcessed,
+      msiDayRepairedCount = msiDayRepairedCount,
+      cutoffConvertedCount = cutoffConvertedCount,
+      cutoffDuplicateDeletedCount = cutoffDuplicateDeletedCount,
+      cutoffCreatedCount = cutoffCreatedCount,
+      autoPaymentCreatedOrNormalizedCount = autoPaymentCreatedOrNormalizedCount,
+      autoPaymentAmountUpdatedCount = autoPaymentAmountUpdatedCount
+    )
   }
 
   @Transaction

@@ -107,13 +107,14 @@ class NotificationReceiver : BroadcastReceiver() {
 
             val linkedAccount = ob.linkedAccountId?.let { dao.getAccountById(it) }
             if (!ob.done && ob.reminderEnabled && !FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = linkedAccount)) {
-              if (ReminderNotificationWorker.markAndCheckShouldNotifyThisPeriod(context, ob)) {
+              if (ReminderNotificationWorker.markAndCheckShouldNotifyThisPeriod(context, ob, cardAccount = linkedAccount)) {
                 val hideAmounts = ReminderNotificationWorker.isHideNotificationAmountsEnabled(context)
                 val title = buildTitleForObligation(ob)
                 val message = buildMessageForObligation(
                   ob = ob,
                   hideAmounts = hideAmounts,
-                  paymentDueDay = linkedAccount?.paymentDueDay
+                  paymentDueDay = linkedAccount?.paymentDueDay,
+                  cardAccount = linkedAccount
                 )
                 val notificationId = NotificationIdGenerator.idForObligation(context, ob.id)
                 val logId = NotificationLogTracker.recordSent(
@@ -186,7 +187,8 @@ class NotificationReceiver : BroadcastReceiver() {
     fun buildMessageForObligation(
       ob: ObligationEntity,
       hideAmounts: Boolean = false,
-      paymentDueDay: Int? = null
+      paymentDueDay: Int? = null,
+      cardAccount: com.example.data.local.AccountEntity? = null
     ): String {
       val catBadge = ob.category.takeIf { it.isNotBlank() && !it.startsWith("Sin categor", ignoreCase = true) }
         ?.let { " [$it]" } ?: ""
@@ -199,8 +201,9 @@ class NotificationReceiver : BroadcastReceiver() {
         val dueSuffix = paymentDueDay?.let { " Tu fecha límite de pago es el día $it." } ?: ""
         return "Aviso: hoy es el corte de tu tarjeta $cardLabel. Esto no es un pago.$dueSuffix"
       }
-      val dueIso = FinancialEngine.nextUnpaidDueDateIso(ob)
-      val isOverdue = FinancialEngine.daysUntil(dueIso) < 0
+      val dueIso = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = cardAccount)
+      val isCreditMsi = cardAccount?.type == "CREDIT" && ob.totalInstallments != null
+      val isOverdue = !isCreditMsi && FinancialEngine.daysUntil(dueIso) < 0
       val dueLabel = if (isOverdue) "Venció: $dueIso (atrasado)" else "Vence: $dueIso"
       val dateLabel = if (isOverdue) "Vencido: $dueIso (atrasado)" else "Fecha: $dueIso"
       if (hideAmounts) {

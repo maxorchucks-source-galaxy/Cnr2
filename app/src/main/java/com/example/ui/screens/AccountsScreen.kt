@@ -1137,7 +1137,8 @@ private fun LinkedObligationsBreakdownBox(
         val isPaid = FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = account)
         val nextDue = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = account)
         val daysLeft = FinancialEngine.daysUntil(nextDue)
-        val isOverdue = !isPaid && !ob.isCutoffNotice && daysLeft < 0
+        val isCreditMsi = account.type == "CREDIT" && ob.totalInstallments != null
+        val isOverdue = !isPaid && !ob.isCutoffNotice && !isCreditMsi && daysLeft < 0
         val totalInst = ob.totalInstallments ?: 0
         val paidInst = max(0, ob.paidInstallments ?: 0)
 

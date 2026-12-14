@@ -125,13 +125,14 @@ class ReminderNotificationWorker(
 
     val linkedAcc = ob.linkedAccountId?.let { dao.getAccountById(it) }
     if (!ob.done && ob.reminderEnabled && !FinancialEngine.isObligationPaidThisPeriod(ob, linkedAccount = linkedAcc)) {
-      if (markAndCheckShouldNotifyThisPeriod(applicationContext, ob)) {
+      if (markAndCheckShouldNotifyThisPeriod(applicationContext, ob, cardAccount = linkedAcc)) {
         val hideAmounts = isHideNotificationAmountsEnabled(applicationContext)
         val title = NotificationReceiver.buildTitleForObligation(ob)
         val message = NotificationReceiver.buildMessageForObligation(
           ob = ob,
           hideAmounts = hideAmounts,
-          paymentDueDay = linkedAcc?.paymentDueDay
+          paymentDueDay = linkedAcc?.paymentDueDay,
+          cardAccount = linkedAcc
         )
         val logId = NotificationLogTracker.recordSent(
           context = applicationContext,
@@ -186,7 +187,8 @@ class ReminderNotificationWorker(
       val linkedAcc = ob.linkedAccountId?.let { accountsMap[it] }
       val dueStr = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = linkedAcc)
       val daysLeft = FinancialEngine.daysUntil(dueStr)
-      (!ob.isCutoffNotice && daysLeft < 0) || (daysLeft in 0..ob.reminderDaysBefore.coerceIn(0, 30))
+      val isCreditMsi = linkedAcc?.type == "CREDIT" && ob.totalInstallments != null
+      (!ob.isCutoffNotice && !isCreditMsi && daysLeft < 0) || (daysLeft in 0..ob.reminderDaysBefore.coerceIn(0, 30))
     }
 
     if (dueSoon.isNotEmpty()) {
@@ -197,8 +199,10 @@ class ReminderNotificationWorker(
         val hideAmounts = isHideNotificationAmountsEnabled(applicationContext)
         val totalDue = dueSoon.filterNot { it.isCutoffNotice }.sumOf { it.amount }
         val overdueCount = dueSoon.count { ob ->
-          !ob.isCutoffNotice && FinancialEngine.daysUntil(
-            FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = ob.linkedAccountId?.let { accountsMap[it] })
+          val linkedAcc = ob.linkedAccountId?.let { accountsMap[it] }
+          val isCreditMsi = linkedAcc?.type == "CREDIT" && ob.totalInstallments != null
+          !ob.isCutoffNotice && !isCreditMsi && FinancialEngine.daysUntil(
+            FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = linkedAcc)
           ) < 0
         }
         val names = dueSoon.take(3).joinToString(", ") { ob ->
@@ -206,6 +210,7 @@ class ReminderNotificationWorker(
           "${ob.title} ($dueIso)"
         }
         val firstOb = dueSoon.first()
+        val firstLinkedAcc = firstOb.linkedAccountId?.let { accountsMap[it] }
         val title = when {
           dueSoon.size == 1 -> NotificationReceiver.buildTitleForObligation(firstOb)
           overdueCount > 0 -> "Revisión diaria: $overdueCount vencido(s) (${dueSoon.size} por atender)"
@@ -215,7 +220,8 @@ class ReminderNotificationWorker(
           dueSoon.size == 1 -> NotificationReceiver.buildMessageForObligation(
             ob = firstOb,
             hideAmounts = hideAmounts,
-            paymentDueDay = firstOb.linkedAccountId?.let { accountsMap[it]?.paymentDueDay }
+            paymentDueDay = firstLinkedAcc?.paymentDueDay,
+            cardAccount = firstLinkedAcc
           )
           hideAmounts -> "Tienes ${dueSoon.size} compromiso(s) pendientes por revisar: $names"
           else -> "Tienes ${dueSoon.size} aviso(s)/pago(s) pendientes (${FinancialEngine.money(totalDue)}): $names"
@@ -306,9 +312,13 @@ class ReminderNotificationWorker(
     }
 
     @Synchronized
-    fun markAndCheckShouldNotifyThisPeriod(context: Context, ob: ObligationEntity): Boolean {
+    fun markAndCheckShouldNotifyThisPeriod(
+      context: Context,
+      ob: ObligationEntity,
+      cardAccount: com.example.data.local.AccountEntity? = null
+    ): Boolean {
       val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-      val unpaidDue = FinancialEngine.nextUnpaidDueDateIso(ob)
+      val unpaidDue = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = cardAccount)
       val periodKey = "${FinancialEngine.periodKey(ob, unpaidDue)}_$unpaidDue"
       val prefKey = "$PREF_LAST_NOTIFIED_PERIOD_PREFIX${ob.id}"
       val lastNotified = prefs.getString(prefKey, null)

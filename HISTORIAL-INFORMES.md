@@ -1033,5 +1033,14 @@ Configuration cache entry reused.
 - **Resumen:** Consultas `getDistinctWishlistStoresFlow()` / `getDistinctWishlistStoresList()` sobre `wishlist` en `FlujoControlDao` (`SELECT DISTINCT store FROM wishlist WHERE TRIM(store) != '' ORDER BY store ASC`), expuestas en `FlujoUiState.wishlistStores`; helper puro `WishlistStoreAutocomplete` (máximo 8 sugerencias ordenadas alfabéticamente con búsqueda por prefijo o subcadena sin distinción de mayúsculas, más normalización `normalizeStoreName` al crear/editar preservando la ortografía existente); desplegable de autocompletado en `WishlistFormDialog` (`WishlistScreen.kt`) y normalización previa al guardado en `MainViewModel.saveWishlistItem`.
 - **Verificación acotada (`PhaseRonda634TiendasAutocompleteTest`):** **`5` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `16.304s`)** + `compile_applet` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §19.
 
+---
+
+## 21. Corrección Tarjetas: vencidos falsos, datos legacy y recordatorio en $0 (`v6.2.15` / `code 25`)
+
+- **Versión:** `versionCode = 25`, `versionName = "6.2.15"` (`CURRENT_VERSION = 8` sin migración; sin tocar saldos, movimientos ni matemática de `computeCreditCardStatementSummary` / `payCreditCardTransaction`).
+- **Resumen:** Transacción idempotente `reconcileAndRepairCreditCardObligationsTransaction` en `MainViewModel.init` y `navigateTo(ACCOUNTS)` que repara `dayOfMonth = paymentDueDay` en MSI legacy, convierte avisos `"Corte de tarjeta..."` con `isCutoffNotice = false` (o limpia duplicados sin tocar obligaciones custom del usuario), garantiza el par singleton corte/pago y actualiza `"Pago tarjeta X"` con `paymentNoInterestCents`; `nextUnpaidDueDateIso` ajustado a `cutoffDay`/`paymentDueDay` según tipo de obligación con `cardAccount` en worker/receiver; MSI de tarjetas `CREDIT` excluidos de `overdue` en motor, UI, notificaciones y widget; `ObligationFormDialog` conserva `dueDate = null` al editar y bloquea `dayOfMonth` al `paymentDueDay` de la tarjeta; y `normalizeInstallmentObligationForCreditCard` prioriza `paymentDueDay`.
+- **Verificación acotada (`PhaseCorreccionTarjetas635Test` 6/6 + `PhaseCorreccionVencidos631Test.vencido_01..06` 6/6):** **`12` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas)** + `compile_applet` exitoso + `minifyReleaseWithR8` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §20.
+
+
 
 

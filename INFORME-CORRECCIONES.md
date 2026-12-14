@@ -1170,5 +1170,94 @@ Configuration cache entry reused.
 3. Crea otro registro escribiendo una tienda nueva (ej. `"  Mandarake  "`), guárdalo y al abrir un nuevo formulario comprueba que al escribir `"man"` ya aparece `"Mandarake"` como sugerencia.
 4. Crea otro registro escribiendo `"amiami"` en minúsculas, luego toca **Exportar a Excel**, abre el `.xlsx` y verifica que en todas las filas de esa tienda aparece exactamente `"Amiami"` en **Tienda / Vendedor**.
 
+---
+
+## 20. Corrección Tarjetas: vencidos falsos, datos legacy y recordatorio en $0 (`v6.2.15` / `versionCode 25`, BD `v8`)
+
+> **Confirmación explícita de alcance:** NO se modificaron saldos de cuentas, movimientos existentes, ni la matemática financiera de `computeCreditCardStatementSummary` o `payCreditCardTransaction`. La base de datos Room permanece en **`CURRENT_VERSION = 8`** sin migración de esquema; únicamente se reparan datos inconsistentes en obligaciones existentes de tarjetas `CREDIT`.
+
+### 20.1 Cambios implementados por punto (Partes A–E)
+
+1. **Parte A — Auto-reparación idempotente al iniciar y al abrir Cuentas (`FlujoControlDao.kt` y `MainViewModel.kt`):**
+   - Agregada la transacción `reconcileAndRepairCreditCardObligationsTransaction(referenceDateIso, defaultReminderDaysBefore, defaultReminderHour)` con resultado `CreditCardObligationRepairResult`, ejecutada con `runCatching` + `AppLogger` tanto en `MainViewModel.init` como al navegar a `AppScreen.ACCOUNTS` (`MainViewModel.navigateTo`).
+   - Para cada tarjeta `CREDIT` activa (`status == "ACTIVE"`, `cutoffDay in 1..31`, `paymentDueDay in 1..31`):
+     1. Corrige `dayOfMonth = paymentDueDay` en planes MSI activos (`totalInstallments != null`) cuyo `dayOfMonth` difería (ej. `12` legacy → `4` en Stori, `15` → `25` en Nu), sin tocar `amountCents`, `dueDate`, `paidInstallments` ni `lastPaidKey`.
+     2. Convierte avisos legacy `"Corte de tarjeta..."` con `isCutoffNotice = false` a aviso informativo real (`isCutoffNotice = true`, `dayOfMonth = cutoffDay`, `amountCents = 0L`, `paidInstallments = null`, `title = "Corte de tarjeta: {nombre}"`), o elimina duplicados estrictos bajo ese prefijo si ya existe un aviso válido (sin borrar nunca obligaciones personalizadas del usuario).
+     3. Garantiza exactamente un par singleton por tarjeta (independiente de los toggles de formulario): 1 aviso de corte (`isCutoffNotice = true`, `$0`, `cutoffDay`) y 1 recordatorio `"Pago tarjeta {nombre}"` (`totalInstallments = null`, `dayOfMonth = paymentDueDay`), conservando `id`, `lastPaidKey`, recordatorio y restricción si ya existía.
+     4. Refresca en el mismo pase el monto de `"Pago tarjeta {nombre}"` usando `monthlyPayment` (> 0) o `computeCreditCardStatementSummary(...).paymentNoInterestCents`, corrigiendo recordatorios en `$0.00` (caso Mercado Pago) y montos obsoletos.
+     5. Registra conteos por `cardId` en `AppLogger` (sin montos ni títulos sensibles) y es estrictamente idempotente (`totalWrites == 0` en una segunda corrida consecutiva).
+   - En `MainViewModel.saveAccount`, `MainViewModel.syncDynamicCreditObligationAmounts` y `FlujoControlDao.payCreditCardTransaction`, se excluyó `"Corte de tarjeta%"` y gastos fijos del usuario al seleccionar la obligación automática `"Pago tarjeta {nombre}"`.
+
+2. **Parte B — Fecha efectiva según ciclo de tarjeta (`FinancialEngine.kt`, `ReminderNotificationWorker.kt`, `NotificationReceiver.kt`):**
+   - En `FinancialEngine.nextUnpaidDueDateIso` (ramas `MONTHLY` y `BIMONTHLY`), cuando `cardAccount?.type == "CREDIT"`:
+     - Si `isCutoffNotice == true`: usa `cardAccount.cutoffDay` y calcula el próximo corte vigente (`>= referenceDateIso`) para evitar avisos falsos en el mes anterior.
+     - Si es MSI (`totalInstallments != null`) o `"Pago tarjeta"` (`!isCutoffNotice`): usa `cardAccount.paymentDueDay` (ignorando `dayOfMonth` legacy) anclado al ciclo vigente (`statementCycleDueDate`, salvo MSI explícito futuro posterior al ciclo).
+   - Se pasó `cardAccount` en las llamadas faltantes de `ReminderNotificationWorker.markAndCheckShouldNotifyThisPeriod`, `NotificationReceiver.buildMessageForObligation` y `NotificationReceiver.onReceive`.
+
+3. **Parte C — Semántica real de vencidos (`FinancialEngine.kt`, `ObligationsScreen.kt`, `AccountsScreen.kt`, `ReminderNotificationWorker.kt`, `NotificationReceiver.kt`, `FlujoQuickWidgetProvider.kt`):**
+   - Las obligaciones MSI vinculadas a tarjeta `CREDIT` (`linkedAccount?.type == "CREDIT" && totalInstallments != null`) **nunca** entran a `computeMetrics(...).overdue` ni muestran estado `"Atrasado"` / `"Vencido"` en `ObligationsScreen`, `AccountsScreen`, notificaciones o widget.
+   - Únicamente `"Pago tarjeta {nombre}"` puede marcarse vencida si pasa la fecha límite del ciclo sin estar cubierta por `lastPaidKey` (`!item.paid`).
+
+4. **Parte D — Diálogo de edición de obligaciones (`Dialogs.kt`, `MainViewModel.kt`, `FlujoControlDao.kt`):**
+   - Al editar una obligación existente (`initialObligation != null`), `dueDate` inicia con `initialObligation?.dueDate ?: ""` (jamás se rellena con `todayISO()`), y al guardar un plan `CREDIT` existente con fecha vacía se conserva `dueDate = null` (también en `normalizeInstallmentObligationForCreditCard(..., assignDefaultDueDateIfMissing = false)` y con `allowClear = !isNew` en `FlujoDatePickerField`).
+   - El campo `"Día de pago mensual"` (`obligation_day_of_month_input`) queda sincronizado y bloqueado a `paymentDueDay` cuando la obligación está vinculada a una tarjeta `CREDIT` (imposible guardar `cutoffDay` como día de pago MSI).
+
+5. **Parte E — Normalización MSI y versión (`FinancialEngine.kt`, `app/build.gradle.kts`):**
+   - `FinancialEngine.normalizeInstallmentObligationForCreditCard` ahora prioriza siempre `cardAccount.paymentDueDay` sobre `ob.dayOfMonth` legacy.
+   - Subida de versión a **`versionCode = 25`**, **`versionName = "6.2.15"`**, manteniendo **`CURRENT_VERSION = 8`**.
+
+### 20.2 Lista de archivos modificados / agregados
+
+- `app/build.gradle.kts` (`versionCode = 25`, `versionName = "6.2.15"`)
+- `app/src/main/java/com/example/data/local/FlujoControlDao.kt`
+- `app/src/main/java/com/example/domain/FinancialEngine.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/ReminderNotificationWorker.kt`
+- `app/src/main/java/com/example/NotificationReceiver.kt`
+- `app/src/main/java/com/example/widget/FlujoQuickWidgetProvider.kt`
+- `app/src/main/java/com/example/ui/screens/AccountsScreen.kt`
+- `app/src/main/java/com/example/ui/screens/ObligationsScreen.kt`
+- `app/src/main/java/com/example/ui/components/Dialogs.kt`
+- `app/src/test/java/com/example/PhaseCorreccionTarjetas635Test.kt` *(nuevo)*
+- `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md`
+
+### 20.3 Verificación acotada y compilación
+
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Compilación release + R8 (`./gradlew :app:minifyReleaseWithR8 --console=plain`):** `BUILD SUCCESSFUL` (sin errores de ProGuard/R8).
+- **Pruebas acotadas ejecutadas 1 (`./gradlew testDebugUnitTest --tests "*PhaseCorreccionTarjetas635Test*" --console=plain`):**
+
+```text
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+w: file:///app/applet/app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt:111:68 'val fontIndexAsInt: Int' is deprecated. Deprecated in Java.
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 1m 3s
+32 actionable tasks: 4 executed, 28 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`TEST-com.example.PhaseCorreccionTarjetas635Test.xml`):** **`6` tests (`0` failures, `0` errors, `0` skipped, `18.055s`)**:
+  - `tdc_01_legacyStoriData_repairs5MsiAndLegacyCutoff_createsAutoPayment_andZeroOverdueOnDec13` (`0.141s`)
+  - `tdc_02_zeroReminderCase_refreshesPagoTarjetaWithNoInterestAmount` (`9.646s`)
+  - `tdc_03_overdueSemantics_creditMsiNeverOverdue_andPagoTarjetaFollowsCyclePaidState` (`2.022s`)
+  - `tdc_04_idempotency_duplicateCleanup_andViewModelAutoRepairOnInitAndNavigate` (`0.429s`)
+  - `tdc_05_nuLegacyMsiAndDueDates_usesPaymentDay25AndCurrentCutoffNotice` (`0.15s`)
+  - `tdc_06_editDialogPreservesNullDueDate_locksDayToPaymentDueDay_andChecksVersionMetadata` (`1.25s`)
+
+- **Pruebas acotadas ejecutadas 2 — no regresión de vencidos no tarjeta (`./gradlew testDebugUnitTest --tests "com.example.PhaseCorreccionVencidos631Test.vencido_01*" ... "vencido_06*" --console=plain`):**
+  - `BUILD SUCCESSFUL in 17s` — **`6` tests (`0` failures, `0` errors, `0` skipped, `12.191s`)**.
+
+### 20.4 Qué debe probar el usuario en el teléfono
+
+1. Abre la app y entra a **Cuentas y préstamos**: verifica que **Stori tdc** muestra cero pagos vencidos y su recordatorio **"Pago tarjeta Stori tdc"** apunta al **4 de enero**, mientras **"Corte de tarjeta: Stori tdc"** aparece como aviso informativo del día **12** en `$0.00`.
+2. Revisa **TDC Mercado pago** en **Pagos programados**: verifica que su recordatorio **"Pago tarjeta TDC Mercado pago"** ya refleja el monto calculado para no generar intereses (y no `$0.00`) junto con su aviso de corte informativo.
+3. Revisa **Nu** y tus compras a **Meses Sin Intereses (MSI)**: confirma que las MSI muestran su día de pago real (día **25** en Nu, día **4** en Stori) y que ninguna MSI aparece en el banner de **"pagos vencidos"** de Inicio.
+4. Edita una compra a MSI existente en **Pagos programados**: comprueba que si no tenía fecha de primer pago sigue vacía (no pone la fecha de hoy) y que el campo **Día de pago mensual** muestra el día de pago de la tarjeta bloqueado para evitar errores.
+
+
 
 

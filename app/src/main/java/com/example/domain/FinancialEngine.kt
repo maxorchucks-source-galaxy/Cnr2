@@ -1402,7 +1402,8 @@ object FinancialEngine {
     ob: ObligationEntity,
     cardAccount: AccountEntity?,
     purchaseDateIso: String = todayISO(),
-    totalFinancedCents: Cents? = null
+    totalFinancedCents: Cents? = null,
+    assignDefaultDueDateIfMissing: Boolean = true
   ): ObligationEntity {
     if (cardAccount == null || cardAccount.type != "CREDIT") return ob
     if (ob.type != "DEBT_INSTALLMENT" || ob.isCutoffNotice) return ob
@@ -1415,10 +1416,14 @@ object FinancialEngine {
       ob.amountCents
     }
     val resolvedDueDate = ob.dueDate?.takeIf { isValidIsoDate(it) }
-      ?: defaultFirstInstallmentDueDateForCard(cardAccount, purchaseDateIso)
-    val resolvedDayOfMonth = ob.dayOfMonth
+      ?: if (assignDefaultDueDateIfMissing) {
+        defaultFirstInstallmentDueDateForCard(cardAccount, purchaseDateIso)
+      } else {
+        null
+      }
+    val resolvedDayOfMonth = cardAccount.paymentDueDay?.takeIf { it in 1..31 }
       ?: parseIsoDateOrNull(resolvedDueDate)?.dayOfMonth
-      ?: cardAccount.paymentDueDay
+      ?: ob.dayOfMonth
       ?: cardAccount.cutoffDay
 
     return ob.copy(
@@ -1564,7 +1569,13 @@ object FinancialEngine {
       }
 
       "BIMONTHLY" -> {
-        val targetDay = ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+        val targetDay = when {
+          cardAccount?.type == "CREDIT" && ob.isCutoffNotice ->
+            cardAccount.cutoffDay?.takeIf { it in 1..31 } ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+          cardAccount?.type == "CREDIT" && (ob.totalInstallments != null || !ob.isCutoffNotice) ->
+            cardAccount.paymentDueDay?.takeIf { it in 1..31 } ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+          else -> ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+        }
         val anchor = resolveBimonthlyAnchorMonth(ob)
         val refYm = YearMonth.from(refDate)
         val currentBimesterDueYm = if (isBimonthlyDueMonth(ob, refYm.year, refYm.monthValue)) {
@@ -1612,7 +1623,14 @@ object FinancialEngine {
       }
 
       else -> {
-        val targetDay = ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+        val isCreditCard = cardAccount?.type == "CREDIT"
+        val targetDay = when {
+          isCreditCard && ob.isCutoffNotice ->
+            cardAccount?.cutoffDay?.takeIf { it in 1..31 } ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+          isCreditCard && (ob.totalInstallments != null || !ob.isCutoffNotice) ->
+            cardAccount?.paymentDueDay?.takeIf { it in 1..31 } ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+          else -> ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+        }
         val refYm = YearMonth.from(refDate)
         val parsedLastPaidYm = ob.lastPaidKey
           ?.takeIf { it.startsWith("M-") && it.length == 9 }
@@ -1622,16 +1640,36 @@ object FinancialEngine {
             if (y != null && m != null && m in 1..12) YearMonth.of(y, m) else null
           }
 
-        val startYm = when {
-          explicitDue != null && !explicitDue.isBefore(refDate) -> YearMonth.from(explicitDue)
-          parsedLastPaidYm != null && ChronoUnit.MONTHS.between(parsedLastPaidYm, refYm) in 0L..(maxSteps - 2).toLong() ->
-            parsedLastPaidYm
-          explicitDue != null && explicitDue.isBefore(refDate) &&
-            ChronoUnit.MONTHS.between(YearMonth.from(explicitDue), refYm) <= (maxSteps - 2).toLong() ->
-            YearMonth.from(explicitDue)
-          cardAccount != null && cardAccount.type == "CREDIT" && cardAccount.cutoffDay != null && cardAccount.cutoffDay in 1..31 ->
-            YearMonth.from(statementCycleDueDate(cardAccount.cutoffDay, cardAccount.paymentDueDay ?: targetDay, referenceDateIso))
-          else -> refYm
+        val startYm = if (isCreditCard && cardAccount != null) {
+          when {
+            ob.isCutoffNotice -> {
+              val thisMonthCutoff = refYm.atDay(resolveEffectiveDayOfMonth(refYm, targetDay))
+              if (!thisMonthCutoff.isBefore(refDate)) refYm else refYm.plusMonths(1)
+            }
+            cardAccount.cutoffDay != null && cardAccount.cutoffDay in 1..31 -> {
+              val cycleDue = statementCycleDueDate(cardAccount.cutoffDay, targetDay, referenceDateIso)
+              val cycleDueYm = YearMonth.from(cycleDue)
+              if (ob.totalInstallments != null && explicitDue != null && explicitDue.isAfter(cycleDue)) {
+                YearMonth.from(explicitDue)
+              } else {
+                cycleDueYm
+              }
+            }
+            explicitDue != null && !explicitDue.isBefore(refDate) -> YearMonth.from(explicitDue)
+            parsedLastPaidYm != null && ChronoUnit.MONTHS.between(parsedLastPaidYm, refYm) in 0L..(maxSteps - 2).toLong() ->
+              parsedLastPaidYm
+            else -> refYm
+          }
+        } else {
+          when {
+            explicitDue != null && !explicitDue.isBefore(refDate) -> YearMonth.from(explicitDue)
+            parsedLastPaidYm != null && ChronoUnit.MONTHS.between(parsedLastPaidYm, refYm) in 0L..(maxSteps - 2).toLong() ->
+              parsedLastPaidYm
+            explicitDue != null && explicitDue.isBefore(refDate) &&
+              ChronoUnit.MONTHS.between(YearMonth.from(explicitDue), refYm) <= (maxSteps - 2).toLong() ->
+              YearMonth.from(explicitDue)
+            else -> refYm
+          }
         }
 
         var ym = startYm
@@ -2661,13 +2699,14 @@ object FinancialEngine {
 
     for (item in activeObs) {
       if (!item.paid) {
-        if (!item.obligation.isCutoffNotice && item.days < 0) {
+        val linkedAcc = item.obligation.linkedAccountId?.let { accountsById[it] }
+        val isCreditMsi = linkedAcc?.type == "CREDIT" && item.obligation.totalInstallments != null
+        if (!item.obligation.isCutoffNotice && !isCreditMsi && item.days < 0) {
           overdue.add(item)
         }
         if (item.days <= 14) {
           next14.add(item)
           if (!item.obligation.isCutoffNotice) {
-            val linkedAcc = item.obligation.linkedAccountId?.let { accountsById[it] }
             if (item.obligation.type == "INCOME") {
               val occurrencesIn14Days = if (item.obligation.frequency == "WEEKLY" && item.days in 0..7) 2L else 1L
               upcomingIncCents += item.obligation.amountCents * occurrencesIn14Days
