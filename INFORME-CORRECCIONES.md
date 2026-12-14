@@ -1258,6 +1258,103 @@ Configuration cache entry reused.
 3. Revisa **Nu** y tus compras a **Meses Sin Intereses (MSI)**: confirma que las MSI muestran su día de pago real (día **25** en Nu, día **4** en Stori) y que ninguna MSI aparece en el banner de **"pagos vencidos"** de Inicio.
 4. Edita una compra a MSI existente en **Pagos programados**: comprueba que si no tenía fecha de primer pago sigue vacía (no pone la fecha de hoy) y que el campo **Día de pago mensual** muestra el día de pago de la tarjeta bloqueado para evitar errores.
 
+---
+
+## 21. Reglas por tarjeta: fecha límite, pago mínimo y protección MSI (`v6.2.16` / `versionCode 26`, BD `v9`)
+
+> **Confirmación explícita de alcance:** NO se modificaron saldos de cuentas ni movimientos existentes, ni el orden de aplicación en `payCreditCardTransaction`, ni las fórmulas de `computeCreditCardStatementSummary` (salvo `minimumPaymentCents` cuando `minimumPaymentFixedCents != null`), ni las reglas de reparación 6.2.15 (únicamente adaptadas a la fuente única de fecha límite), ni `LOAN` / `DEPARTMENTAL_CREDIT`. Se ejecutó una migración aditiva segura Room **`8 → 9`** (`MIGRATION_8_9`, sin `fallbackToDestructiveMigration`).
+
+### 21.1 Cambios implementados por punto (Partes A–D y BD v9)
+
+1. **Parte A — Regla de fecha límite por tarjeta (`paymentDueDay` vs `paymentDueDaysAfterCutoff`):**
+   - Agregada columna `paymentDueDaysAfterCutoff: Int? = null` en `AccountEntity`, `EntityMoneyAdapters.kt`, `BackupAndAiHelper.kt`, `PreMigrationBackupManager.kt` y `MIGRATION_8_9`.
+   - Fuente única de verdad en `FinancialEngine`: `effectiveDueDateFromCutoffDate`, `statementCycleDueDate(account, ...)`, `nextStatementCycleDueDate(account, ...)`, `effectiveCardPaymentDueDay(account, ...)`, `creditDueRuleSummaryLabel(account, ...)` y `creditCardCalendarPaymentDaysInMonth(account, ym)`.
+   - Propagado a `nextUnpaidDueDateIso` (ramas `MONTHLY` y `BIMONTHLY`), `defaultFirstInstallmentDueDateForCard`, `normalizeInstallmentObligationForCreditCard`, `creditStatementCycleKey`, `FlujoControlDao.reconcileAndRepairCreditCardObligationsTransaction`, `MainViewModel.saveAccount`, `NotificationReceiver`, `NotificationLogTracker`, `CalendarScreen`, `ObligationsScreen`, `AccountsScreen`, `AccountCarouselComponents` y `WidgetChartBitmapRenderer`.
+   - En `AccountFormDialog` (`Dialogs.kt`): selector de chips **"Día fijo"** vs **"Días después del corte"** que muestra un solo campo y persiste únicamente la regla elegida (`null` en la otra), más ayuda en vivo `"Corte {día} → límite {día}"`.
+
+2. **Parte B — Pago mínimo fijo por tarjeta (`minimumPaymentFixedCents`):**
+   - Agregada columna `minimumPaymentFixedCents: Cents? = null` en `AccountEntity` (`AccountMoneyBridge` en `Money.kt`), `EntityMoneyAdapters.kt`, respaldos JSON y `MIGRATION_8_9`.
+   - Actualizado `FinancialEngine.creditMinimumPaymentCents`: cuando `minimumPaymentFixedCents != null` (`>= 0`), calcula `min(paymentNoInterestCents, max(0L, minimumPaymentFixedCents) + msiPeriodChargeCents)`; cuando es `null`, conserva intacta la fórmula porcentual.
+   - Conectado en `computeCreditCardStatementSummary` y `PayCardDialog` (`Dialogs.kt`).
+   - Agregado campo opcional `"Pago mínimo fijo ($) (opcional, vacío = porcentaje)"` en `AccountFormDialog` (vacío guarda `null`).
+
+3. **Parte C — Protección MSI en tarjetas `CREDIT`:**
+   - En `FlujoControlDao.confirmObligationTransaction` y `MainViewModel.confirmObligation`: se rechaza cualquier confirmación directa de obligaciones con `totalInstallments != null` vinculadas a tarjetas `CREDIT` con el mensaje `"Las mensualidades de esta tarjeta avanzan solas al registrar el pago de la tarjeta"`, conservando intactos `LOAN` y `DEPARTMENTAL_CREDIT`.
+   - En `ConfirmObligationDialog` (`Dialogs.kt`) y `MainActivity`: al abrir confirmación sobre una mensualidad MSI de tarjeta `CREDIT`, muestra el diálogo protector `"Las mensualidades de esta tarjeta avanzan solas al registrar el pago de la tarjeta"` con botón **"Pagar tarjeta"** (abre `PayCardDialog`) y **"Cancelar"**.
+   - En `ObligationFormDialog` (`Dialogs.kt`): debajo de `"Cuotas ya pagadas"` (`obligation_paid_installments_input`), muestra permanentemente la advertencia `"En tarjetas, las cuotas avanzan al pagar la tarjeta. Editar este número a mano puede descuadrar el pago para no generar intereses."` sin bloquear la edición manual.
+
+4. **Parte D — Subtítulo honesto en el checkbox de `AccountFormDialog` (`Dialogs.kt`):**
+   - Cuando una tarjeta `CREDIT` no tiene pago mensual fijo, el subtítulo reemplaza `"Usa deuda actual de la tarjeta: $X"` por `"Usa el pago para no generar intereses calculado • Día límite de pago: {día} de cada mes"` o `"Usa el pago para no generar intereses calculado • Fecha límite: {N} días después del corte"`.
+
+5. **Versión y esquema Room (`app/build.gradle.kts`, `FlujoControlDatabase.kt`):**
+   - Subido a **`versionCode = 26`**, **`versionName = "6.2.16"`**, **`CURRENT_VERSION = 9`**.
+   - `MIGRATION_8_9` registrada en los 3 builders (`getDatabase`, `restoreIntoRecoveryDatabase`, `promoteRecoveryDatabaseToPrimary`).
+   - Esquema `app/schemas/com.example.data.local.FlujoControlDatabase/9.json` generado por KSP (`27,948 bytes`, `identityHash = e27f982639e6feb67afdfedc355bef35`).
+
+### 21.2 Lista de archivos modificados / agregados
+
+- `app/build.gradle.kts` (`versionCode = 26`, `versionName = "6.2.16"`)
+- `app/src/main/java/com/example/domain/Money.kt`
+- `app/src/main/java/com/example/data/local/Entities.kt`
+- `app/src/main/java/com/example/data/local/EntityMoneyAdapters.kt`
+- `app/src/main/java/com/example/data/local/PreMigrationBackupManager.kt`
+- `app/src/main/java/com/example/domain/BackupAndAiHelper.kt`
+- `app/src/main/java/com/example/data/local/FlujoControlDatabase.kt`
+- `app/src/main/java/com/example/domain/FinancialEngine.kt`
+- `app/src/main/java/com/example/data/local/FlujoControlDao.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/NotificationReceiver.kt`
+- `app/src/main/java/com/example/NotificationLogTracker.kt`
+- `app/src/main/java/com/example/widget/WidgetChartBitmapRenderer.kt`
+- `app/src/main/java/com/example/ui/screens/CalendarScreen.kt`
+- `app/src/main/java/com/example/ui/screens/ObligationsScreen.kt`
+- `app/src/main/java/com/example/ui/screens/AccountsScreen.kt`
+- `app/src/main/java/com/example/ui/components/AccountCarouselComponents.kt`
+- `app/src/main/java/com/example/ui/components/Dialogs.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/schemas/com.example.data.local.FlujoControlDatabase/9.json` *(generado por KSP)*
+- `app/src/test/java/com/example/PhaseReglasTarjeta636Test.kt` *(nuevo)*
+- `INFORME-CORRECCIONES.md` y `HISTORIAL-INFORMES.md`
+
+### 21.3 Verificación acotada y compilación
+
+- **Pruebas acotadas ejecutadas (`./gradlew testDebugUnitTest --tests "*PhaseReglasTarjeta636Test*" --console=plain`):**
+
+```text
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+w: file:///app/applet/app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt:111:68 'val fontIndexAsInt: Int' is deprecated. Deprecated in Java.
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 1m
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`TEST-com.example.PhaseReglasTarjeta636Test.xml`):** **`9` tests (`0` failures, `0` errors, `0` skipped, `15.913s`)**:
+  - `caso1_nuReal_13DiasPostCorte_sinAtrasoEl14Dic_yLimite28Dic` (`0.138s`)
+  - `caso2_storiReal_diaFijo5_minimoFijo100MasMsi47687_yTopes` (`0.113s`)
+  - `caso3_mercadoPagoRegresion_sinMinimoFijo_conservaFormulaPorcentual` (`6.446s`)
+  - `caso4_proteccionMsiCredit_daoViewModelDialogsYPartD` (`5.361s`)
+  - `caso4b_obligationFormDialog_advertenciaMsiYEdicionPermitida` (`1.28s`)
+  - `caso4c_accountFormDialog_reglasFechaLimiteMinimoFijoYPartD` (`1.003s`)
+  - `caso4d_accountFormDialog_minimoFijoVacio_guardaNull` (`0.705s`)
+  - `caso5_migracionRoom8a9_preservaDatos_backupRoundTrip_version26YSchema9Json` (`0.236s`)
+  - `caso6_idempotenciaAutoReparacion_enTarjetaConDiasPostCorte` (`0.143s`)
+
+- **Compilación debug (`compile_applet`):** `Build succeeded - the applet is compiled`.
+- **Compilación release + R8 (`./gradlew :app:minifyReleaseWithR8 --console=plain`):** `BUILD SUCCESSFUL` (todas las tareas de compilación release y shrinking R8 completadas sin errores de ProGuard/R8).
+
+### 21.4 Qué debe probar el usuario en el teléfono
+
+- **(a) Stori tdc:** edita **Stori tdc**, elige **"Día fijo"** = `5` y pon **"Pago mínimo fijo ($)"** = `100`, guarda y abre **Pagar tarjeta** o revisa la tarjeta en **Cuentas**: el pago mínimo debe mostrar `$576.87` (`$100` fijos + `$476.87` de mensualidades) y fecha límite día `5` (`5 ene`).
+- **(b) Nu tdc:** edita **Nu tdc**, cambia la regla a **"Días después del corte"** = `13` (observa la ayuda `"Corte 15 nov/dic → límite 28 nov/dic"`), guarda y verifica que desaparece cualquier atraso falso y la fecha límite apunta al **28 dic**.
+- **(c) Checkbox en Cuenta:** al editar una tarjeta sin pago mensual fijo, verifica que el checkbox ya no dice `"Usa deuda actual de la tarjeta"`, sino `"Usa el pago para no generar intereses calculado • ..."`.
+- **(d) Protección MSI:** entra a editar una compra MSI en tarjeta para ver la advertencia bajo `"Cuotas ya pagadas"`, y confirma que las MSI de tarjeta no permiten confirmación directa individual sino mediante el flujo **"Pagar tarjeta"**.
+
+
 
 
 

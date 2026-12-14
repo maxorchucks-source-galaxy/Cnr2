@@ -721,8 +721,8 @@ fun ObligationsScreen(
                   modifier = Modifier.testTag("cutoff_notice_badge_${ob.id}")
                 ) {
                   Text(
-                    text = if (linkedAccount?.paymentDueDay != null) {
-                      "Aviso de corte • Pago el día ${linkedAccount.paymentDueDay}"
+                    text = if (linkedAccount != null && (linkedAccount.paymentDueDay != null || linkedAccount.paymentDueDaysAfterCutoff != null)) {
+                      "Aviso de corte • Pago ${FinancialEngine.creditDueRuleSummaryLabel(linkedAccount)}"
                     } else {
                       "Aviso de corte (no es un pago)"
                     },

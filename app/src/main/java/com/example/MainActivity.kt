@@ -2229,7 +2229,8 @@ fun FlujoControlNativeApp(
       accounts = state.accounts,
       accountCategories = state.accountCategories,
       onDismiss = { confirmingObligation = null },
-      onConfirm = { targetOb, accId, chosenCat -> vm.confirmObligation(targetOb, accId, chosenCat) }
+      onConfirm = { targetOb, accId, chosenCat -> vm.confirmObligation(targetOb, accId, chosenCat) },
+      onPayCreditCard = { targetAcc -> payDebtTarget = targetAcc }
     )
   }
 

@@ -34,7 +34,9 @@ data class AccountEntity(
   @ColumnInfo(name = "catAnual") override val catBps: Int? = null,
   val color: String = "#3b82f6",
   val imageUrl: String? = null,
-  val status: String = "ACTIVE" // ACTIVE, CANCELLED
+  val status: String = "ACTIVE", // ACTIVE, CANCELLED
+  val paymentDueDaysAfterCutoff: Int? = null,
+  @ColumnInfo(name = "minimumPaymentFixedCents") override val minimumPaymentFixedCents: Cents? = null
 ) : AccountMoneyBridge {
   val isDebtType: Boolean
     get() = type in listOf("CREDIT", "LOAN", "DEPARTMENTAL_CREDIT", "CREDIT_DEPT")

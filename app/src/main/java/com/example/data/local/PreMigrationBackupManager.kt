@@ -165,6 +165,8 @@ object PreMigrationBackupManager {
         c.nullableMoneyVal("creditLimit", isCentsSchema)?.let { put("creditLimit", it) }
         c.nullableInt("cutoffDay")?.let { put("cutoffDay", it) }
         c.nullableInt("paymentDueDay")?.let { put("paymentDueDay", it) }
+        c.nullableInt("paymentDueDaysAfterCutoff")?.let { put("paymentDueDaysAfterCutoff", it) }
+        c.nullableMoneyVal("minimumPaymentFixedCents", isCentsSchema)?.let { put("minimumPaymentFixed", it) }
         c.nullableStr("endDate")?.let { put("endDate", it) }
         c.nullableMoneyVal("apr", isCentsSchema)?.let { put("apr", it) }
         put("color", c.str("color", "#3b82f6"))

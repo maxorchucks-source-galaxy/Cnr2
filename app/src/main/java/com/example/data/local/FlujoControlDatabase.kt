@@ -51,7 +51,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
   }
 
   companion object {
-    const val CURRENT_VERSION = 8
+    const val CURRENT_VERSION = 9
 
     @Volatile
     private var INSTANCE: FlujoControlDatabase? = null
@@ -545,6 +545,19 @@ abstract class FlujoControlDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_8_9 = object : Migration(8, 9) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        runAuditedMigration(db, fromVersion = 8, toVersion = 9) { sqlDb ->
+          sqlDb.execSQL(
+            "ALTER TABLE `accounts` ADD COLUMN `paymentDueDaysAfterCutoff` INTEGER DEFAULT NULL"
+          )
+          sqlDb.execSQL(
+            "ALTER TABLE `accounts` ADD COLUMN `minimumPaymentFixedCents` INTEGER DEFAULT NULL"
+          )
+        }
+      }
+    }
+
     fun getDatabase(context: Context): FlujoControlDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE?.let { return@synchronized it }
@@ -572,7 +585,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
           PreMigrationBackupManager.DB_NAME
         )
           .openHelperFactory(encryptedFactory)
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
           .build()
 
         val verifiedInstance = try {
@@ -626,7 +639,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
         RECOVERY_DB_NAME
       )
         .openHelperFactory(encryptedFactory)
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
         .build()
 
       val categoriesToSave = if (bundle.accountCategories.isNotEmpty()) {
@@ -826,7 +839,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
             RECOVERY_DB_NAME
           )
             .openHelperFactory(fallbackEncryptedFactory)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
             .build()
 
           fallbackDb.openHelper.writableDatabase

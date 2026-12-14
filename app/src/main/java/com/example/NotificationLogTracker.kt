@@ -35,11 +35,12 @@ object NotificationLogTracker {
 
       val title = NotificationReceiver.buildTitleForObligation(ob)
       val hideAmounts = ReminderNotificationWorker.isHideNotificationAmountsEnabled(context)
-      val linkedDueDay = ob.linkedAccountId?.let { dao.getAccountById(it)?.paymentDueDay }
+      val linkedAccount = ob.linkedAccountId?.let { dao.getAccountById(it) }
       val body = NotificationReceiver.buildMessageForObligation(
         ob = ob,
         hideAmounts = hideAmounts,
-        paymentDueDay = linkedDueDay
+        paymentDueDay = linkedAccount?.paymentDueDay,
+        cardAccount = linkedAccount
       )
 
       val existing = dao.getLatestScheduledNotificationForObligation(ob.id)

@@ -889,6 +889,11 @@ interface FlujoControlDao {
       )
     }
     val linkedAcc = currentOb.linkedAccountId?.let { getAccountById(it) }
+    if (linkedAcc?.type == "CREDIT" && currentOb.totalInstallments != null) {
+      throw AccountingValidationException(
+        "Las mensualidades de esta tarjeta avanzan solas al registrar el pago de la tarjeta"
+      )
+    }
     if (FinancialEngine.isObligationPaidThisPeriod(currentOb, mov.date, linkedAcc)) {
       throw AccountingValidationException("Ya está pagada en este periodo")
     }
@@ -1865,7 +1870,8 @@ interface FlujoControlDao {
       it.status == "ACTIVE" &&
         it.type == "CREDIT" &&
         it.cutoffDay != null && it.cutoffDay in 1..31 &&
-        it.paymentDueDay != null && it.paymentDueDay in 1..31
+        ((it.paymentDueDay != null && it.paymentDueDay in 1..31) ||
+          (it.paymentDueDaysAfterCutoff != null && it.paymentDueDaysAfterCutoff in 1..31))
     }
     if (creditCards.isEmpty()) return CreditCardObligationRepairResult()
 
@@ -1878,9 +1884,9 @@ interface FlujoControlDao {
     var autoPaymentAmountUpdatedCount = 0
 
     for (acc in creditCards) {
+      val cutoffDay = acc.cutoffDay ?: continue
+      val paymentDueDay = FinancialEngine.effectiveCardPaymentDueDay(acc, referenceDateIso) ?: continue
       cardsProcessed++
-      val cutoffDay = acc.cutoffDay!!
-      val paymentDueDay = acc.paymentDueDay!!
       var cardMsiRepaired = 0
       var cardCutoffConverted = 0
       var cardCutoffDupDeleted = 0

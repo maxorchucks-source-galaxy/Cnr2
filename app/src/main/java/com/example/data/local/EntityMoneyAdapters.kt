@@ -24,7 +24,9 @@ fun AccountEntity(
   catAnual: Double? = null,
   color: String = "#3b82f6",
   imageUrl: String? = null,
-  status: String = "ACTIVE"
+  status: String = "ACTIVE",
+  paymentDueDaysAfterCutoff: Int? = null,
+  minimumPaymentFixed: Double? = null
 ): AccountEntity = AccountEntity(
   id = id,
   name = name,
@@ -41,7 +43,9 @@ fun AccountEntity(
   catBps = catAnual?.toBps(),
   color = color,
   imageUrl = imageUrl,
-  status = status
+  status = status,
+  paymentDueDaysAfterCutoff = paymentDueDaysAfterCutoff,
+  minimumPaymentFixedCents = minimumPaymentFixed?.toCents()
 )
 
 fun AccountEntity.copy(
@@ -60,7 +64,9 @@ fun AccountEntity.copy(
   catAnual: Double? = this.catAnual,
   color: String = this.color,
   imageUrl: String? = this.imageUrl,
-  status: String = this.status
+  status: String = this.status,
+  paymentDueDaysAfterCutoff: Int? = this.paymentDueDaysAfterCutoff,
+  minimumPaymentFixed: Double? = this.minimumPaymentFixed
 ): AccountEntity = AccountEntity(
   id = id,
   name = name,
@@ -77,7 +83,9 @@ fun AccountEntity.copy(
   catBps = catAnual?.toBps(),
   color = color,
   imageUrl = imageUrl,
-  status = status
+  status = status,
+  paymentDueDaysAfterCutoff = paymentDueDaysAfterCutoff,
+  minimumPaymentFixedCents = minimumPaymentFixed?.toCents()
 )
 
 fun MovementEntity(

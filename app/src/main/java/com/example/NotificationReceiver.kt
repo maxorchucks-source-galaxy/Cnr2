@@ -198,7 +198,17 @@ class NotificationReceiver : BroadcastReceiver() {
           .removePrefix("Corte de tarjeta")
           .trim()
           .ifBlank { ob.title }
-        val dueSuffix = paymentDueDay?.let { " Tu fecha límite de pago es el día $it." } ?: ""
+        val resolvedDueDay = cardAccount?.takeIf { it.type == "CREDIT" }
+          ?.let { FinancialEngine.effectiveCardPaymentDueDay(it) }
+          ?: paymentDueDay
+        val dueSuffix = when {
+          cardAccount?.type == "CREDIT" && cardAccount.paymentDueDaysAfterCutoff != null && cardAccount.cutoffDay != null -> {
+            val effDate = FinancialEngine.statementCycleDueDate(cardAccount)
+            " Tu fecha límite de pago es el ${FinancialEngine.formatShortDayMonth(effDate.toString())} (${cardAccount.paymentDueDaysAfterCutoff} días después del corte)."
+          }
+          resolvedDueDay != null -> " Tu fecha límite de pago es el día $resolvedDueDay."
+          else -> ""
+        }
         return "Aviso: hoy es el corte de tu tarjeta $cardLabel. Esto no es un pago.$dueSuffix"
       }
       val dueIso = FinancialEngine.nextUnpaidDueDateIso(ob, cardAccount = cardAccount)

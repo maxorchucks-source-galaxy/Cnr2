@@ -26,9 +26,11 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -114,7 +116,27 @@ fun AccountFormDialog(
   var balance by remember { mutableStateOf(initialAccount?.balance?.toString() ?: "0") }
   var creditLimit by remember { mutableStateOf(initialAccount?.creditLimit?.toString() ?: "20000") }
   var cutoffDay by remember { mutableStateOf(initialAccount?.cutoffDay?.toString() ?: "15") }
+  val initialDueRuleMode = if (
+    initialAccount?.type == "CREDIT" &&
+    initialAccount.paymentDueDaysAfterCutoff != null &&
+    initialAccount.paymentDueDaysAfterCutoff in 1..31
+  ) {
+    "AFTER_CUTOFF"
+  } else {
+    "FIXED_DAY"
+  }
+  var dueDateRuleMode by remember { mutableStateOf(initialDueRuleMode) }
   var paymentDueDay by remember { mutableStateOf(initialAccount?.paymentDueDay?.toString() ?: "5") }
+  var paymentDueDaysAfterCutoff by remember {
+    mutableStateOf(initialAccount?.paymentDueDaysAfterCutoff?.toString() ?: "13")
+  }
+  var minimumPaymentFixed by remember {
+    mutableStateOf(
+      initialAccount?.minimumPaymentFixed?.let { v ->
+        if (v % 1.0 == 0.0) v.toLong().toString() else String.format(Locale.US, "%.2f", v)
+      } ?: ""
+    )
+  }
   var totalOriginal by remember { mutableStateOf(initialAccount?.totalOriginal?.toString() ?: "15000") }
   var monthlyPayment by remember {
     mutableStateOf(
@@ -208,6 +230,24 @@ fun AccountFormDialog(
       Spacer(modifier = Modifier.width(8.dp))
       Button(
         onClick = {
+          val parsedCutoffDay = if (type == "CREDIT") cutoffDay.toIntOrNull()?.coerceIn(1, 31) else null
+          val parsedFixedDueDay = when {
+            type == "CREDIT" && dueDateRuleMode == "FIXED_DAY" ->
+              paymentDueDay.toIntOrNull()?.coerceIn(1, 31)
+            type in listOf("LOAN", "DEPARTMENTAL_CREDIT") ->
+              paymentDueDay.toIntOrNull()?.coerceIn(1, 31)
+            else -> null
+          }
+          val parsedAfterCutoffDays = if (type == "CREDIT" && dueDateRuleMode == "AFTER_CUTOFF") {
+            paymentDueDaysAfterCutoff.toIntOrNull()?.coerceIn(1, 31)
+          } else {
+            null
+          }
+          val parsedMinimumFixed = if (type == "CREDIT") {
+            Money.parseDecimalInput(minimumPaymentFixed)?.takeIf { it >= 0.0 }
+          } else {
+            null
+          }
           val entity = AccountEntity(
             id = accountId,
             name = name.ifBlank { "$bankName ${FinancialEngine.accountTypeLabel(type)}" },
@@ -217,8 +257,10 @@ fun AccountFormDialog(
             totalOriginal = if (type in listOf("LOAN", "DEPARTMENTAL_CREDIT")) Money.parseDecimalInput(totalOriginal) else null,
             monthlyPayment = if (type in listOf("CREDIT", "LOAN", "DEPARTMENTAL_CREDIT")) Money.parseDecimalInput(monthlyPayment) else null,
             creditLimit = if (type == "CREDIT") Money.parseDecimalInput(creditLimit) else null,
-            cutoffDay = if (type == "CREDIT") cutoffDay.toIntOrNull()?.coerceIn(1, 31) else null,
-            paymentDueDay = if (type in listOf("CREDIT", "LOAN", "DEPARTMENTAL_CREDIT")) paymentDueDay.toIntOrNull()?.coerceIn(1, 31) else null,
+            cutoffDay = parsedCutoffDay,
+            paymentDueDay = parsedFixedDueDay,
+            paymentDueDaysAfterCutoff = parsedAfterCutoffDays,
+            minimumPaymentFixed = parsedMinimumFixed,
             endDate = endDate.takeIf { it.isNotBlank() && FinancialEngine.isValidIsoDate(it) },
             apr = if (type in listOf("CREDIT", "LOAN", "DEPARTMENTAL_CREDIT")) Money.parseDecimalInput(apr)?.coerceIn(0.0, 200.0) else null,
             color = color,
@@ -354,22 +396,85 @@ fun AccountFormDialog(
           onValueChange = { cutoffDay = it },
           label = { Text("Día de corte (1-31)") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-          modifier = Modifier.weight(1f),
+          modifier = Modifier.weight(1f).testTag("credit_cutoff_day_input"),
           singleLine = true
         )
-        OutlinedTextField(
-          value = paymentDueDay,
-          onValueChange = { paymentDueDay = it },
-          label = { Text("Día límite pago (1-31)") },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-          modifier = Modifier.weight(1f),
-          singleLine = true
+        if (dueDateRuleMode == "FIXED_DAY") {
+          OutlinedTextField(
+            value = paymentDueDay,
+            onValueChange = { paymentDueDay = it },
+            label = { Text("Día límite pago (1-31)") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.weight(1f).testTag("credit_payment_due_day_input"),
+            singleLine = true
+          )
+        } else {
+          OutlinedTextField(
+            value = paymentDueDaysAfterCutoff,
+            onValueChange = { paymentDueDaysAfterCutoff = it },
+            label = { Text("Días después del corte") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.weight(1f).testTag("credit_payment_due_days_after_cutoff_input"),
+            singleLine = true
+          )
+        }
+      }
+      Text(
+        text = "Regla de fecha límite de pago",
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+      )
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+      ) {
+        FilterChip(
+          selected = dueDateRuleMode == "FIXED_DAY",
+          onClick = { dueDateRuleMode = "FIXED_DAY" },
+          label = { Text("Día fijo", fontSize = 12.sp) },
+          modifier = Modifier.testTag("credit_due_rule_fixed_chip")
+        )
+        FilterChip(
+          selected = dueDateRuleMode == "AFTER_CUTOFF",
+          onClick = { dueDateRuleMode = "AFTER_CUTOFF" },
+          label = { Text("Días después del corte", fontSize = 12.sp) },
+          modifier = Modifier.testTag("credit_due_rule_after_cutoff_chip")
+        )
+      }
+      val previewTodayIso = remember { FinancialEngine.todayISO() }
+      val previewCutoffInt = cutoffDay.toIntOrNull()?.coerceIn(1, 31)
+      val previewFixedInt = if (dueDateRuleMode == "FIXED_DAY") paymentDueDay.toIntOrNull()?.coerceIn(1, 31) else null
+      val previewAfterInt = if (dueDateRuleMode == "AFTER_CUTOFF") paymentDueDaysAfterCutoff.toIntOrNull()?.coerceIn(1, 31) else null
+      if (previewCutoffInt != null && (previewFixedInt != null || previewAfterInt != null)) {
+        val lastCut = FinancialEngine.lastCutoffDate(previewCutoffInt, previewTodayIso)
+        val effectiveDue = FinancialEngine.effectiveDueDateFromCutoffDate(
+          cutoffDate = lastCut,
+          paymentDueDay = previewFixedInt,
+          paymentDueDaysAfterCutoff = previewAfterInt
+        )
+        val cutShort = FinancialEngine.formatShortDayMonth(lastCut.toString())
+        val dueShort = FinancialEngine.formatShortDayMonth(effectiveDue.toString())
+        Text(
+          text = "Corte $cutShort → límite $dueShort",
+          fontSize = 11.5.sp,
+          fontWeight = FontWeight.SemiBold,
+          color = BluePrimaryDark,
+          modifier = Modifier.testTag("credit_effective_due_helper_text")
         )
       }
       OutlinedTextField(
+        value = minimumPaymentFixed,
+        onValueChange = { minimumPaymentFixed = it },
+        label = { Text("Pago mínimo fijo ($) (opcional, vacío = porcentaje)") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        modifier = Modifier.fillMaxWidth().testTag("credit_minimum_payment_fixed_input"),
+        singleLine = true
+      )
+      OutlinedTextField(
         value = monthlyPayment,
         onValueChange = { monthlyPayment = it },
-        label = { Text("Pago mensual fijo ($) (opcional, vacío = usa deuda actual)") },
+        label = { Text("Pago mensual fijo ($) (opcional, vacío = pago sin intereses)") },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         modifier = Modifier.fillMaxWidth().testTag("credit_monthly_payment_input"),
         singleLine = true
@@ -447,9 +552,14 @@ fun AccountFormDialog(
         val amtDesc = if (fixedMonthlyVal != null) {
           "Monto mensual fijo: $${monthlyPayment}"
         } else {
-          "Usa deuda actual de la tarjeta: $${balance.ifBlank { "0" }}"
+          "Usa el pago para no generar intereses calculado"
         }
-        "$amtDesc • Día límite de pago: ${paymentDueDay.ifBlank { "5" }} de cada mes" +
+        val dueDesc = if (dueDateRuleMode == "AFTER_CUTOFF") {
+          "Fecha límite: ${paymentDueDaysAfterCutoff.ifBlank { "13" }} días después del corte"
+        } else {
+          "Día límite de pago: ${paymentDueDay.ifBlank { "5" }} de cada mes"
+        }
+        "$amtDesc • $dueDesc" +
           if (endDate.isNotBlank()) " (Fin: $endDate)" else ""
       } else {
         "Vincula automáticamente la cuota de $${monthlyPayment.ifBlank { "0" }} el día ${paymentDueDay.ifBlank { "15" }} de cada mes" +
@@ -1105,7 +1215,8 @@ fun PayCardDialog(
     FinancialEngine.creditMinimumPaymentCents(
       totalDebtCents = noInterestCents,
       revolvingBalanceCents = billedRevolvingCents,
-      msiPeriodChargeCents = effectiveMsiCents
+      msiPeriodChargeCents = effectiveMsiCents,
+      minimumPaymentFixedCents = debtAccount.minimumPaymentFixedCents
     )
   } else 0L
 
@@ -1632,8 +1743,7 @@ fun ObligationFormDialog(
   val currentCycleDueIso = remember(linkedAccount, referencePurchaseIso) {
     if (linkedAccount?.type == "CREDIT") {
       FinancialEngine.statementCycleDueDate(
-        cutoffDay = linkedAccount.cutoffDay,
-        paymentDueDay = linkedAccount.paymentDueDay,
+        account = linkedAccount,
         referenceDateIso = referencePurchaseIso
       ).toString()
     } else null
@@ -1641,25 +1751,33 @@ fun ObligationFormDialog(
   val nextCycleDueIso = remember(linkedAccount, referencePurchaseIso) {
     if (linkedAccount?.type == "CREDIT") {
       FinancialEngine.nextStatementCycleDueDate(
-        cutoffDay = linkedAccount.cutoffDay,
-        paymentDueDay = linkedAccount.paymentDueDay,
+        account = linkedAccount,
         referenceDateIso = referencePurchaseIso
       ).toString()
     } else null
   }
 
-  // Al elegir tarjeta CREDIT en un plan nuevo, prellenar automáticamente dayOfMonth = paymentDueDay y primer vencimiento (dueDate)
+  // Al elegir tarjeta CREDIT en un plan nuevo, prellenar automáticamente dayOfMonth = regla efectiva y primer vencimiento (dueDate)
   LaunchedEffect(linkedAccount?.id, type, isNew) {
     if (isNew && type == "DEBT_INSTALLMENT" && linkedAccount?.type == "CREDIT") {
-      val preferredDueDay = linkedAccount.paymentDueDay ?: linkedAccount.cutoffDay ?: 15
+      val preferredDueDay = FinancialEngine.effectiveCardPaymentDueDay(linkedAccount, referencePurchaseIso)
+        ?: linkedAccount.cutoffDay ?: 15
       dayOfMonth = preferredDueDay.toString()
       dueDate = FinancialEngine.defaultFirstInstallmentDueDateForCard(linkedAccount, referencePurchaseIso)
     }
   }
 
-  // Sincronizar siempre el día de pago mensual con paymentDueDay cuando la obligación está vinculada a una TDC
-  LaunchedEffect(linkedAccount?.id, linkedAccount?.paymentDueDay, initialObligation?.isCutoffNotice) {
-    val cardPayDay = linkedAccount?.paymentDueDay
+  // Sincronizar siempre el día de pago mensual con la fecha límite efectiva cuando la obligación está vinculada a una TDC
+  LaunchedEffect(
+    linkedAccount?.id,
+    linkedAccount?.paymentDueDay,
+    linkedAccount?.paymentDueDaysAfterCutoff,
+    linkedAccount?.cutoffDay,
+    initialObligation?.isCutoffNotice
+  ) {
+    val cardPayDay = if (linkedAccount?.type == "CREDIT") {
+      FinancialEngine.effectiveCardPaymentDueDay(linkedAccount, referencePurchaseIso)
+    } else null
     if (linkedAccount?.type == "CREDIT" && cardPayDay != null && cardPayDay in 1..31 && initialObligation?.isCutoffNotice != true) {
       dayOfMonth = cardPayDay.toString()
     }
@@ -1761,15 +1879,21 @@ fun ObligationFormDialog(
             isCreditCardPlan -> dueDate.trim().takeIf { FinancialEngine.isValidIsoDate(it) }
             else -> initialObligation?.dueDate
           }
+          val effectiveCreditDueDay = if (linkedAccount?.type == "CREDIT") {
+            FinancialEngine.effectiveCardPaymentDueDay(
+              linkedAccount,
+              normalizedFirstDueDate ?: referencePurchaseIso
+            )
+          } else null
           val isCreditCardDayFixed = linkedAccount?.type == "CREDIT" &&
-            linkedAccount.paymentDueDay != null &&
+            effectiveCreditDueDay != null &&
             initialObligation?.isCutoffNotice != true
           val resolvedDayOfMonth = if (frequency in listOf("MONTHLY", "BIMONTHLY")) {
             if (isCreditCardDayFixed) {
-              linkedAccount!!.paymentDueDay!!.coerceIn(1, 31)
+              effectiveCreditDueDay!!.coerceIn(1, 31)
             } else {
               val fromFirstDue = if (isCreditCardPlan) FinancialEngine.parseIsoDateOrNull(normalizedFirstDueDate)?.dayOfMonth else null
-              (dayOfMonth.toIntOrNull() ?: fromFirstDue ?: linkedAccount?.paymentDueDay ?: 15).coerceIn(1, 31)
+              (dayOfMonth.toIntOrNull() ?: fromFirstDue ?: effectiveCreditDueDay ?: 15).coerceIn(1, 31)
             }
           } else null
 
@@ -1865,6 +1989,25 @@ fun ObligationFormDialog(
             .testTag("obligation_paid_installments_input"),
           singleLine = true
         )
+      }
+      if (linkedAccount?.type == "CREDIT") {
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = AmberAccent.copy(alpha = 0.14f),
+          border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.45f)),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("credit_msi_paid_installments_warning")
+        ) {
+          Text(
+            text = "En tarjetas, las cuotas avanzan al pagar la tarjeta. Editar este número a mano puede descuadrar el pago para no generar intereses.",
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            fontWeight = FontWeight.Medium,
+            color = AmberAccent,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+          )
+        }
       }
     }
 
@@ -2073,7 +2216,7 @@ fun ObligationFormDialog(
             color = MaterialTheme.colorScheme.onSurface
           )
           Text(
-            text = "Corte día ${linkedAccount.cutoffDay ?: "--"} • Fecha límite día ${linkedAccount.paymentDueDay ?: "--"}",
+            text = "Corte día ${linkedAccount.cutoffDay ?: "--"} • Fecha límite ${FinancialEngine.creditDueRuleSummaryLabel(linkedAccount, referencePurchaseIso)}",
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
           )
@@ -2222,11 +2365,14 @@ fun ObligationFormDialog(
         )
       }
       else -> {
+        val creditRuleDueDay = if (linkedAccount?.type == "CREDIT") {
+          FinancialEngine.effectiveCardPaymentDueDay(linkedAccount, referencePurchaseIso)
+        } else null
         val isCreditPaymentDayLocked = linkedAccount?.type == "CREDIT" &&
-          linkedAccount.paymentDueDay != null &&
+          creditRuleDueDay != null &&
           initialObligation?.isCutoffNotice != true
         val displayedDayOfMonth = if (isCreditPaymentDayLocked) {
-          linkedAccount!!.paymentDueDay.toString()
+          creditRuleDueDay.toString()
         } else {
           dayOfMonth
         }
@@ -2245,7 +2391,11 @@ fun ObligationFormDialog(
             )
           },
           supportingText = if (isCreditPaymentDayLocked) {
-            { Text("Sincronizado con la fecha límite de pago de la tarjeta (día ${linkedAccount!!.paymentDueDay}).") }
+            {
+              Text(
+                "Sincronizado con la fecha límite de la tarjeta (${FinancialEngine.creditDueRuleSummaryLabel(linkedAccount!!, referencePurchaseIso)})."
+              )
+            }
           } else null,
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
           modifier = Modifier
@@ -2362,11 +2512,55 @@ fun ConfirmObligationDialog(
   accounts: List<AccountEntity>,
   accountCategories: List<AccountCategoryEntity> = emptyList(),
   onDismiss: () -> Unit,
-  onConfirm: (ObligationEntity, String, String) -> Unit
+  onConfirm: (ObligationEntity, String, String) -> Unit,
+  onPayCreditCard: ((AccountEntity) -> Unit)? = null
 ) {
   val activeAccounts = remember(accounts) { accounts.filter { it.status != "CANCELLED" } }
   val linkedAccount = remember(obligation, activeAccounts) {
     activeAccounts.find { it.id == obligation.linkedAccountId }
+  }
+
+  if (linkedAccount?.type == "CREDIT" && obligation.totalInstallments != null) {
+    AlertDialog(
+      onDismissRequest = onDismiss,
+      modifier = Modifier.testTag("credit_msi_block_dialog"),
+      title = {
+        Text(
+          text = "Mensualidad de tarjeta protegida",
+          fontWeight = FontWeight.Bold
+        )
+      },
+      text = {
+        Text(
+          text = "Las mensualidades de esta tarjeta avanzan solas al registrar el pago de la tarjeta",
+          fontSize = 13.5.sp,
+          lineHeight = 19.sp
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            onDismiss()
+            onPayCreditCard?.invoke(linkedAccount)
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
+          modifier = Modifier.testTag("credit_msi_block_pay_card_button")
+        ) {
+          Icon(Icons.Default.CreditCard, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Pagar tarjeta", fontWeight = FontWeight.Bold)
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = onDismiss,
+          modifier = Modifier.testTag("credit_msi_block_cancel_button")
+        ) {
+          Text("Cancelar")
+        }
+      }
+    )
+    return
   }
 
   // If the obligation is a DEBT_INSTALLMENT linked to a DEPARTMENTAL_CREDIT or LOAN,

@@ -617,7 +617,7 @@ fun CreditCardVisual(
             color = pillBg
           ) {
             Text(
-              text = "Fecha límite: día ${account.paymentDueDay ?: "--"}",
+              text = "Fecha límite: ${FinancialEngine.creditDueRuleSummaryLabel(account)}",
               fontSize = 11.sp,
               fontWeight = FontWeight.SemiBold,
               color = onCard,

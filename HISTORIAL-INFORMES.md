@@ -1041,6 +1041,15 @@ Configuration cache entry reused.
 - **Resumen:** Transacción idempotente `reconcileAndRepairCreditCardObligationsTransaction` en `MainViewModel.init` y `navigateTo(ACCOUNTS)` que repara `dayOfMonth = paymentDueDay` en MSI legacy, convierte avisos `"Corte de tarjeta..."` con `isCutoffNotice = false` (o limpia duplicados sin tocar obligaciones custom del usuario), garantiza el par singleton corte/pago y actualiza `"Pago tarjeta X"` con `paymentNoInterestCents`; `nextUnpaidDueDateIso` ajustado a `cutoffDay`/`paymentDueDay` según tipo de obligación con `cardAccount` en worker/receiver; MSI de tarjetas `CREDIT` excluidos de `overdue` en motor, UI, notificaciones y widget; `ObligationFormDialog` conserva `dueDate = null` al editar y bloquea `dayOfMonth` al `paymentDueDay` de la tarjeta; y `normalizeInstallmentObligationForCreditCard` prioriza `paymentDueDay`.
 - **Verificación acotada (`PhaseCorreccionTarjetas635Test` 6/6 + `PhaseCorreccionVencidos631Test.vencido_01..06` 6/6):** **`12` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas)** + `compile_applet` exitoso + `minifyReleaseWithR8` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §20.
 
+---
+
+## 22. Reglas por tarjeta: fecha límite, pago mínimo y protección MSI (`v6.2.16` / `code 26`, BD `v9`)
+
+- **Versión:** `versionCode = 26`, `versionName = "6.2.16"`, Room **`CURRENT_VERSION = 9`** con migración aditiva `MIGRATION_8_9` registrada en los 3 builders y esquema `app/schemas/com.example.data.local.FlujoControlDatabase/9.json`. Sin cambios en saldos, movimientos, `payCreditCardTransaction`, `LOAN` ni `DEPARTMENTAL_CREDIT`.
+- **Resumen:** Agregado `paymentDueDaysAfterCutoff` en `AccountEntity` con selector `"Día fijo"` vs `"Días después del corte"` + ayuda en vivo en `AccountFormDialog` y fuente única de fecha límite en `FinancialEngine` (DAO, ViewModel, worker, receiver, calendario y UI); agregado `minimumPaymentFixedCents` para mínimo bancario `min(noInterest, fijo + MSI)` conservando fórmula porcentual cuando es `null`; protección integral de cuotas MSI en `CREDIT` (rechazo en DAO/ViewModel, diálogo protector con `"Pagar tarjeta"` en `ConfirmObligationDialog` y advertencia bajo `"Cuotas ya pagadas"` en `ObligationFormDialog`); y corrección del subtítulo del checkbox en `AccountFormDialog` (`"Usa el pago para no generar intereses calculado"`).
+- **Verificación acotada (`./gradlew testDebugUnitTest --tests "*PhaseReglasTarjeta636Test*" --console=plain`):** **`9` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `15.913s`)** + `compile_applet` exitoso + `:app:minifyReleaseWithR8` exitoso. Ver detalle completo y checklist manual en `INFORME-CORRECCIONES.md` §21.
+
+
 
 
 

@@ -138,7 +138,7 @@ object WidgetChartBitmapRenderer {
     val cutoffDays = mutableSetOf<Int>()
     accounts.filter { it.status != "CANCELLED" && it.type == "CREDIT" }.forEach { acc ->
       acc.cutoffDay?.let { cutoffDays.add(FinancialEngine.resolveEffectiveDayOfMonth(ym, it)) }
-      acc.paymentDueDay?.let { paymentDays.add(FinancialEngine.resolveEffectiveDayOfMonth(ym, it)) }
+      paymentDays.addAll(FinancialEngine.creditCardCalendarPaymentDaysInMonth(acc, ym))
     }
     val dateFmt = DateTimeFormatter.ISO_LOCAL_DATE
     for (day in 1..ym.lengthOfMonth()) {

@@ -213,6 +213,7 @@ interface AccountMoneyBridge {
   val totalOriginalCents: Cents?
   val monthlyPaymentCents: Cents?
   val creditLimitCents: Cents?
+  val minimumPaymentFixedCents: Cents?
   val aprBps: Int?
   val catBps: Int?
 
@@ -231,6 +232,10 @@ interface AccountMoneyBridge {
   @get:Ignore
   val creditLimit: Double?
     get() = creditLimitCents?.toPesos()
+
+  @get:Ignore
+  val minimumPaymentFixed: Double?
+    get() = minimumPaymentFixedCents?.toPesos()
 
   @get:Ignore
   val apr: Double?

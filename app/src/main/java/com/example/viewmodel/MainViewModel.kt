@@ -1857,6 +1857,10 @@ class MainViewModel(
           showError("El día límite de pago debe estar entre 1 y 31.")
           return@launch
         }
+        if (account.paymentDueDaysAfterCutoff != null && account.paymentDueDaysAfterCutoff !in 1..31) {
+          showError("Los días después del corte deben estar entre 1 y 31.")
+          return@launch
+        }
         if (!account.endDate.isNullOrBlank() && !FinancialEngine.isValidIsoDate(account.endDate)) {
           showError("La fecha de fin del crédito debe tener formato válido YYYY-MM-DD.")
           return@launch
@@ -1939,6 +1943,12 @@ class MainViewModel(
                 "Abono ${account.name}"
               }
 
+              val effectiveDueDay = if (account.type == "CREDIT") {
+                FinancialEngine.effectiveCardPaymentDueDay(account, todayIso) ?: 5
+              } else {
+                account.paymentDueDay ?: 15
+              }
+
               val syncedOb = ObligationEntity(
                 id = existingOb?.id ?: FinancialEngine.uid(),
                 title = existingOb?.title ?: defaultObTitle,
@@ -1946,7 +1956,7 @@ class MainViewModel(
                 category = chosenCat,
                 amountCents = maxOf(0L, monthlyAmtCents),
                 frequency = "MONTHLY",
-                dayOfMonth = (account.paymentDueDay ?: if (account.type == "CREDIT") 5 else 15).coerceIn(1, 31),
+                dayOfMonth = effectiveDueDay.coerceIn(1, 31),
                 dueDate = account.endDate,
                 totalInstallments = totalInst,
                 paidInstallments = paidInst,
@@ -1964,6 +1974,20 @@ class MainViewModel(
                 "Accounts",
                 "saveAccount autoSyncObligation(type=${account.type}, accountId=${account.id}, reusedExisting=${existingOb != null}, totalInstallments=$totalInst, amountCents=$monthlyAmtCents)"
               )
+            }
+          }
+
+          if (account.type == "CREDIT") {
+            val effectiveMsiDueDay = FinancialEngine.effectiveCardPaymentDueDay(account, todayIso)
+            if (effectiveMsiDueDay != null) {
+              val currentObsForCard = dao.getObligationsForAccount(account.id)
+              currentObsForCard.forEach { ob ->
+                if (!ob.done && !ob.isCutoffNotice && ob.type == "DEBT_INSTALLMENT" &&
+                  ob.totalInstallments != null && ob.dayOfMonth != effectiveMsiDueDay
+                ) {
+                  dao.upsertObligation(ob.copy(dayOfMonth = effectiveMsiDueDay))
+                }
+              }
             }
           }
 
@@ -2354,6 +2378,11 @@ class MainViewModel(
           }
 
           val linkedDebtAcc = obligation.linkedAccountId?.let { dao.getAccountById(it) }
+          if (linkedDebtAcc?.type == "CREDIT" && obligation.totalInstallments != null) {
+            throw AccountingValidationException(
+              "Las mensualidades de esta tarjeta avanzan solas al registrar el pago de la tarjeta"
+            )
+          }
           if (obligation.type == "DEBT_INSTALLMENT" && (linkedDebtAcc == null || !linkedDebtAcc.isDebtType)) {
             throw AccountingValidationException("Esta obligación es una cuota de deuda: vincula primero la cuenta de deuda o crédito destino antes de confirmar el pago.")
           }

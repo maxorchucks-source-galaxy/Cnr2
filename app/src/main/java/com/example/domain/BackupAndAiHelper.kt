@@ -97,6 +97,8 @@ object BackupAndAiHelper {
       a.creditLimit?.let { o.put("creditLimit", it) }
       a.cutoffDay?.let { o.put("cutoffDay", it) }
       a.paymentDueDay?.let { o.put("paymentDueDay", it) }
+      a.paymentDueDaysAfterCutoff?.let { o.put("paymentDueDaysAfterCutoff", it) }
+      a.minimumPaymentFixed?.let { o.put("minimumPaymentFixed", it) }
       a.endDate?.let { o.put("endDate", it) }
       a.apr?.let { o.put("apr", it) }
       o.put("color", a.color)
@@ -307,6 +309,13 @@ object BackupAndAiHelper {
         val creditLimit = if (o.has("creditLimit") && !o.isNull("creditLimit")) o.optDouble("creditLimit") else null
         val cutoffDay = if (o.has("cutoffDay") && !o.isNull("cutoffDay")) o.optInt("cutoffDay") else null
         val paymentDueDay = if (o.has("paymentDueDay") && !o.isNull("paymentDueDay")) o.optInt("paymentDueDay") else null
+        val paymentDueDaysAfterCutoff =
+          if (o.has("paymentDueDaysAfterCutoff") && !o.isNull("paymentDueDaysAfterCutoff")) o.optInt("paymentDueDaysAfterCutoff") else null
+        val minimumPaymentFixed = when {
+          o.has("minimumPaymentFixed") && !o.isNull("minimumPaymentFixed") -> o.optDouble("minimumPaymentFixed")
+          o.has("minimumPaymentFixedCents") && !o.isNull("minimumPaymentFixedCents") -> o.optLong("minimumPaymentFixedCents").toPesos()
+          else -> null
+        }
         val endDate = o.optString("endDate", "").trim().takeIf { it.isNotBlank() }
         val apr = if (o.has("apr") && !o.isNull("apr")) o.optDouble("apr") else null
         val imageUrl = o.optString("imageUrl", "").trim().takeIf { it.isNotBlank() }
@@ -319,11 +328,18 @@ object BackupAndAiHelper {
             requireValidAmount(it, "accounts.creditLimit", i)
             if (it < 0.0) throw BackupValidationException("accounts[$i].creditLimit no puede ser negativo: $it")
           }
+          minimumPaymentFixed?.let {
+            requireValidAmount(it, "accounts.minimumPaymentFixed", i)
+            if (it < 0.0) throw BackupValidationException("accounts[$i].minimumPaymentFixed no puede ser negativo: $it")
+          }
           cutoffDay?.let {
             if (it !in 1..31) throw BackupValidationException("accounts[$i].cutoffDay fuera de rango (1..31): $it")
           }
           paymentDueDay?.let {
             if (it !in 1..31) throw BackupValidationException("accounts[$i].paymentDueDay fuera de rango (1..31): $it")
+          }
+          paymentDueDaysAfterCutoff?.let {
+            if (it !in 1..31) throw BackupValidationException("accounts[$i].paymentDueDaysAfterCutoff fuera de rango (1..31): $it")
           }
           endDate?.let {
             if (!FinancialEnums.isValidStrictIsoDate(it)) {
@@ -356,7 +372,9 @@ object BackupAndAiHelper {
             apr = apr,
             color = o.optString("color", "#2563eb"),
             imageUrl = imageUrl,
-            status = status
+            status = status,
+            paymentDueDaysAfterCutoff = paymentDueDaysAfterCutoff,
+            minimumPaymentFixed = minimumPaymentFixed
           )
         )
       }

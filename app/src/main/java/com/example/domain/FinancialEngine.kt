@@ -1298,33 +1298,117 @@ object FinancialEngine {
   }
 
   /**
+   * Regla 6.2.16 — Única fuente de verdad para la fecha límite de pago a partir de la fecha de corte:
+   * - Si `paymentDueDaysAfterCutoff != null` (`1..31`), suma `N` días naturales a `cutoffDate`.
+   * - Si `paymentDueDay != null` (`1..31`), usa ese día fijo (del mes del corte si es posterior al corte, o del mes siguiente).
+   */
+  fun effectiveDueDateFromCutoffDate(
+    cutoffDate: LocalDate,
+    paymentDueDay: Int?,
+    paymentDueDaysAfterCutoff: Int? = null
+  ): LocalDate {
+    val afterDays = paymentDueDaysAfterCutoff?.takeIf { it in 1..31 }
+    if (afterDays != null) {
+      return cutoffDate.plusDays(afterDays.toLong())
+    }
+    val dueDay = paymentDueDay?.takeIf { it in 1..31 } ?: return cutoffDate
+    val cutYm = YearMonth.from(cutoffDate)
+    val sameMonthDue = cutYm.atDay(resolveEffectiveDayOfMonth(cutYm, dueDay))
+    return if (sameMonthDue.isAfter(cutoffDate)) {
+      sameMonthDue
+    } else {
+      val nextYm = cutYm.plusMonths(1)
+      nextYm.atDay(resolveEffectiveDayOfMonth(nextYm, dueDay))
+    }
+  }
+
+  /**
    * Auditoría bancaria (Bloque 1.3) — Fecha límite de pago correspondiente al último corte cerrado.
-   * Ejemplo: corte día 12, pago día 4:
-   * - En 2026-11-04 o 2026-11-05 -> último corte fue 2026-10-12 -> fecha límite 2026-11-04 (ciclo M-2026-11).
-   * - En 2026-11-12, 2026-11-15 o 2026-11-20 -> último corte es 2026-11-12 -> fecha límite 2026-12-04 (ciclo M-2026-12).
-   * - En 2026-12-13 -> último corte es 2026-12-12 -> fecha límite 2027-01-04 (ciclo M-2027-01).
+   * Soporta tanto día fijo mensual (`paymentDueDay`) como días después del corte (`paymentDueDaysAfterCutoff`).
    */
   fun statementCycleDueDate(
     cutoffDay: Int?,
     paymentDueDay: Int?,
-    referenceDateIso: String = todayISO()
+    referenceDateIso: String = todayISO(),
+    paymentDueDaysAfterCutoff: Int? = null
   ): LocalDate {
     val today = parseIsoDateOrNull(referenceDateIso) ?: todayLocalDate()
     if (cutoffDay != null && cutoffDay in 1..31) {
       val lastCut = lastCutoffDate(cutoffDay, referenceDateIso)
-      val cutYm = YearMonth.from(lastCut)
-      val dueDay = paymentDueDay?.takeIf { it in 1..31 } ?: cutoffDay
-      val sameMonthDue = cutYm.atDay(resolveEffectiveDayOfMonth(cutYm, dueDay))
-      return if (sameMonthDue.isAfter(lastCut)) {
-        sameMonthDue
-      } else {
-        val nextYm = cutYm.plusMonths(1)
-        nextYm.atDay(resolveEffectiveDayOfMonth(nextYm, dueDay))
-      }
+      return effectiveDueDateFromCutoffDate(lastCut, paymentDueDay, paymentDueDaysAfterCutoff)
     }
     val ym = YearMonth.from(today)
-    val dueDay = paymentDueDay?.takeIf { it in 1..31 } ?: today.dayOfMonth
+    val dueDay = paymentDueDay?.takeIf { it in 1..31 }
+      ?: paymentDueDaysAfterCutoff?.takeIf { it in 1..31 }
+      ?: today.dayOfMonth
     return ym.atDay(resolveEffectiveDayOfMonth(ym, dueDay))
+  }
+
+  fun statementCycleDueDate(
+    account: AccountEntity,
+    referenceDateIso: String = todayISO()
+  ): LocalDate = statementCycleDueDate(
+    cutoffDay = account.cutoffDay,
+    paymentDueDay = account.paymentDueDay,
+    referenceDateIso = referenceDateIso,
+    paymentDueDaysAfterCutoff = account.paymentDueDaysAfterCutoff
+  )
+
+  fun effectiveCardPaymentDueDay(
+    account: AccountEntity,
+    referenceDateIso: String = todayISO()
+  ): Int? {
+    val afterDays = account.paymentDueDaysAfterCutoff?.takeIf { it in 1..31 }
+    if (afterDays != null) {
+      if (account.cutoffDay != null && account.cutoffDay in 1..31) {
+        return statementCycleDueDate(account, referenceDateIso).dayOfMonth
+      }
+      return afterDays
+    }
+    return account.paymentDueDay?.takeIf { it in 1..31 }
+  }
+
+  fun creditDueRuleSummaryLabel(
+    account: AccountEntity,
+    referenceDateIso: String = todayISO()
+  ): String {
+    val afterDays = account.paymentDueDaysAfterCutoff?.takeIf { it in 1..31 }
+    return if (afterDays != null) {
+      if (account.cutoffDay != null && account.cutoffDay in 1..31) {
+        val eff = statementCycleDueDate(account, referenceDateIso)
+        "$afterDays días post-corte (día ${eff.dayOfMonth})"
+      } else {
+        "$afterDays días post-corte"
+      }
+    } else {
+      "día ${account.paymentDueDay ?: "--"}"
+    }
+  }
+
+  fun creditCardCalendarPaymentDaysInMonth(
+    account: AccountEntity,
+    ym: YearMonth
+  ): Set<Int> {
+    if (account.type == "CREDIT" && account.cutoffDay != null && account.cutoffDay in 1..31 &&
+      (account.paymentDueDaysAfterCutoff != null || account.paymentDueDay != null)
+    ) {
+      val result = LinkedHashSet<Int>(2)
+      for (cutYm in listOf(ym.minusMonths(1), ym)) {
+        val cutDate = cutYm.atDay(resolveEffectiveDayOfMonth(cutYm, account.cutoffDay))
+        val dueDate = effectiveDueDateFromCutoffDate(
+          cutoffDate = cutDate,
+          paymentDueDay = account.paymentDueDay,
+          paymentDueDaysAfterCutoff = account.paymentDueDaysAfterCutoff
+        )
+        if (YearMonth.from(dueDate) == ym) {
+          result.add(dueDate.dayOfMonth)
+        }
+      }
+      return result
+    }
+    return account.paymentDueDay?.takeIf { it in 1..31 }?.let {
+      setOf(resolveEffectiveDayOfMonth(ym, it))
+    } ?: emptySet()
   }
 
   /**
@@ -1345,26 +1429,35 @@ object FinancialEngine {
 
   /**
    * Auditoría de producción (Bloque 3.1) — Fecha límite de pago del SIGUIENTE corte (posterior al corte actual).
-   * Ejemplo: Nu corte 15, pago 25, en 2026-11-22 -> próximo corte es 2026-12-15 -> fecha límite 2026-12-25.
    */
   fun nextStatementCycleDueDate(
     cutoffDay: Int?,
     paymentDueDay: Int?,
-    referenceDateIso: String = todayISO()
+    referenceDateIso: String = todayISO(),
+    paymentDueDaysAfterCutoff: Int? = null
   ): LocalDate {
     val nextCut = nextCutoffDate(cutoffDay, referenceDateIso)
     return statementCycleDueDate(
       cutoffDay = cutoffDay,
       paymentDueDay = paymentDueDay,
-      referenceDateIso = nextCut.format(strictIsoFormatter)
+      referenceDateIso = nextCut.format(strictIsoFormatter),
+      paymentDueDaysAfterCutoff = paymentDueDaysAfterCutoff
     )
   }
 
+  fun nextStatementCycleDueDate(
+    account: AccountEntity,
+    referenceDateIso: String = todayISO()
+  ): LocalDate = nextStatementCycleDueDate(
+    cutoffDay = account.cutoffDay,
+    paymentDueDay = account.paymentDueDay,
+    referenceDateIso = referenceDateIso,
+    paymentDueDaysAfterCutoff = account.paymentDueDaysAfterCutoff
+  )
+
   /**
    * Auditoría de producción (Bloque 2.1) — Calcula automáticamente el primer vencimiento (`dueDate`)
-   * de una compra a meses en tarjeta `CREDIT` según la fecha de la compra y el día de corte:
-   * - Si la compra ocurrió `<= lastCutoffDate`: entra al corte que cierra ese día (ej. 15 nov -> pago 25 nov).
-   * - Si la compra ocurrió `> lastCutoffDate`: entra al PRÓXIMO corte (ej. 17 nov con corte 15 -> corte 15 dic -> pago 25 dic).
+   * de una compra a meses en tarjeta `CREDIT` según la fecha de la compra y la regla de vencimiento.
    */
   fun defaultFirstInstallmentDueDateForCard(
     account: AccountEntity,
@@ -1372,17 +1465,17 @@ object FinancialEngine {
   ): String {
     val purchaseDate = parseIsoDateOrNull(purchaseDateIso) ?: todayLocalDate()
     val cutoff = account.cutoffDay
-    val dueDay = account.paymentDueDay ?: cutoff
     if (cutoff != null && cutoff in 1..31) {
       val lastCut = lastCutoffDate(cutoff, purchaseDateIso)
       val firstDue = if (!purchaseDate.isAfter(lastCut)) {
-        statementCycleDueDate(cutoff, dueDay, purchaseDateIso)
+        statementCycleDueDate(account, purchaseDateIso)
       } else {
-        nextStatementCycleDueDate(cutoff, dueDay, purchaseDateIso)
+        nextStatementCycleDueDate(account, purchaseDateIso)
       }
       return firstDue.format(strictIsoFormatter)
     }
-    val candidate = statementCycleDueDate(cutoff, dueDay, purchaseDateIso)
+    val dueDay = effectiveCardPaymentDueDay(account, purchaseDateIso) ?: cutoff
+    val candidate = statementCycleDueDate(cutoff, dueDay, purchaseDateIso, account.paymentDueDaysAfterCutoff)
     val resolved = if (candidate.isBefore(purchaseDate)) {
       val nextYm = YearMonth.from(candidate).plusMonths(1)
       nextYm.atDay(resolveEffectiveDayOfMonth(nextYm, dueDay))
@@ -1421,7 +1514,7 @@ object FinancialEngine {
       } else {
         null
       }
-    val resolvedDayOfMonth = cardAccount.paymentDueDay?.takeIf { it in 1..31 }
+    val resolvedDayOfMonth = effectiveCardPaymentDueDay(cardAccount, resolvedDueDate ?: purchaseDateIso)
       ?: parseIsoDateOrNull(resolvedDueDate)?.dayOfMonth
       ?: ob.dayOfMonth
       ?: cardAccount.cutoffDay
@@ -1481,7 +1574,8 @@ object FinancialEngine {
     val cycleDue = statementCycleDueDate(
       cutoffDay = account.cutoffDay,
       paymentDueDay = account.paymentDueDay ?: ob?.dayOfMonth,
-      referenceDateIso = referenceDateIso
+      referenceDateIso = referenceDateIso,
+      paymentDueDaysAfterCutoff = account.paymentDueDaysAfterCutoff
     )
     val cycleDueIso = cycleDue.format(strictIsoFormatter)
     return if (ob != null) {
@@ -1569,11 +1663,49 @@ object FinancialEngine {
       }
 
       "BIMONTHLY" -> {
+        val afterCutoffDays = cardAccount?.takeIf { it.type == "CREDIT" && !ob.isCutoffNotice }
+          ?.paymentDueDaysAfterCutoff?.takeIf { it in 1..31 }
+        val cardCutoff = cardAccount?.cutoffDay?.takeIf { it in 1..31 }
+        if (afterCutoffDays != null && cardCutoff != null) {
+          val lastCut = lastCutoffDate(cardCutoff, referenceDateIso)
+          val cycleDue = effectiveDueDateFromCutoffDate(lastCut, null, afterCutoffDays)
+          var cutYm = YearMonth.from(lastCut)
+          if (ob.totalInstallments != null && explicitDue != null && explicitDue.isAfter(cycleDue)) {
+            var probeYm = YearMonth.from(explicitDue).minusMonths(2)
+            for (s in 0..4) {
+              val probeCut = probeYm.atDay(resolveEffectiveDayOfMonth(probeYm, cardCutoff))
+              val probeDue = effectiveDueDateFromCutoffDate(probeCut, null, afterCutoffDays)
+              if (!probeDue.isBefore(explicitDue)) {
+                cutYm = probeYm
+                break
+              }
+              probeYm = probeYm.plusMonths(1)
+            }
+          }
+          for (i in 0 until maxSteps * 2) {
+            val cutDate = cutYm.atDay(resolveEffectiveDayOfMonth(cutYm, cardCutoff))
+            val candidate = effectiveDueDateFromCutoffDate(cutDate, null, afterCutoffDays)
+            if (isBimonthlyDueMonth(ob, candidate.year, candidate.monthValue)) {
+              val iso = candidate.format(strictIsoFormatter)
+              val key = periodKey(ob, iso)
+              if (!isPeriodKeyCovered(ob.lastPaidKey, key)) {
+                return iso
+              }
+            }
+            cutYm = cutYm.plusMonths(1)
+          }
+          return effectiveDueDateFromCutoffDate(
+            cutYm.atDay(resolveEffectiveDayOfMonth(cutYm, cardCutoff)),
+            null,
+            afterCutoffDays
+          ).format(strictIsoFormatter)
+        }
+
         val targetDay = when {
           cardAccount?.type == "CREDIT" && ob.isCutoffNotice ->
             cardAccount.cutoffDay?.takeIf { it in 1..31 } ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
           cardAccount?.type == "CREDIT" && (ob.totalInstallments != null || !ob.isCutoffNotice) ->
-            cardAccount.paymentDueDay?.takeIf { it in 1..31 } ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+            effectiveCardPaymentDueDay(cardAccount, referenceDateIso) ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
           else -> ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
         }
         val anchor = resolveBimonthlyAnchorMonth(ob)
@@ -1624,11 +1756,48 @@ object FinancialEngine {
 
       else -> {
         val isCreditCard = cardAccount?.type == "CREDIT"
+        val afterCutoffDays = if (isCreditCard && !ob.isCutoffNotice) {
+          cardAccount?.paymentDueDaysAfterCutoff?.takeIf { it in 1..31 }
+        } else null
+        val cardCutoff = cardAccount?.cutoffDay?.takeIf { it in 1..31 }
+        if (afterCutoffDays != null && cardCutoff != null) {
+          val lastCut = lastCutoffDate(cardCutoff, referenceDateIso)
+          val cycleDue = effectiveDueDateFromCutoffDate(lastCut, null, afterCutoffDays)
+          var cutYm = YearMonth.from(lastCut)
+          if (ob.totalInstallments != null && explicitDue != null && explicitDue.isAfter(cycleDue)) {
+            var probeYm = YearMonth.from(explicitDue).minusMonths(2)
+            for (s in 0..4) {
+              val probeCut = probeYm.atDay(resolveEffectiveDayOfMonth(probeYm, cardCutoff))
+              val probeDue = effectiveDueDateFromCutoffDate(probeCut, null, afterCutoffDays)
+              if (!probeDue.isBefore(explicitDue)) {
+                cutYm = probeYm
+                break
+              }
+              probeYm = probeYm.plusMonths(1)
+            }
+          }
+          for (i in 0 until maxSteps) {
+            val cutDate = cutYm.atDay(resolveEffectiveDayOfMonth(cutYm, cardCutoff))
+            val candidate = effectiveDueDateFromCutoffDate(cutDate, null, afterCutoffDays)
+            val iso = candidate.format(strictIsoFormatter)
+            val key = periodKey(ob, iso)
+            if (!isPeriodKeyCovered(ob.lastPaidKey, key)) {
+              return iso
+            }
+            cutYm = cutYm.plusMonths(1)
+          }
+          return effectiveDueDateFromCutoffDate(
+            cutYm.atDay(resolveEffectiveDayOfMonth(cutYm, cardCutoff)),
+            null,
+            afterCutoffDays
+          ).format(strictIsoFormatter)
+        }
+
         val targetDay = when {
           isCreditCard && ob.isCutoffNotice ->
             cardAccount?.cutoffDay?.takeIf { it in 1..31 } ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
           isCreditCard && (ob.totalInstallments != null || !ob.isCutoffNotice) ->
-            cardAccount?.paymentDueDay?.takeIf { it in 1..31 } ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
+            cardAccount?.let { effectiveCardPaymentDueDay(it, referenceDateIso) } ?: ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
           else -> ob.dayOfMonth ?: explicitDue?.dayOfMonth ?: refDate.dayOfMonth
         }
         val refYm = YearMonth.from(refDate)
@@ -1647,7 +1816,7 @@ object FinancialEngine {
               if (!thisMonthCutoff.isBefore(refDate)) refYm else refYm.plusMonths(1)
             }
             cardAccount.cutoffDay != null && cardAccount.cutoffDay in 1..31 -> {
-              val cycleDue = statementCycleDueDate(cardAccount.cutoffDay, targetDay, referenceDateIso)
+              val cycleDue = statementCycleDueDate(cardAccount.cutoffDay, targetDay, referenceDateIso, cardAccount.paymentDueDaysAfterCutoff)
               val cycleDueYm = YearMonth.from(cycleDue)
               if (ob.totalInstallments != null && explicitDue != null && explicitDue.isAfter(cycleDue)) {
                 YearMonth.from(explicitDue)
@@ -2179,7 +2348,7 @@ object FinancialEngine {
   ): List<ObligationEntity> {
     if (account.type != "CREDIT") return emptyList()
     val refDate = parseIsoDateOrNull(referenceDateIso) ?: todayLocalDate()
-    val statementDue = statementCycleDueDate(account.cutoffDay, account.paymentDueDay, referenceDateIso)
+    val statementDue = statementCycleDueDate(account, referenceDateIso)
     val statementYm = YearMonth.from(statementDue)
     val refYm = YearMonth.from(refDate)
     val hasValidCutoff = account.cutoffDay != null && account.cutoffDay in 1..31
@@ -2241,12 +2410,17 @@ object FinancialEngine {
   fun creditMinimumPaymentCents(
     totalDebtCents: Cents,
     revolvingBalanceCents: Cents,
-    msiPeriodChargeCents: Cents
+    msiPeriodChargeCents: Cents,
+    minimumPaymentFixedCents: Cents? = null
   ): Cents {
     val safeTotalDebt = max(0L, totalDebtCents)
     if (safeTotalDebt <= 0L) return 0L
-    val safeRevolving = max(0L, revolvingBalanceCents)
     val safeMsiCharge = max(0L, msiPeriodChargeCents)
+    if (minimumPaymentFixedCents != null) {
+      val fixedPlusMsi = max(0L, minimumPaymentFixedCents) + safeMsiCharge
+      return min(safeTotalDebt, fixedPlusMsi)
+    }
+    val safeRevolving = max(0L, revolvingBalanceCents)
     val revolvingPctCents = if (safeRevolving > 0L) {
       BigDecimal.valueOf(safeRevolving)
         .multiply(BigDecimal.valueOf(MIN_PAYMENT_REVOLVING_PCT.toLong()))
@@ -2279,8 +2453,8 @@ object FinancialEngine {
     val lastCut = lastCutoffDate(account.cutoffDay, referenceDateIso)
     val nextCut = nextCutoffDate(account.cutoffDay, referenceDateIso)
     val nextCutIso = nextCut.format(strictIsoFormatter)
-    val dueDate = statementCycleDueDate(account.cutoffDay, account.paymentDueDay, referenceDateIso)
-    val nextCycleDueDate = statementCycleDueDate(account.cutoffDay, account.paymentDueDay, nextCutIso)
+    val dueDate = statementCycleDueDate(account, referenceDateIso)
+    val nextCycleDueDate = statementCycleDueDate(account, nextCutIso)
     val nextCycleDueIso = nextCycleDueDate.format(strictIsoFormatter)
     val nextCycleYm = YearMonth.from(nextCycleDueDate)
     val cycleKey = creditStatementCycleKey(account, null, referenceDateIso)
@@ -2357,7 +2531,8 @@ object FinancialEngine {
     val minimumPaymentCents = creditMinimumPaymentCents(
       totalDebtCents = paymentNoInterestCents,
       revolvingBalanceCents = billedRevolvingCents,
-      msiPeriodChargeCents = msiPeriodChargeCents
+      msiPeriodChargeCents = msiPeriodChargeCents,
+      minimumPaymentFixedCents = account.minimumPaymentFixedCents
     )
     val limitCents = max(0L, account.creditLimitCents ?: 0L)
     val availableCents = max(0L, limitCents - totalDebtCents)

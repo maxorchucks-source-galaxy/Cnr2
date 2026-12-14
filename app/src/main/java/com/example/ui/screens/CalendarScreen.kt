@@ -166,8 +166,18 @@ fun CalendarScreen(
         FinancialEngine.isObligationDueInPeriod(ob, dateIso, excludeAlreadyPaid = true)
       }
 
-      val cutoffs = activeAccounts.filter { it.type == "CREDIT" && it.cutoffDay == d }
-      val dues = activeAccounts.filter { it.isDebtType && it.paymentDueDay == d }
+      val curYm = java.time.YearMonth.of(currentYear, currentMonth + 1)
+      val cutoffs = activeAccounts.filter {
+        it.type == "CREDIT" && it.cutoffDay != null &&
+          FinancialEngine.resolveEffectiveDayOfMonth(curYm, it.cutoffDay) == d
+      }
+      val dues = activeAccounts.filter { acc ->
+        when {
+          acc.type == "CREDIT" -> d in FinancialEngine.creditCardCalendarPaymentDaysInMonth(acc, curYm)
+          acc.isDebtType && acc.paymentDueDay != null -> FinancialEngine.resolveEffectiveDayOfMonth(curYm, acc.paymentDueDay) == d
+          else -> false
+        }
+      }
       val movs = state.movements.filter { it.date == dateIso }
 
       map[d] = DayEventsBundle(
@@ -1031,7 +1041,7 @@ private fun SelectedDayDialog(
                     color = AmberAccent
                   )
                   Text(
-                    text = "Aviso de corte • Día límite pago: ${acc.paymentDueDay ?: "-"} (sin cobro hoy)",
+                    text = "Aviso de corte • Fecha límite: ${FinancialEngine.creditDueRuleSummaryLabel(acc, bundle.dateIso)} (sin cobro hoy)",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                   )

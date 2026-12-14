@@ -1528,7 +1528,7 @@ internal fun AccountCardItem(
               horizontalArrangement = Arrangement.SpaceBetween
             ) {
               Text(
-                text = "Día de corte: ${account.cutoffDay ?: "--"} • Día de pago: ${account.paymentDueDay ?: "--"}",
+                text = "Día de corte: ${account.cutoffDay ?: "--"} • Pago: ${FinancialEngine.creditDueRuleSummaryLabel(account)}",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
               )
