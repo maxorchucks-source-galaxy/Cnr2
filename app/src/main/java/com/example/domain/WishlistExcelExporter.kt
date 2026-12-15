@@ -2,7 +2,10 @@ package com.example.domain
 
 import com.example.data.local.WishlistEntity
 import java.io.ByteArrayOutputStream
+import java.time.LocalDate
+import java.util.Locale
 import org.apache.poi.ss.usermodel.BorderStyle
+import org.apache.poi.ss.usermodel.CellType
 import org.apache.poi.ss.usermodel.FillPatternType
 import org.apache.poi.ss.usermodel.HorizontalAlignment
 import org.apache.poi.ss.usermodel.IndexedColors
@@ -13,11 +16,12 @@ import org.apache.poi.xssf.usermodel.XSSFColor
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
 
 /**
- * Ronda 4 (v6.2.8 / code 18):
+ * Ronda 4 (v6.2.8) + Tiendas JPY (v6.2.19):
  * Exportador binario .xlsx (Apache POI XSSFWorkbook) para Preventas y Deseos.
- * Genera un libro con dos hojas ("Preventas" y "Deseos"), encabezado de fecha,
- * cabeceras con fondo de color en negrita, filas alternadas, anchos automáticos
- * calculados sin depender de java.awt (compatible con Android ART minSdk 24) y fila de totales.
+ * - Fechas reales de Excel (`yyyy-mm-dd`) cuando son ISO válidas.
+ * - Formato específico `¥#,##0` para precios en JPY y `$#,##0.00` para MXN/USD/EUR.
+ * - Totales por moneda sin sumar divisas mezcladas numéricamente.
+ * - Columnas de `¿Fecha estimada?` y `Estado en tienda`.
  */
 object WishlistExcelExporter {
 
@@ -39,7 +43,9 @@ object WishlistExcelExporter {
     "Estado",
     "Enlace",
     "Notas",
-    "Imagen (URL)"
+    "Imagen (URL)",
+    "¿Fecha estimada?",
+    "Estado en tienda"
   )
 
   fun sanitizeExcelPlainText(raw: String): String {
@@ -114,7 +120,10 @@ object WishlistExcelExporter {
     val sheet = workbook.createSheet(sheetName)
     val lastCol = HEADERS.lastIndex
     val maxCharWidths = IntArray(HEADERS.size) { idx -> HEADERS[idx].length }
-    val currencyFormat = workbook.createDataFormat().getFormat("$#,##0.00")
+    val dataFormat = workbook.createDataFormat()
+    val currencyFormat = dataFormat.getFormat("$#,##0.00")
+    val jpyFormat = dataFormat.getFormat("¥#,##0")
+    val dateFormat = dataFormat.getFormat("yyyy-mm-dd")
 
     val titleFont = workbook.createFont().apply {
       bold = true
@@ -151,6 +160,22 @@ object WishlistExcelExporter {
     val oddTextStyle = createDataStyle(workbook, isAlt = true, altBgColor = altBgColor, numericFormat = null)
     val evenMoneyStyle = createDataStyle(workbook, isAlt = false, altBgColor = altBgColor, numericFormat = currencyFormat)
     val oddMoneyStyle = createDataStyle(workbook, isAlt = true, altBgColor = altBgColor, numericFormat = currencyFormat)
+    val evenJpyStyle = createDataStyle(workbook, isAlt = false, altBgColor = altBgColor, numericFormat = jpyFormat)
+    val oddJpyStyle = createDataStyle(workbook, isAlt = true, altBgColor = altBgColor, numericFormat = jpyFormat)
+    val evenDateStyle = createDataStyle(
+      workbook,
+      isAlt = false,
+      altBgColor = altBgColor,
+      numericFormat = dateFormat,
+      alignment = HorizontalAlignment.CENTER
+    )
+    val oddDateStyle = createDataStyle(
+      workbook,
+      isAlt = true,
+      altBgColor = altBgColor,
+      numericFormat = dateFormat,
+      alignment = HorizontalAlignment.CENTER
+    )
 
     val emptyFont = workbook.createFont().apply {
       italic = true
@@ -186,7 +211,19 @@ object WishlistExcelExporter {
       setFillPattern(FillPatternType.SOLID_FOREGROUND)
       setAlignment(HorizontalAlignment.RIGHT)
       setVerticalAlignment(VerticalAlignment.CENTER)
-      dataFormat = currencyFormat
+      this.dataFormat = currencyFormat
+      setBorderTop(BorderStyle.MEDIUM)
+      setBorderBottom(BorderStyle.MEDIUM)
+      setBorderLeft(BorderStyle.THIN)
+      setBorderRight(BorderStyle.THIN)
+    }
+    val totalsJpyStyle = workbook.createCellStyle().apply {
+      setFont(totalsFont)
+      setFillForegroundColor(totalsBgColor)
+      setFillPattern(FillPatternType.SOLID_FOREGROUND)
+      setAlignment(HorizontalAlignment.RIGHT)
+      setVerticalAlignment(VerticalAlignment.CENTER)
+      this.dataFormat = jpyFormat
       setBorderTop(BorderStyle.MEDIUM)
       setBorderBottom(BorderStyle.MEDIUM)
       setBorderLeft(BorderStyle.THIN)
@@ -214,7 +251,6 @@ object WishlistExcelExporter {
     }
 
     var nextRowIndex = 2
-    var sumOriginalPrice = 0.0
     var sumMxnPrice = 0.0
 
     if (items.isEmpty()) {
@@ -230,6 +266,8 @@ object WishlistExcelExporter {
         val isAlt = idx % 2 == 1
         val textStyle = if (isAlt) oddTextStyle else evenTextStyle
         val moneyStyle = if (isAlt) oddMoneyStyle else evenMoneyStyle
+        val jpyStyle = if (isAlt) oddJpyStyle else evenJpyStyle
+        val dateStyle = if (isAlt) oddDateStyle else evenDateStyle
 
         val isAcquired = item.status == "ACQUIRED"
         val effectiveMxn = if (isAcquired && item.finalPaidAmountMxn != null) {
@@ -238,8 +276,9 @@ object WishlistExcelExporter {
           runCatching { convertToMxn(item.price, item.currency) }.getOrDefault(item.price)
         }
         val statusLabel = if (isAcquired) "Comprado" else "Pendiente"
+        val estimatedLabel = if (item.releaseDateEstimated) "Sí" else "No"
+        val normCurrency = item.currency.trim().uppercase(Locale.US)
 
-        sumOriginalPrice += item.price
         sumMxnPrice += effectiveMxn
 
         val row = sheet.createRow(nextRowIndex++).apply { heightInPoints = 20f }
@@ -247,16 +286,16 @@ object WishlistExcelExporter {
         val textValues = mapOf(
           0 to sanitizeExcelPlainText(item.title),
           1 to sanitizeExcelPlainText(item.store),
-          2 to sanitizeExcelPlainText(item.currency),
-          5 to sanitizeExcelPlainText(item.preorderDate),
-          6 to sanitizeExcelPlainText(item.releaseDate),
+          2 to sanitizeExcelPlainText(normCurrency),
           7 to sanitizeExcelPlainText(statusLabel),
           8 to sanitizeExcelPlainText(item.url),
           9 to sanitizeExcelPlainText(item.notes),
-          10 to sanitizeExcelPlainText(item.imageUrl.orEmpty())
+          10 to sanitizeExcelPlainText(item.imageUrl.orEmpty()),
+          11 to sanitizeExcelPlainText(estimatedLabel),
+          12 to sanitizeExcelPlainText(item.storeStatus.orEmpty())
         )
         textValues.forEach { (col, value) ->
-          val cell = row.createCell(col, org.apache.poi.ss.usermodel.CellType.STRING)
+          val cell = row.createCell(col, CellType.STRING)
           cell.setCellValue(value)
           cell.cellStyle = textStyle
           if (value.length > maxCharWidths[col]) {
@@ -264,27 +303,40 @@ object WishlistExcelExporter {
           }
         }
 
+        // Col 5 & 6: Fechas reales en Excel (yyyy-mm-dd) cuando son ISO válidas
+        writeDateCell(row, 5, item.preorderDate, dateStyle, textStyle, maxCharWidths)
+        writeDateCell(row, 6, item.releaseDate, dateStyle, textStyle, maxCharWidths)
+
+        // Col 3: Precio en moneda origen (¥#,##0 para JPY)
         val priceCell = row.createCell(3)
         priceCell.setCellValue(item.price)
-        priceCell.cellStyle = moneyStyle
-        val formattedPriceLen = "$${"%,.2f".format(item.price)}".length
+        priceCell.cellStyle = if (normCurrency == "JPY") jpyStyle else moneyStyle
+        val formattedPriceLen = if (normCurrency == "JPY") {
+          "¥${"%,.0f".format(Locale.US, item.price)}".length
+        } else {
+          "$${"%,.2f".format(Locale.US, item.price)}".length
+        }
         if (formattedPriceLen > maxCharWidths[3]) maxCharWidths[3] = formattedPriceLen
 
+        // Col 4: Equivalente / Pagado en MXN
         val mxnCell = row.createCell(4)
         mxnCell.setCellValue(effectiveMxn)
         mxnCell.cellStyle = moneyStyle
-        val formattedMxnLen = "$${"%,.2f".format(effectiveMxn)}".length
+        val formattedMxnLen = "$${"%,.2f".format(Locale.US, effectiveMxn)}".length
         if (formattedMxnLen > maxCharWidths[4]) maxCharWidths[4] = formattedMxnLen
       }
     }
 
-    // Fila final de totales: cantidad de elementos y suma de precios
+    // Fila final de totales: nunca sumar numéricamente divisas mezcladas
     val totalsRow = sheet.createRow(nextRowIndex).apply { heightInPoints = 22f }
     val countText = "Total: ${items.size} ${if (items.size == 1) "elemento" else "elementos"}"
-    val distinctCurrencies = items.map { it.currency }.distinct()
+    val sumsByCurrency = items
+      .groupBy { it.currency.trim().uppercase(Locale.US).ifBlank { "MXN" } }
+      .mapValues { (_, list) -> list.sumOf { it.price } }
+
     val currencySummary = when {
       items.isEmpty() -> "MXN"
-      distinctCurrencies.size == 1 -> distinctCurrencies.first()
+      sumsByCurrency.size == 1 -> sumsByCurrency.keys.first()
       else -> "Mixta"
     }
 
@@ -302,15 +354,41 @@ object WishlistExcelExporter {
           if (currencySummary.length > maxCharWidths[2]) maxCharWidths[2] = currencySummary.length
         }
         3 -> {
-          cell.setCellValue(sumOriginalPrice)
-          cell.cellStyle = totalsMoneyStyle
-          val len = "$${"%,.2f".format(sumOriginalPrice)}".length
-          if (len > maxCharWidths[3]) maxCharWidths[3] = len
+          when {
+            items.isEmpty() -> {
+              cell.setCellValue(0.0)
+              cell.cellStyle = totalsMoneyStyle
+            }
+            sumsByCurrency.size == 1 -> {
+              val onlyCurr = sumsByCurrency.keys.first()
+              val onlyTotal = sumsByCurrency.values.first()
+              cell.setCellValue(onlyTotal)
+              cell.cellStyle = if (onlyCurr == "JPY") totalsJpyStyle else totalsMoneyStyle
+              val len = if (onlyCurr == "JPY") {
+                "¥${"%,.0f".format(Locale.US, onlyTotal)}".length
+              } else {
+                "$${"%,.2f".format(Locale.US, onlyTotal)}".length
+              }
+              if (len > maxCharWidths[3]) maxCharWidths[3] = len
+            }
+            else -> {
+              val multiSummary = sumsByCurrency.entries.joinToString(" | ") { (curr, total) ->
+                if (curr == "JPY") {
+                  "$curr ${"%,.0f".format(Locale.US, total)}"
+                } else {
+                  "$curr ${"%,.2f".format(Locale.US, total)}"
+                }
+              }
+              cell.setCellValue(multiSummary)
+              cell.cellStyle = totalsLabelStyle
+              if (multiSummary.length > maxCharWidths[3]) maxCharWidths[3] = multiSummary.length
+            }
+          }
         }
         4 -> {
           cell.setCellValue(sumMxnPrice)
           cell.cellStyle = totalsMoneyStyle
-          val len = "$${"%,.2f".format(sumMxnPrice)}".length
+          val len = "$${"%,.2f".format(Locale.US, sumMxnPrice)}".length
           if (len > maxCharWidths[4]) maxCharWidths[4] = len
         }
         else -> cell.cellStyle = totalsLabelStyle
@@ -324,11 +402,48 @@ object WishlistExcelExporter {
     }
   }
 
+  private fun writeDateCell(
+    row: org.apache.poi.ss.usermodel.Row,
+    col: Int,
+    rawDate: String,
+    dateStyle: XSSFCellStyle,
+    textStyle: XSSFCellStyle,
+    maxCharWidths: IntArray
+  ) {
+    val clean = rawDate.trim()
+    val parsedLocalDate = parseStrictIsoLocalDate(clean)
+    when {
+      parsedLocalDate != null -> {
+        val cell = row.createCell(col)
+        cell.setCellValue(parsedLocalDate)
+        cell.cellStyle = dateStyle
+        if (10 > maxCharWidths[col]) maxCharWidths[col] = 10
+      }
+      clean.isBlank() -> {
+        val cell = row.createCell(col, CellType.BLANK)
+        cell.cellStyle = textStyle
+      }
+      else -> {
+        val safe = sanitizeExcelPlainText(clean)
+        val cell = row.createCell(col, CellType.STRING)
+        cell.setCellValue(safe)
+        cell.cellStyle = textStyle
+        if (safe.length > maxCharWidths[col]) maxCharWidths[col] = safe.length
+      }
+    }
+  }
+
+  private fun parseStrictIsoLocalDate(raw: String): LocalDate? {
+    if (!FinancialEnums.isValidStrictIsoDate(raw)) return null
+    return runCatching { LocalDate.parse(raw) }.getOrNull()
+  }
+
   private fun createDataStyle(
     workbook: XSSFWorkbook,
     isAlt: Boolean,
     altBgColor: XSSFColor,
-    numericFormat: Short?
+    numericFormat: Short?,
+    alignment: HorizontalAlignment = if (numericFormat != null) HorizontalAlignment.RIGHT else HorizontalAlignment.LEFT
   ): XSSFCellStyle {
     val font = workbook.createFont().apply {
       fontHeightInPoints = 10
@@ -340,7 +455,7 @@ object WishlistExcelExporter {
         setFillForegroundColor(altBgColor)
         setFillPattern(FillPatternType.SOLID_FOREGROUND)
       }
-      setAlignment(if (numericFormat != null) HorizontalAlignment.RIGHT else HorizontalAlignment.LEFT)
+      setAlignment(alignment)
       setVerticalAlignment(VerticalAlignment.CENTER)
       if (numericFormat != null) {
         dataFormat = numericFormat

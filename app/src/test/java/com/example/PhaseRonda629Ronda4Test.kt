@@ -33,9 +33,9 @@ class PhaseRonda629Ronda4Test {
 
   @Test
   fun r4_01_excelExport_withSampleData_generatesValidXlsxWithTwoSheetsHeadersRowsAndTotals() {
-    assertTrue(BuildConfig.VERSION_CODE >= 18)
+    assertTrue(BuildConfig.VERSION_CODE >= 29)
     assertTrue(BuildConfig.VERSION_NAME.isNotBlank())
-    assertEquals(8, FlujoControlDatabase.CURRENT_VERSION)
+    assertEquals(11, FlujoControlDatabase.CURRENT_VERSION)
 
     val items = listOf(
       WishlistEntity(
@@ -127,7 +127,8 @@ class PhaseRonda629Ronda4Test {
 
         val preTotals = preSheet.getRow(4)
         assertEquals("Total: 2 elementos", preTotals.getCell(0).stringCellValue)
-        assertEquals(12_450.0, preTotals.getCell(3).numericCellValue, 0.01)
+        assertEquals("Mixta", preTotals.getCell(2).stringCellValue)
+        assertEquals("JPY 10,000 | MXN 2,450.00", preTotals.getCell(3).stringCellValue)
         assertEquals(3_800.0, preTotals.getCell(4).numericCellValue, 0.01)
 
         // Verificar hoja 2: Deseos (1 registro -> filas: 0=título, 1=encabezados, 2=dato, 3=totales)

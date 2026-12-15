@@ -204,6 +204,9 @@ object BackupAndAiHelper {
       o.put("notes", w.notes)
       o.put("status", w.status)
       w.imageUrl?.takeIf { it.isNotBlank() }?.let { o.put("imageUrl", it) }
+      if (w.releaseDateEstimated) o.put("releaseDateEstimated", true)
+      w.releaseOriginalLabel?.takeIf { it.isNotBlank() }?.let { o.put("releaseOriginalLabel", it) }
+      w.storeStatus?.takeIf { it.isNotBlank() }?.let { o.put("storeStatus", it) }
       wishArr.put(o)
     }
     root.put("wishlist", wishArr)
@@ -732,6 +735,9 @@ object BackupAndAiHelper {
         }
 
         val rawImageUrl = o.optString("imageUrl", "").trim().takeIf { it.isNotBlank() }
+        val releaseDateEstimated = o.optBoolean("releaseDateEstimated", false)
+        val releaseOriginalLabel = o.optString("releaseOriginalLabel", "").trim().takeIf { it.isNotBlank() }
+        val storeStatus = o.optString("storeStatus", "").trim().takeIf { it.isNotBlank() }
         wishlist.add(
           WishlistEntity(
             id = id,
@@ -745,7 +751,10 @@ object BackupAndAiHelper {
             url = o.optString("url", ""),
             notes = o.optString("notes", ""),
             status = status,
-            imageUrl = rawImageUrl
+            imageUrl = rawImageUrl,
+            releaseDateEstimated = releaseDateEstimated,
+            releaseOriginalLabel = releaseOriginalLabel,
+            storeStatus = storeStatus
           )
         )
       }

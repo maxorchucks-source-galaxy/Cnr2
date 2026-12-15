@@ -95,6 +95,25 @@ import com.example.viewmodel.FlujoUiState
 import com.example.viewmodel.WishlistLinkImportUiState
 import java.util.Locale
 
+internal fun sortWishlistItems(
+  items: List<WishlistEntity>,
+  sortMode: String
+): List<WishlistEntity> {
+  return when (sortMode) {
+    "RELEASE_DATE" -> items.sortedWith(
+      compareBy<WishlistEntity> { it.releaseDate.isBlank() }
+        .thenBy { it.releaseDate }
+    )
+    "PREORDER_DATE" -> items.sortedWith(
+      compareBy<WishlistEntity> { it.preorderDate.isBlank() }
+        .thenBy { it.preorderDate }
+    )
+    else -> items
+  }
+}
+
+private fun itemMxnFallback(item: WishlistEntity): Double = item.price
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WishlistScreen(
@@ -123,14 +142,15 @@ fun WishlistScreen(
 
   var activeSubTab by remember { mutableStateOf("PREORDER") } // PREORDER, WISHLIST
   var statusFilter by remember { mutableStateOf("ALL") } // ALL, PENDING, ACQUIRED
+  var sortMode by remember { mutableStateOf("NONE") } // NONE, RELEASE_DATE, PREORDER_DATE
   var searchQuery by remember { mutableStateOf("") }
 
   var showFormDialog by remember { mutableStateOf(false) }
   var editingItem by remember { mutableStateOf<WishlistEntity?>(null) }
   var acquiringItem by remember { mutableStateOf<WishlistEntity?>(null) }
 
-  val filteredItems = remember(state.wishlist, activeSubTab, statusFilter, searchQuery) {
-    state.wishlist.filter { item ->
+  val filteredItems = remember(state.wishlist, activeSubTab, statusFilter, sortMode, searchQuery) {
+    val base = state.wishlist.filter { item ->
       val matchTab = item.type == activeSubTab
       val matchStatus = when (statusFilter) {
         "PENDING" -> item.status != "ACQUIRED"
@@ -144,18 +164,19 @@ fun WishlistScreen(
         item.notes.lowercase(Locale.getDefault()).contains(q)
       matchTab && matchStatus && matchSearch
     }
+    sortWishlistItems(base, sortMode)
   }
 
   val pendingPreordersTotalMxn = remember(state.wishlist, state.exchangeRates) {
     state.wishlist
       .filter { it.type == "PREORDER" && it.status != "ACQUIRED" }
-      .sumOf { runCatching { onConvertToMxn(it.price, it.currency) }.getOrDefault(it.price) }
+      .sumOf { runCatching { onConvertToMxn(it.price, it.currency) }.getOrDefault(itemMxnFallback(it)) }
   }
 
   val pendingWishlistTotalMxn = remember(state.wishlist, state.exchangeRates) {
     state.wishlist
       .filter { it.type == "WISHLIST" && it.status != "ACQUIRED" }
-      .sumOf { runCatching { onConvertToMxn(it.price, it.currency) }.getOrDefault(it.price) }
+      .sumOf { runCatching { onConvertToMxn(it.price, it.currency) }.getOrDefault(itemMxnFallback(it)) }
   }
 
   val rates = state.exchangeRates
@@ -164,7 +185,8 @@ fun WishlistScreen(
     LazyColumn(
       modifier = Modifier
         .fillMaxSize()
-        .padding(horizontal = 16.dp),
+        .padding(horizontal = 16.dp)
+        .testTag("wishlist_lazy_list"),
       verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
     item { Spacer(modifier = Modifier.height(4.dp)) }
@@ -425,6 +447,39 @@ fun WishlistScreen(
               )
             }
           }
+
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Text(
+              text = "Orden:",
+              fontSize = 11.sp,
+              fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FilterChip(
+              selected = sortMode == "NONE",
+              onClick = { sortMode = "NONE" },
+              label = { Text("Reciente", fontSize = 11.sp) },
+              modifier = Modifier.testTag("wishlist_sort_default")
+            )
+            FilterChip(
+              selected = sortMode == "RELEASE_DATE",
+              onClick = { sortMode = "RELEASE_DATE" },
+              label = { Text("Por fecha de salida", fontSize = 11.sp) },
+              modifier = Modifier.testTag("wishlist_sort_release_date")
+            )
+            FilterChip(
+              selected = sortMode == "PREORDER_DATE",
+              onClick = { sortMode = "PREORDER_DATE" },
+              label = { Text("Por fecha de pedido", fontSize = 11.sp) },
+              modifier = Modifier.testTag("wishlist_sort_preorder_date")
+            )
+          }
         }
       }
     }
@@ -481,7 +536,9 @@ fun WishlistScreen(
           contentPadding = PaddingValues(14.dp)
         ) {
           Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("wishlist_item_card_${item.id}"),
             verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
             Row(
@@ -518,8 +575,16 @@ fun WishlistScreen(
                   color = if (isAcquired) EmeraldAccent else AmberAccent
                 )
                 if (item.currency != "MXN") {
+                  val formattedOriginal = if (
+                    item.currency.equals("JPY", ignoreCase = true) &&
+                    kotlin.math.abs(item.price - item.price.toLong()) < 0.001
+                  ) {
+                    "¥${"%,d".format(Locale.US, item.price.toLong())}"
+                  } else {
+                    "${item.currency} ${"%.2f".format(Locale.US, item.price)}"
+                  }
                   Text(
-                    text = "Original: ${item.currency} ${"%.2f".format(Locale.US, item.price)}",
+                    text = "Original: $formattedOriginal",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                   )
@@ -546,6 +611,22 @@ fun WishlistScreen(
                   color = if (isAcquired) EmeraldAccent else AmberAccent,
                   modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                 )
+              }
+
+              if (!item.storeStatus.isNullOrBlank()) {
+                Surface(
+                  shape = RoundedCornerShape(50),
+                  color = VioletAccent.copy(alpha = 0.16f),
+                  modifier = Modifier.testTag("wishlist_store_status_${item.id}")
+                ) {
+                  Text(
+                    text = item.storeStatus!!,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = VioletAccent,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                  )
+                }
               }
 
               if (item.preorderDate.isNotBlank()) {
@@ -577,6 +658,25 @@ fun WishlistScreen(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = releaseColor,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                  )
+                }
+              }
+
+              if (item.releaseDateEstimated) {
+                val estText = item.releaseOriginalLabel?.takeIf { it.isNotBlank() }
+                  ?.let { "Estimada ($it)" }
+                  ?: "Fecha estimada"
+                Surface(
+                  shape = RoundedCornerShape(50),
+                  color = MaterialTheme.colorScheme.secondaryContainer,
+                  modifier = Modifier.testTag("wishlist_estimated_date_${item.id}")
+                ) {
+                  Text(
+                    text = estText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                   )
                 }
@@ -811,6 +911,10 @@ private fun WishlistFormDialog(
           enabled = title.isNotBlank() && numericPrice > 0.0,
           onClick = {
             val normalizedStore = WishlistStoreAutocomplete.normalizeStoreName(store, existingStores)
+            val cleanRelease = releaseDate.trim()
+            val releaseChangedManually = cleanRelease != (initialItem?.releaseDate ?: "")
+            val keepEstimated = if (releaseChangedManually) false else (initialItem?.releaseDateEstimated ?: false)
+            val keepLabel = if (releaseChangedManually) null else initialItem?.releaseOriginalLabel
             onSave(
               WishlistEntity(
                 id = initialItem?.id ?: FinancialEngine.uid(),
@@ -818,14 +922,17 @@ private fun WishlistFormDialog(
                 title = title.trim(),
                 store = normalizedStore,
                 preorderDate = preorderDate.trim(),
-                releaseDate = releaseDate.trim(),
+                releaseDate = cleanRelease,
                 currency = currency,
                 price = numericPrice,
                 url = url.trim(),
                 notes = notes.trim(),
                 status = initialItem?.status ?: "PENDING",
                 finalPaidAmountMxn = initialItem?.finalPaidAmountMxn,
-                imageUrl = imageUrl.trim().takeIf { it.isNotBlank() }
+                imageUrl = imageUrl.trim().takeIf { it.isNotBlank() },
+                releaseDateEstimated = keepEstimated,
+                releaseOriginalLabel = keepLabel,
+                storeStatus = initialItem?.storeStatus
               )
             )
           },

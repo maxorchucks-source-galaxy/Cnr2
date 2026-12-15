@@ -1668,4 +1668,144 @@ Configuration cache entry reused.
 5. Activar opcionalmente `"Crear recordatorio de pago en Pagos Programados para la fecha de lanzamiento"` en un borrador con fecha y verificar que aparece en **Pagos Programados** como evento único (`ONCE`) y que saldos de cuentas y tarjetas permanecen intactos.
 6. Exportar el archivo Excel de Preventas y confirmar que incluye la columna `"Imagen (URL)"`.
 
+---
+
+## 25. Tiendas JPY: parsers por tienda (`v6.2.19` / `versionCode 29`, BD `v11`)
+
+- **Base verificada:** `6.2.18` / `versionCode 28` (BD `v10`, importar preventas y deseos desde enlace).
+- **Versión resultante:** `versionName = "6.2.19"`, `versionCode = 29`, Room `CURRENT_VERSION = 11` con migración aditiva `MIGRATION_10_11` (sin pérdida de datos; se conservan intactos tarjetas de crédito, cuentas, saldos, movimientos, préstamos y matemática financiera).
+- **Alcance respetado:** Sin WebView, sin ejecución de JavaScript, sin bypass de captchas/anti-bot, sin guardado automático y sin botón de actualización masiva en esta ronda.
+
+### 25.1 Estado y reglas de las 7 tiendas japonesas (`JapaneseStoreRules.kt`)
+
+> **Transparencia sobre fixtures de prueba (`app/src/test/resources/stores/`):** En el entorno aislado del contenedor no se descargó HTML en vivo desde servidores externos; los 8 fixtures (`nin_nin_game.html`, `nin_nin_game_eur.html`, `hlj_mxn.html`, `hlj_jpy.html`, `hobby_genki.html`, `yoyaku_now.html`, `amiami.html`, `hobby_search.html`) son **fixtures mínimos sintéticos sanitizados** (sin `<script>` externos ni tokens) modelados según la estructura DOM documentada en el requerimiento. Las tiendas con protección anti-bot/JS (como Cloudflare o renderizado dinámico en AmiAmi/Mandarake/HLJ) pueden responder HTTP 403/503 en red móvil si bloquean clientes OkHttp sin sesión, caso en el que el usuario recibe un mensaje claro y captura los datos manualmente.
+
+| Tienda | Dominio | Moneda | Regla de cambio seguro a JPY | Params permitidos en URL | Notas / Estado |
+| --- | --- | --- | --- | --- | --- |
+| **Nin-Nin Game** | `nin-nin-game.com` | **JPY fija** | 1 reintento seguro si la página responde en otra moneda (`SubmitCurrency=1&id_currency=3` o enlace seguro en DOM + `InMemoryBatchCookieJar`) y memoria por dominio en `StoreCurrencyPrefs` (`SharedPreferences`) | Ninguno (`utm_*` y ruido eliminados) | Prioriza `PRE-ORDER YYYY/MM/DD` arriba del título y `Release Date` |
+| **AmiAmi** | `amiami.com` | **JPY fija** | Enlace/parámetro JPY seguro si existe en DOM; si responde en otra moneda, vacía precio y marca revisión JPY | `gcode`, `scode` | Formato `May-2027` (`releaseDateEstimated = true`), estado `Available for Pre-order` / `Order Closed`; puede usar JS/anti-bot en vivo |
+| **Hobby Genki** | `hobby-genki.com` | **JPY fija** | Selector seguro `?id_currency=...` / moneda si existe en DOM; fallback revisión JPY | Ninguno | Ignora `Due date` / `Buy Now Pay Later` y usa `Availability date` en orden `MM/DD/YYYY` (`preferMonthDayOrder = true`) |
+| **HLJ** | `hlj.com` | **JPY fija** | Si muestra MXN/USD/EUR sin selector seguro en HTML estático, vacía precio y marca `NEEDS_REVIEW` + `"Revisa precio en JPY"` sin convertir divisas | Ninguno | Ignora `Cancellation Deadline` y extrae `expected to release in Sept. 2027` |
+| **Yoyaku Now** | `yoyakunow.com` | **JPY fija** | Conserva JPY nativo / selector seguro en DOM si aplica | Ninguno | Lee `12.800 ¥` (punto de miles en contexto JPY), ignora tabla `Tasa de conversión estimada`, fecha `2026 / 11` y estado `Liberada al publico` |
+| **Hobby Search** | `1999.co.jp` | **JPY fija** | Conserva JPY nativo (`yen` / `¥`); ignora equivalente `(about ... USD)` y puntos | `itcd` | Ignora `Orders cannot be cancelled until ...` y ante `After Feb(Dec. 7, 2026 Pre-order start.)` propone `2027-02-01` con `reviewDate = true` |
+| **Mandarake** | `mandarake.co.jp` | **JPY fija** | Regla `isVerifiedFixturePending = true` + bloqueo JPY (`NEEDS_REVIEW` si precio/fecha no son claros en HTML real) | `itemcode`, `lang` | Pendiente de verificar contra HTML real descargado en dispositivo |
+
+### 25.2 Cambios clave implementados (`v6.2.19`)
+
+1. **Migración Room `10 → 11` y respaldos (`Entities.kt`, `EntityMoneyAdapters.kt`, `FlujoControlDatabase.kt`, `BackupAndAiHelper.kt`, `PreMigrationBackupManager.kt`):**
+   - Agregados a `WishlistEntity`: `releaseDateEstimated: Boolean = false`, `releaseOriginalLabel: String? = null` y `storeStatus: String? = null`.
+   - `MIGRATION_10_11` añade las 3 columnas (`INTEGER NOT NULL DEFAULT 0`, `TEXT DEFAULT NULL`, `TEXT DEFAULT NULL`) registrada en los 3 builders (`getDatabase`, `reopenDatabase`, `runInTransaction`).
+   - Esquemas persistidos en `app/schemas/com.example.data.local.FlujoControlDatabase/`: `10.json` (**`28,097 bytes`**, v10) y `11.json` (**`28,666 bytes`**, v11, `identityHash = 1a91f4155ebf9b9a2bc9e3d37c4c6550`).
+   - `BackupAndAiHelper` exporta/importa los 3 campos y mantiene compatibilidad hacia atrás con respaldos `6.2.18` o anteriores.
+2. **Reglas JPY, cambio seguro, cookie de lote y limpieza de ruido (`JapaneseStoreRules.kt`, `WishlistLinkImporter.kt`, `MainViewModel.kt`):**
+   - `StoreCurrencyPrefs` (`SharedPrefsStoreCurrencyPrefs` en producción / `InMemoryStoreCurrencyPrefs` en pruebas) guarda exclusivamente la regla sanitizada de moneda por dominio, validada contra parámetros permitidos (`submitcurrency`, `id_currency`, `currency`, `curr`) y rechazando cualquier clave de sesión/token (`sid`, `session`, `token`, `auth`, `csrf`, `cookie`, `key`, etc.). Si una regla guardada falla al verificar moneda JPY, se limpia automáticamente.
+   - `InMemoryBatchCookieJar` retiene cookies únicamente en memoria durante una corrida de `fetchAndParseBatch` (se descarta al terminar el lote).
+   - Máximo 1 reintento seguro por enlace cuando la respuesta de una tienda bloqueada a JPY llega en moneda distinta (respetando la espera de 2 s entre peticiones al mismo dominio y verificando que título/ruta sigan correspondiendo al mismo producto).
+   - Limpieza de bloque de producto antes de leer precio y fechas: elimina tablas de conversión estimada, mueve precios tachados/de lista a `notes` (`"Precio lista/tachado: ¥..."`), descarta puntos (`Points Acquired`), ahorros (`You save`), equivalentes `(about ... USD)`, `(Tax included)` y frases trampa (`Due date`, `Cancellation Deadline`, `Order Stop`, `cancelled until`) sin comerse la oración siguiente; detecta anticipos/depósitos y múltiples precios de variantes marcando `reviewPrice = true`.
+   - Soporte de `12.800 ¥` (punto como separador de miles en contexto JPY), sufijo `yen`, fechas `Early/Mid/Late Month YYYY` (días 1, 15 y último día del mes), `May-2027`, `Sept. 2027`, `2026 / 11`, `08/31/2027` (`preferMonthDayOrder` en Hobby Genki) y `After Feb(Dec. 7, 2026 Pre-order start.)`.
+3. **Vista previa editable, lista y Excel (`WishlistLinkImportDialog.kt`, `WishlistScreen.kt`, `WishlistExcelExporter.kt`):**
+   - En `WishlistLinkImportDialog`, las 7 tiendas muestran badge fijo `JPY (fija)` ocultando los chips `MXN`/`USD`/`EUR`; si el precio JPY quedó vacío para captura manual, **Guardar** permanece bloqueado hasta ingresar un monto `> 0`. Muestra también `storeStatus` y `releaseOriginalLabel`.
+   - En `WishlistScreen`, agregados chips de ordenamiento (`Por defecto`, `Fecha de salida` poniendo vacías al final, `Fecha de pedido` orden descendente) mediante `sortWishlistItems`, badges informativos `"Estimada (...)"` y de `storeStatus`, formato JPY entero sin decimales (`¥12,800`), y limpieza de `releaseDateEstimated` cuando el usuario edita la fecha manualmente.
+   - En `WishlistExcelExporter`, agregadas columnas `11` (`"¿Fecha estimada?"`) y `12` (`"Estado en tienda"`), fechas numéricas reales de Excel (`yyyy-mm-dd`) en columnas de fecha de pedido y lanzamiento, formato `¥#,##0` en columna Precio cuando la moneda es `JPY`, y totales por moneda separados en celda de texto cuando hay más de una divisa (`"Mixta"` + `"JPY ... | MXN ..."`) en lugar de sumar yenes con pesos.
+
+### 25.3 Archivos modificados y creados
+
+- **Configuración:**
+  - `app/build.gradle.kts` (`versionCode = 29`, `versionName = "6.2.19"`)
+- **Base de datos, esquema y respaldos:**
+  - `app/src/main/java/com/example/data/local/Entities.kt`
+  - `app/src/main/java/com/example/data/local/EntityMoneyAdapters.kt`
+  - `app/src/main/java/com/example/data/local/FlujoControlDatabase.kt`
+  - `app/src/main/java/com/example/data/local/PreMigrationBackupManager.kt`
+  - `app/src/main/java/com/example/domain/BackupAndAiHelper.kt`
+  - `app/schemas/com.example.data.local.FlujoControlDatabase/11.json` *(nuevo, `28,666 bytes`)*
+- **Dominio, ViewModel, UI y Excel:**
+  - `app/src/main/java/com/example/domain/JapaneseStoreRules.kt` *(nuevo)*
+  - `app/src/main/java/com/example/domain/WishlistLinkImporter.kt`
+  - `app/src/main/java/com/example/domain/WishlistExcelExporter.kt`
+  - `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+  - `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt`
+  - `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`
+- **Fixtures sanitizados y pruebas:**
+  - `app/src/test/resources/stores/nin_nin_game.html` *(nuevo)*
+  - `app/src/test/resources/stores/nin_nin_game_eur.html` *(nuevo)*
+  - `app/src/test/resources/stores/hlj_mxn.html` *(nuevo)*
+  - `app/src/test/resources/stores/hlj_jpy.html` *(nuevo)*
+  - `app/src/test/resources/stores/hobby_genki.html` *(nuevo)*
+  - `app/src/test/resources/stores/yoyaku_now.html` *(nuevo)*
+  - `app/src/test/resources/stores/amiami.html` *(nuevo)*
+  - `app/src/test/resources/stores/hobby_search.html` *(nuevo)*
+  - `app/src/test/java/com/example/PhaseTiendasJpy639Test.kt` *(nuevo, 9 pruebas)*
+  - `app/src/test/java/com/example/PhaseImportarEnlaces638Test.kt` *(actualizado)*
+  - `app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt` *(actualizado)*
+  - `app/src/test/java/com/example/PhaseRonda634TiendasAutocompleteTest.kt` *(actualizado)*
+
+### 25.4 Verificación acotada y compilación (`v6.2.19`)
+
+- **Comando ejecutado (corrida acotada de las 4 clases):**
+  `./gradlew testDebugUnitTest --tests "*PhaseTiendasJpy639Test*" --tests "*PhaseImportarEnlaces638Test*" --tests "*PhaseRonda629Ronda4Test*" --tests "*PhaseRonda634TiendasAutocompleteTest*" --console=plain`
+
+```text
+Reusing configuration cache.
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:checkDebugAarMetadata UP-TO-DATE
+> Task :app:mergeDebugResources UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :app:processDebugNavigationResources UP-TO-DATE
+> Task :app:mergeDebugAssets UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:compileDebugNavigationResources UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:generateDebugRFile UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:processDebugUnitTestManifest UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+> Task :app:packageDebugUnitTestForUnitTest UP-TO-DATE
+> Task :app:generateDebugUnitTestConfig UP-TO-DATE
+> Task :app:kspDebugKotlin
+> Task :app:compileDebugKotlin
+> Task :app:processDebugJavaRes UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToCompileJar
+> Task :app:bundleDebugClassesToRuntimeJar
+> Task :app:kspDebugUnitTestKotlin UP-TO-DATE
+> Task :app:compileDebugUnitTestKotlin UP-TO-DATE
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 2m 18s
+32 actionable tasks: 5 executed, 27 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`app/build/test-results/testDebugUnitTest/`): `27` pruebas ejecutadas en `4` suites (`0` fallos, `0` errores, `0` omitidas, `100%` exitosas):**
+  - `TEST-com.example.PhaseTiendasJpy639Test.xml`: **`9` tests (`0` fallos, `0` errores, `0` omitidas, `16.243s`)**
+  - `TEST-com.example.PhaseImportarEnlaces638Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `2.567s`)**
+  - `TEST-com.example.PhaseRonda629Ronda4Test.xml`: **`2` tests (`0` fallos, `0` errores, `0` omitidas, `1.094s`)**
+  - `TEST-com.example.PhaseRonda634TiendasAutocompleteTest.xml`: **`5` tests (`0` fallos, `0` errores, `0` omitidas, `1.426s`)**
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 25.5 Qué debe probar el usuario en el teléfono
+
+> **Recomendación obligatoria previa:** antes de instalar esta actualización (`6.2.19 / BD v11`), realiza un **respaldo manual JSON** desde **Ajustes → Respaldo** para proteger tus registros previos a la migración `10 → 11`.
+
+1. Abrir **Preventas y deseos → Importar desde enlace** y probar URLs reales de las tiendas configuradas (Nin-Nin Game, AmiAmi, Hobby Genki, HLJ, Yoyaku Now, Hobby Search, Mandarake): verificar que todas muestren moneda fija `JPY (fija)` (sin chips `MXN`/`USD`/`EUR`) y conserven el estado de tienda detectado.
+2. En **HLJ** (o cualquier tienda JPY que responda en otra moneda sin cambio directo a yenes en HTML estático), confirmar que muestra alerta `"Revisa precio en JPY"`, deja el precio vacío y bloquea **Guardar** hasta capturar manualmente el precio en yenes.
+3. Probar la captura de fechas: confirmar que no toma fechas de *"Cancellation Deadline"* ni *"Due date"*, que los meses estimados muestran el badge `"Estimada (...)"`, y que si editas la fecha manualmente desaparece la marca de estimada.
+4. Usar los chips de ordenamiento en **Preventas y deseos** (**Por defecto**, **Fecha de salida**, **Fecha de pedido**) y comprobar que las fechas vacías quedan al final al ordenar por lanzamiento.
+5. Exportar el Excel de **Preventas y deseos** y verificar en Excel/Sheets: fechas reales ordenables/filtrables, formato `¥#,##0` en yenes, las 2 columnas nuevas (`¿Fecha estimada?` y `Estado en tienda`) y totales separados cuando hay filas en distintas monedas (sin sumar yenes con pesos).
+
+
 

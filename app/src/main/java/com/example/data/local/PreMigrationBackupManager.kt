@@ -264,6 +264,9 @@ object PreMigrationBackupManager {
         put("notes", c.str("notes", ""))
         put("status", c.str("status", "PENDING"))
         c.nullableStr("imageUrl")?.let { put("imageUrl", it) }
+        if (c.int("releaseDateEstimated", 0) != 0) put("releaseDateEstimated", true)
+        c.nullableStr("releaseOriginalLabel")?.let { put("releaseOriginalLabel", it) }
+        c.nullableStr("storeStatus")?.let { put("storeStatus", it) }
       }
     })
 

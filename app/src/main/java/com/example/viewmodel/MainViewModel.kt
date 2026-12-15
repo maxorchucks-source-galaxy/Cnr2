@@ -50,6 +50,8 @@ import com.example.domain.FinancialMetrics
 import com.example.domain.HtmlReportGenerator
 import com.example.domain.ImportDraftStatus
 import com.example.domain.ImportedWishlistDraft
+import com.example.domain.SharedPrefsStoreCurrencyPrefs
+import com.example.domain.StoreCurrencyPrefs
 import com.example.domain.WishlistBatchSaveSummary
 import com.example.domain.WishlistExcelExporter
 import com.example.domain.WishlistLinkImporter
@@ -290,6 +292,8 @@ class MainViewModel(
   internal var httpClientForTests: okhttp3.OkHttpClient? = null
   internal var wishlistHtmlFetcherForTests: (suspend (String) -> FetchHtmlResult)? = null
   internal var wishlistDelayMsBetweenSameDomainForTests: Long? = null
+  internal var storeCurrencyPrefsForTests: StoreCurrencyPrefs? = null
+  private val defaultStoreCurrencyPrefs by lazy { SharedPrefsStoreCurrencyPrefs(appContext) }
 
   private val _wishlistLinkImportState = MutableStateFlow(WishlistLinkImportUiState())
   val wishlistLinkImportState: StateFlow<WishlistLinkImportUiState> = _wishlistLinkImportState.asStateFlow()
@@ -2656,10 +2660,8 @@ class MainViewModel(
         val (existingWishlist, existingStores) = withContext(Dispatchers.IO) {
           dao.getAllWishlistList() to WishlistStoreAutocomplete.canonicalDistinctStores(dao.getDistinctWishlistStoresList())
         }
-        val fetcher = wishlistHtmlFetcherForTests ?: { targetUrl ->
-          WishlistLinkImporter.fetchHtmlSafely(targetUrl)
-        }
         val delayMs = wishlistDelayMsBetweenSameDomainForTests ?: WishlistLinkImporter.SAME_DOMAIN_DELAY_MS
+        val storePrefs = storeCurrencyPrefsForTests ?: defaultStoreCurrencyPrefs
 
         val parsedDrafts = WishlistLinkImporter.fetchAndParseBatch(
           urls = allUrls,
@@ -2667,13 +2669,14 @@ class MainViewModel(
           defaultPreorderDate = snapshot.defaultPreorderDate,
           existingWishlist = existingWishlist,
           existingStores = existingStores,
-          fetcher = fetcher,
+          fetcher = wishlistHtmlFetcherForTests,
           delayMsBetweenSameDomain = delayMs,
           onProgress = { cur, tot, curUrl ->
             _wishlistLinkImportState.update {
               it.copy(progressCurrent = cur, progressTotal = tot, currentProcessingUrl = curUrl)
             }
-          }
+          },
+          storeCurrencyPrefs = storePrefs
         )
 
         _wishlistLinkImportState.update {

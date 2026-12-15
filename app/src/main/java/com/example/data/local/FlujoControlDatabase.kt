@@ -51,7 +51,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
   }
 
   companion object {
-    const val CURRENT_VERSION = 10
+    const val CURRENT_VERSION = 11
 
     @Volatile
     private var INSTANCE: FlujoControlDatabase? = null
@@ -566,6 +566,16 @@ abstract class FlujoControlDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_10_11 = object : Migration(10, 11) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        runAuditedMigration(db, fromVersion = 10, toVersion = 11) { sqlDb ->
+          sqlDb.execSQL("ALTER TABLE `wishlist` ADD COLUMN `releaseDateEstimated` INTEGER NOT NULL DEFAULT 0")
+          sqlDb.execSQL("ALTER TABLE `wishlist` ADD COLUMN `releaseOriginalLabel` TEXT DEFAULT NULL")
+          sqlDb.execSQL("ALTER TABLE `wishlist` ADD COLUMN `storeStatus` TEXT DEFAULT NULL")
+        }
+      }
+    }
+
     fun getDatabase(context: Context): FlujoControlDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE?.let { return@synchronized it }
@@ -593,7 +603,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
           PreMigrationBackupManager.DB_NAME
         )
           .openHelperFactory(encryptedFactory)
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
           .build()
 
         val verifiedInstance = try {
@@ -647,7 +657,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
         RECOVERY_DB_NAME
       )
         .openHelperFactory(encryptedFactory)
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
         .build()
 
       val categoriesToSave = if (bundle.accountCategories.isNotEmpty()) {
@@ -847,7 +857,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
             RECOVERY_DB_NAME
           )
             .openHelperFactory(fallbackEncryptedFactory)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
             .build()
 
           fallbackDb.openHelper.writableDatabase

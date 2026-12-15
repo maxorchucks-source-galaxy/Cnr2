@@ -580,8 +580,8 @@ private fun ImportedWishlistDraftCard(
         }
       }
 
-      // Badges row: Duplicate, Review alert, Estimated date
-      if (draft.isDuplicate || needsAttention || draft.releaseDateEstimated) {
+      // Badges row: Duplicate, Review alert, Estimated date, Store status
+      if (draft.isDuplicate || needsAttention || draft.releaseDateEstimated || !draft.storeStatus.isNullOrBlank()) {
         FlowRow(
           horizontalArrangement = Arrangement.spacedBy(6.dp),
           verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -623,11 +623,27 @@ private fun ImportedWishlistDraftCard(
               color = MaterialTheme.colorScheme.secondaryContainer,
               modifier = Modifier.testTag("import_draft_estimated_date_badge_$index")
             ) {
+              val labelSuffix = draft.releaseOriginalLabel?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
               Text(
-                text = "fecha estimada",
+                text = "fecha estimada$labelSuffix",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+              )
+            }
+          }
+          if (!draft.storeStatus.isNullOrBlank()) {
+            Surface(
+              shape = RoundedCornerShape(50),
+              color = MaterialTheme.colorScheme.tertiaryContainer,
+              modifier = Modifier.testTag("import_draft_store_status_$index")
+            ) {
+              Text(
+                text = "Tienda: ${draft.storeStatus}",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
               )
             }
@@ -750,15 +766,27 @@ private fun ImportedWishlistDraftCard(
       OutlinedTextField(
         value = draft.priceText,
         onValueChange = { raw ->
-          onUpdate {
-            val parsed = WishlistLinkImporter.parseLocalizedPrice(raw)
-            it.copy(
+          onUpdate { current ->
+            val targetCurrency = if (current.isJpyLockedStore) "JPY" else current.currency
+            val parsed = WishlistLinkImporter.parseLocalizedPrice(
+              raw = raw,
+              expectedCurrency = targetCurrency.ifBlank { null }
+            )
+            val validPositive = parsed != null && parsed > 0.0
+            current.copy(
+              currency = if (current.isJpyLockedStore) "JPY" else current.currency,
               priceText = raw,
-              reviewPrice = parsed == null || parsed <= 0.0
+              reviewPrice = !validPositive,
+              reviewCurrency = if (current.isJpyLockedStore) !validPositive else current.reviewCurrency
             )
           }
         },
-        label = { Text("Precio en moneda origen (${draft.currency.ifBlank { "por definir" }})") },
+        label = {
+          Text(
+            if (draft.isJpyLockedStore) "Precio en yenes (JPY)"
+            else "Precio en moneda origen (${draft.currency.ifBlank { "por definir" }})"
+          )
+        },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         isError = draft.reviewPrice || (draft.parsedPrice ?: 0.0) <= 0.0,
         singleLine = true,
@@ -769,36 +797,62 @@ private fun ImportedWishlistDraftCard(
 
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
-          text = "Moneda de origen",
+          text = if (draft.isJpyLockedStore) "Moneda fija (tienda japonesa)" else "Moneda de origen",
           fontSize = 11.5.sp,
           fontWeight = FontWeight.SemiBold,
           color = if (!draft.hasSupportedCurrency || draft.reviewCurrency) AmberAccent else MaterialTheme.colorScheme.onSurfaceVariant
         )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          WishlistCurrency.entries.forEach { currEnum ->
-            val curr = currEnum.name
-            FilterChip(
-              selected = draft.currency.equals(curr, ignoreCase = true),
-              onClick = {
-                onUpdate { it.copy(currency = curr, reviewCurrency = false) }
-              },
-              label = { Text(curr, fontWeight = FontWeight.Bold, fontSize = 11.5.sp) },
-              modifier = Modifier.testTag("import_draft_currency_${curr}_$index")
+        if (draft.isJpyLockedStore) {
+          Surface(
+            shape = RoundedCornerShape(50),
+            color = BluePrimaryDark.copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, BluePrimaryDark.copy(alpha = 0.45f)),
+            modifier = Modifier.testTag("import_draft_currency_jpy_locked_$index")
+          ) {
+            Text(
+              text = "JPY (fija)",
+              fontWeight = FontWeight.ExtraBold,
+              fontSize = 11.5.sp,
+              color = BluePrimaryDark,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
             )
           }
-        }
-        if (!draft.hasSupportedCurrency) {
-          Text(
-            text = if (draft.currency.isBlank()) {
-              "Moneda ambigua ($) — elige MXN, USD, JPY o EUR."
-            } else {
-              "Moneda detectada (${draft.currency}) no soportada directamente — elige MXN, USD, JPY o EUR."
-            },
-            fontSize = 11.sp,
-            color = AmberAccent,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.testTag("import_draft_currency_warning_$index")
-          )
+          if (draft.reviewCurrency || (draft.parsedPrice ?: 0.0) <= 0.0) {
+            Text(
+              text = "Tienda en yenes — captura el precio en JPY (no se convierte desde otra moneda).",
+              fontSize = 11.sp,
+              color = AmberAccent,
+              fontWeight = FontWeight.Medium,
+              modifier = Modifier.testTag("import_draft_currency_warning_$index")
+            )
+          }
+        } else {
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            WishlistCurrency.entries.forEach { currEnum ->
+              val curr = currEnum.name
+              FilterChip(
+                selected = draft.currency.equals(curr, ignoreCase = true),
+                onClick = {
+                  onUpdate { it.copy(currency = curr, reviewCurrency = false) }
+                },
+                label = { Text(curr, fontWeight = FontWeight.Bold, fontSize = 11.5.sp) },
+                modifier = Modifier.testTag("import_draft_currency_${curr}_$index")
+              )
+            }
+          }
+          if (!draft.hasSupportedCurrency) {
+            Text(
+              text = if (draft.currency.isBlank()) {
+                "Moneda ambigua ($) — elige MXN, USD, JPY o EUR."
+              } else {
+                "Moneda detectada (${draft.currency}) no soportada directamente — elige MXN, USD, JPY o EUR."
+              },
+              fontSize = 11.sp,
+              color = AmberAccent,
+              fontWeight = FontWeight.Medium,
+              modifier = Modifier.testTag("import_draft_currency_warning_$index")
+            )
+          }
         }
       }
 
@@ -842,7 +896,14 @@ private fun ImportedWishlistDraftCard(
         value = draft.releaseDate,
         label = "Fecha de lanzamiento (YYYY-MM-DD, opcional)",
         onDateSelectedIso = { newIso ->
-          onUpdate { it.copy(releaseDate = newIso, reviewDate = false) }
+          onUpdate {
+            it.copy(
+              releaseDate = newIso,
+              releaseDateEstimated = false,
+              releaseOriginalLabel = null,
+              reviewDate = false
+            )
+          }
         },
         fieldTestTag = "import_draft_release_date_$index",
         allowClear = true

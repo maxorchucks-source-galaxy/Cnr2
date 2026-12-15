@@ -441,7 +441,7 @@ class PhaseImportarEnlaces638Test {
     vm.wishlistHtmlFetcherForTests = { url ->
       when {
         url.contains("100-old") -> FetchHtmlResult("https://www.nin-nin-game.com/en/figures/100-old.html", dupHtml)
-        else -> FetchHtmlResult("https://www.amiami.com/eng/detail/?gcode=NEW-1", newHtml)
+        else -> FetchHtmlResult("https://www.bigbadtoystore.com/Product/VariationDetails/NEW-1", newHtml)
       }
     }
 
@@ -475,8 +475,8 @@ class PhaseImportarEnlaces638Test {
     composeRule.onNodeWithTag("open_link_importer_button").performClick()
     composeRule.onNodeWithTag("link_import_urls_input").performTextInput(
       "https://www.nin-nin-game.com/en/figures/100-old.html\n" +
-        "https://www.amiami.com/eng/detail/?gcode=NEW-1\n" +
-        "https://www.amiami.com/eng/detail/?gcode=NEW-1/"
+        "https://www.bigbadtoystore.com/Product/VariationDetails/NEW-1\n" +
+        "https://www.bigbadtoystore.com/Product/VariationDetails/NEW-1/"
     )
     composeRule.onNodeWithTag("start_link_fetch_button").performClick()
     waitComposeCondition { vm.wishlistLinkImportState.value.hasParsedBatch }
@@ -676,7 +676,8 @@ class PhaseImportarEnlaces638Test {
       assertEquals(CellType.STRING, storeCell.cellType)
       assertEquals("'+MaliciousStore", storeCell.stringCellValue)
 
-      assertEquals("2026-12-14", dataRow.getCell(5).stringCellValue)
+      assertEquals(CellType.NUMERIC, dataRow.getCell(5).cellType)
+      assertEquals("2026-12-14", dataRow.getCell(5).localDateTimeCellValue.toLocalDate().toString())
       assertEquals("https://www.amiami.com/eng/detail/?gcode=TEST-1", dataRow.getCell(8).stringCellValue)
 
       val notesCell = dataRow.getCell(9)
@@ -799,7 +800,8 @@ class PhaseImportarEnlaces638Test {
         FlujoControlDatabase.MIGRATION_6_7,
         FlujoControlDatabase.MIGRATION_7_8,
         FlujoControlDatabase.MIGRATION_8_9,
-        FlujoControlDatabase.MIGRATION_9_10
+        FlujoControlDatabase.MIGRATION_9_10,
+        FlujoControlDatabase.MIGRATION_10_11
       )
       .allowMainThreadQueries()
       .build()
@@ -868,17 +870,17 @@ class PhaseImportarEnlaces638Test {
     val parsedModern = BackupAndAiHelper.parseBackupJson(modernJson, strictValidation = true)
     assertEquals("https://www.nin-nin-game.com/img/1.jpg", parsedModern.wishlist.single().imageUrl)
 
-    assertEquals("6.2.18", BuildConfig.VERSION_NAME)
-    assertEquals(28, BuildConfig.VERSION_CODE)
-    assertEquals(10, FlujoControlDatabase.CURRENT_VERSION)
+    assertEquals("6.2.19", BuildConfig.VERSION_NAME)
+    assertEquals(29, BuildConfig.VERSION_CODE)
+    assertEquals(11, FlujoControlDatabase.CURRENT_VERSION)
 
     val schema10 = File("schemas/com.example.data.local.FlujoControlDatabase/10.json")
       .takeIf { it.exists() }
       ?: File("app/schemas/com.example.data.local.FlujoControlDatabase/10.json")
     assertTrue("10.json debe existir", schema10.exists())
     assertTrue("10.json debe pesar > 10 KB (actual=${schema10.length()})", schema10.length() > 10_240L)
-    val dbObj = JSONObject(schema10.readText()).getJSONObject("database")
-    assertEquals(10, dbObj.getInt("version"))
-    assertTrue(dbObj.getString("identityHash").isNotBlank())
+    val dbObj10 = JSONObject(schema10.readText()).getJSONObject("database")
+    assertEquals(10, dbObj10.getInt("version"))
+    assertTrue(dbObj10.getString("identityHash").isNotBlank())
   }
 }

@@ -264,9 +264,9 @@ class PhaseRonda634TiendasAutocompleteTest {
     composeRule.waitForIdle()
 
     assertEquals("Amiami", savedItem?.store)
-    assertEquals(24, BuildConfig.VERSION_CODE)
-    assertEquals("6.2.14", BuildConfig.VERSION_NAME)
-    assertEquals(8, FlujoControlDatabase.CURRENT_VERSION)
+    assertTrue(BuildConfig.VERSION_CODE >= 29)
+    assertEquals("6.2.19", BuildConfig.VERSION_NAME)
+    assertEquals(11, FlujoControlDatabase.CURRENT_VERSION)
   }
 
   private suspend fun waitMainLoopUntil(condition: suspend () -> Boolean) {

@@ -1072,5 +1072,14 @@ Configuration cache entry reused.
 - **Resumen:** Nuevo motor `WishlistLinkImporter` con extracción por lotes (hasta 20 enlaces), normalización y detección de duplicados, validación SSRF/DNS contra hosts locales/privados, descarga secuencial segura con OkHttp y extractores para Nin-Nin Game y tiendas generales (`JSON-LD` / `OpenGraph` / texto visible + números localizados y fechas internacionales). Vista previa editable `WishlistLinkImportDialog` integrada en `WishlistScreen` y `MainViewModel` sin guardado automático, recepción de enlaces compartidos (`ACTION_SEND` `text/plain`) en `MainActivity` / `AndroidManifest.xml`, creación opcional de recordatorio único de lanzamiento en Pagos Programados, miniatura en tarjetas y columna `"Imagen (URL)"` con neutralización de fórmulas en `WishlistExcelExporter`.
 - **Verificación acotada (`./gradlew testDebugUnitTest --tests "*PhaseImportarEnlaces638Test*" --console=plain`):** **`11` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `18.737s`)** + `compile_applet` exitoso. Ver lista completa de archivos, salida real y checklist manual en `INFORME-CORRECCIONES.md` §24.
 
+---
+
+## 26. Tiendas JPY: parsers por tienda (`v6.2.19` / `code 29`, BD `v11`)
+
+- **Versión:** `versionCode = 29`, `versionName = "6.2.19"`, Room **`CURRENT_VERSION = 11`** con migración aditiva `MIGRATION_10_11` (`releaseDateEstimated`, `releaseOriginalLabel`, `storeStatus` en `wishlist`) y esquemas `10.json` (`28,097 bytes`) y `11.json` (`28,666 bytes`). Sin cambios en tarjetas, cuentas, saldos, movimientos, préstamos ni matemática financiera; sin WebView ni JS.
+- **Resumen:** Nuevo módulo `JapaneseStoreRules.kt` para las 7 tiendas japonesas con moneda bloqueada a **JPY** (`nin-nin-game.com`, `amiami.com`, `mandarake.co.jp`, `1999.co.jp`, `hobby-genki.com`, `hlj.com`, `yoyakunow.com`), `StoreCurrencyPrefs` sanitizado (sin tokens ni cookies de sesión), `InMemoryBatchCookieJar` efímero por lote y 1 reintento seguro a JPY; limpieza de precios tachados a `notes`, tablas de conversión, equivalentes USD, puntos, ahorros y fechas trampa (`Due date`, `Cancellation Deadline`, `cancelled until`), más detección de depósitos/múltiples variantes y soporte de `12.800 ¥`, `yen`, `Early/Mid/Late`, `May-2027`, `Sept. 2027`, `2026 / 11`, `08/31/2027` y `After Feb(...)`; ordenamiento por fecha de salida/pedido y badges en `WishlistScreen`; y exportación Excel mejorada con fechas reales, formato `¥#,##0`, totales sin mezclar monedas y columnas `¿Fecha estimada?` / `Estado en tienda`.
+- **Verificación acotada (`PhaseTiendasJpy639Test` 9 + `PhaseImportarEnlaces638Test` 11 + `PhaseRonda629Ronda4Test` 2 + `PhaseRonda634TiendasAutocompleteTest` 5):** **`27` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas)** con fixtures sintéticos sanitizados en `app/src/test/resources/stores/` + `compile_applet` exitoso. Ver detalle por tienda, salida real y checklist manual en `INFORME-CORRECCIONES.md` §25.
+
+
 
 
