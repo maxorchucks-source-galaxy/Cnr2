@@ -52,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -63,6 +64,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -78,6 +80,7 @@ import com.example.domain.ImportedWishlistDraft
 import com.example.domain.WishlistCurrency
 import com.example.domain.WishlistLinkImporter
 import com.example.domain.WishlistStoreAutocomplete
+import com.example.domain.WishlistThumbnailCache
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.BluePrimaryDark
 import com.example.ui.theme.EmeraldAccent
@@ -92,15 +95,25 @@ fun WishlistThumbnail(
   modifier: Modifier = Modifier,
   size: Dp = 60.dp
 ) {
-  val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = imageUrl) {
+  val context = LocalContext.current
+  val invalidationRev by WishlistThumbnailCache.cacheInvalidationRevision.collectAsState()
+  val memoryCached = remember(imageUrl, invalidationRev) {
+    WishlistThumbnailCache.peekMemoryCache(imageUrl)
+  }
+  val bitmap by produceState<ImageBitmap?>(
+    initialValue = memoryCached,
+    key1 = imageUrl,
+    key2 = invalidationRev
+  ) {
     value = if (!imageUrl.isNullOrBlank()) {
-      runCatching { WishlistLinkImporter.loadSafeThumbnailBitmap(imageUrl) }.getOrNull()
+      runCatching { WishlistThumbnailCache.loadThumbnail(context, imageUrl) }.getOrNull()
     } else {
       null
     }
   }
 
-  val shape = RoundedCornerShape(12.dp)
+  val cornerRadius = (size * 0.2f).coerceIn(2.dp, 14.dp)
+  val shape = RoundedCornerShape(cornerRadius)
   Box(
     modifier = modifier
       .size(size)

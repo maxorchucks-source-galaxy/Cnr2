@@ -1080,6 +1080,24 @@ Configuration cache entry reused.
 - **Resumen:** Nuevo módulo `JapaneseStoreRules.kt` para las 7 tiendas japonesas con moneda bloqueada a **JPY** (`nin-nin-game.com`, `amiami.com`, `mandarake.co.jp`, `1999.co.jp`, `hobby-genki.com`, `hlj.com`, `yoyakunow.com`), `StoreCurrencyPrefs` sanitizado (sin tokens ni cookies de sesión), `InMemoryBatchCookieJar` efímero por lote y 1 reintento seguro a JPY; limpieza de precios tachados a `notes`, tablas de conversión, equivalentes USD, puntos, ahorros y fechas trampa (`Due date`, `Cancellation Deadline`, `cancelled until`), más detección de depósitos/múltiples variantes y soporte de `12.800 ¥`, `yen`, `Early/Mid/Late`, `May-2027`, `Sept. 2027`, `2026 / 11`, `08/31/2027` y `After Feb(...)`; ordenamiento por fecha de salida/pedido y badges en `WishlistScreen`; y exportación Excel mejorada con fechas reales, formato `¥#,##0`, totales sin mezclar monedas y columnas `¿Fecha estimada?` / `Estado en tienda`.
 - **Verificación acotada (`PhaseTiendasJpy639Test` 9 + `PhaseImportarEnlaces638Test` 11 + `PhaseRonda629Ronda4Test` 2 + `PhaseRonda634TiendasAutocompleteTest` 5):** **`27` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas)** con fixtures sintéticos sanitizados en `app/src/test/resources/stores/` + `compile_applet` exitoso. Ver detalle por tienda, salida real y checklist manual en `INFORME-CORRECCIONES.md` §25.
 
+---
+
+## 27. Preventas en tabla tipo historial de órdenes (`v6.2.20` / `code 30`, BD `v11` sin migración)
+
+- **Versión:** `versionCode = 30`, `versionName = "6.2.20"`, Room **`CURRENT_VERSION = 11` sin cambios de esquema**. Intactos entidades, `FlujoControlDatabase`, `WishlistLinkImporter`, `WishlistExcelExporter`, tarjetas, cuentas, movimientos, préstamos y matemática financiera.
+- **Resumen:** Reemplazo de tarjetas por una tabla estilo historial de órdenes de Nin-Nin Game (`WishlistOrderTable.kt`, `WishlistScreen.kt`) con `stickyHeader` y scroll horizontal sincronizado para sus 6 columnas (`Detalle de la orden`, `Producto`, `Precio original`, `Precio actual (MXN)`, `Fecha de pre-orden`, `Tienda`); fecha límite calculada en vista (`releaseDate - 15 días` o `"por confirmar"` si falta fecha o es estimada); ordenamiento con flechas `▲▼` únicamente en Fecha (vacías siempre al final) y Tienda (insensible a mayúsculas/acentos con desempate por fecha), persistido localmente en `WishlistTableSortPrefs`; y preservación completa de filtros `Todos/Pendientes/Comprados`, buscador, acciones por fila, divisas e importador.
+- **Verificación acotada (`./gradlew testDebugUnitTest --tests "*PhasePreventasTabla639Test*" --console=plain`):** **`4` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `15.437s`)** + `compile_applet` exitoso. Ver lista de archivos, salida real y checklist manual en `INFORME-CORRECCIONES.md` §26.
+
+---
+
+## 28. Zoom de tabla y caché de imágenes en Preventas (`v6.2.21` / `code 31`, BD `v11` sin migración)
+
+- **Versión:** `versionCode = 31`, `versionName = "6.2.21"`, Room **`CURRENT_VERSION = 11` sin cambios de esquema**. Intactos entidades, `FlujoControlDatabase`, `WishlistLinkImporter`, `WishlistExcelExporter`, tarjetas, cuentas, movimientos, préstamos y matemática financiera.
+- **Resumen:** Agregado botón de lupa junto a los filtros con barra flotante (`−`, `%`, `+`, deslizador, `Restablecer`) en rango **`10%–130%`** pasos de **`5%`**, escalando proporcionalmente columnas, texto, imágenes y botones de la tabla (`WishlistOrderTable.kt`, `WishlistScreen.kt`) con persistencia local en `WishlistTableZoomPrefs`; implementado caché de miniaturas en memoria L1 + disco L2 (`WishlistThumbnailCache.kt`, `WishlistLinkImportDialog.kt`) con reducción a `<= 256px`, tope **`300 MB`** LRU + expiración **`120` días**, límite de 3 descargas concurrentes con `User-Agent` normal, soporte sin conexión y opción **"Borrar caché de imágenes"** con tamaño ocupado en el menú de ajustes de la pantalla (`WishlistScreenSettingsDialog`).
+- **Verificación acotada (`./gradlew testDebugUnitTest --tests "*PhasePreventasZoomCache640Test*" --console=plain`):** **`4` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `17.238s`)** + `compile_applet` exitoso. Ver detalle, salida real y checklist manual en `INFORME-CORRECCIONES.md` §27.
+
+
+
 
 
 

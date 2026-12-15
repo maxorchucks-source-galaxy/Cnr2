@@ -3,10 +3,13 @@ package com.example.ui.screens
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,24 +24,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CurrencyExchange
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ShoppingBag
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -58,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,8 +73,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.example.data.local.AccountEntity
 import com.example.data.local.WishlistEntity
 import com.example.data.security.SafeUrlOpener
@@ -80,41 +80,23 @@ import com.example.domain.FinancialEngine
 import com.example.domain.ImportedWishlistDraft
 import com.example.domain.Money
 import com.example.domain.WishlistStoreAutocomplete
+import com.example.domain.WishlistThumbnailCache
 import com.example.ui.components.FlujoAccountDropdownSelector
 import com.example.ui.components.FlujoAmoledCard
 import com.example.ui.components.FlujoDatePickerField
 import com.example.ui.components.FlujoSafeModalDialog
 import com.example.ui.components.WishlistLinkImportDialog
-import com.example.ui.components.WishlistThumbnail
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.BluePrimaryDark
 import com.example.ui.theme.EmeraldAccent
-import com.example.ui.theme.RoseAccent
 import com.example.ui.theme.VioletAccent
 import com.example.viewmodel.FlujoUiState
 import com.example.viewmodel.WishlistLinkImportUiState
 import java.util.Locale
 
-internal fun sortWishlistItems(
-  items: List<WishlistEntity>,
-  sortMode: String
-): List<WishlistEntity> {
-  return when (sortMode) {
-    "RELEASE_DATE" -> items.sortedWith(
-      compareBy<WishlistEntity> { it.releaseDate.isBlank() }
-        .thenBy { it.releaseDate }
-    )
-    "PREORDER_DATE" -> items.sortedWith(
-      compareBy<WishlistEntity> { it.preorderDate.isBlank() }
-        .thenBy { it.preorderDate }
-    )
-    else -> items
-  }
-}
-
 private fun itemMxnFallback(item: WishlistEntity): Double = item.price
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun WishlistScreen(
   state: FlujoUiState,
@@ -142,7 +124,10 @@ fun WishlistScreen(
 
   var activeSubTab by remember { mutableStateOf("PREORDER") } // PREORDER, WISHLIST
   var statusFilter by remember { mutableStateOf("ALL") } // ALL, PENDING, ACQUIRED
-  var sortMode by remember { mutableStateOf("NONE") } // NONE, RELEASE_DATE, PREORDER_DATE
+  var sortMode by remember { mutableStateOf(WishlistTableSortPrefs.getSortMode(context)) }
+  var zoomPercent by remember { mutableIntStateOf(WishlistTableZoomPrefs.getZoomPercent(context)) }
+  var showZoomBar by remember { mutableStateOf(false) }
+  var showScreenSettingsDialog by remember { mutableStateOf(false) }
   var searchQuery by remember { mutableStateOf("") }
 
   var showFormDialog by remember { mutableStateOf(false) }
@@ -180,19 +165,27 @@ fun WishlistScreen(
   }
 
   val rates = state.exchangeRates
+  val tableHorizontalScrollState = rememberScrollState()
+  val zoomScale = zoomPercent / 100f
 
-  Box(modifier = Modifier.fillMaxSize()) {
+  BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    val availableContentWidth = (maxWidth - 32.dp).coerceAtLeast(300.dp)
+    val tableWidths = remember(availableContentWidth, zoomPercent) {
+      computeWishlistTableColumnWidths(availableContentWidth, zoomPercent)
+    }
+
     LazyColumn(
       modifier = Modifier
         .fillMaxSize()
         .padding(horizontal = 16.dp)
         .testTag("wishlist_lazy_list"),
-      verticalArrangement = Arrangement.spacedBy(14.dp)
+      verticalArrangement = Arrangement.spacedBy(0.dp)
     ) {
-    item { Spacer(modifier = Modifier.height(4.dp)) }
+    item { Spacer(modifier = Modifier.height(6.dp)) }
 
     // 1. LIVE CURRENCY MARKET BANNER
     item {
+      Box(modifier = Modifier.padding(bottom = 14.dp)) {
       FlujoAmoledCard(
         borderColor = BluePrimaryDark.copy(alpha = 0.5f),
         cornerRadius = 18.dp,
@@ -293,10 +286,16 @@ fun WishlistScreen(
           }
         }
       }
+      }
     }
 
-    // 2. HEADER, SUB-TABS (PREÓRDENES / LISTA DE DESEOS) & ADD BUTTON
+    // 2. HEADER, SUB-TABS (PREÓRDENES / LISTA DE DESEOS) & CONTROLS
     item {
+      Box(
+        modifier = Modifier
+          .padding(bottom = 14.dp)
+          .testTag("wishlist_controls_card")
+      ) {
       FlujoAmoledCard(
         cornerRadius = 18.dp,
         contentPadding = PaddingValues(14.dp)
@@ -430,61 +429,97 @@ fun WishlistScreen(
           )
 
           Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
           ) {
-            listOf(
-              "ALL" to "Todos",
-              "PENDING" to "Pendientes",
-              "ACQUIRED" to "Comprados"
-            ).forEach { (k, label) ->
-              FilterChip(
-                selected = statusFilter == k,
-                onClick = { statusFilter = k },
-                label = { Text(label, fontSize = 11.sp) }
+            Row(
+              modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              listOf(
+                "ALL" to "Todos",
+                "PENDING" to "Pendientes",
+                "ACQUIRED" to "Comprados"
+              ).forEach { (k, label) ->
+                FilterChip(
+                  selected = statusFilter == k,
+                  onClick = { statusFilter = k },
+                  label = { Text(label, fontSize = 11.sp) },
+                  modifier = Modifier.testTag("wishlist_filter_chip_$k")
+                )
+              }
+            }
+
+            Surface(
+              onClick = { showZoomBar = !showZoomBar },
+              shape = RoundedCornerShape(12.dp),
+              color = if (showZoomBar || zoomPercent != WISHLIST_ZOOM_DEFAULT) {
+                MaterialTheme.colorScheme.primaryContainer
+              } else {
+                MaterialTheme.colorScheme.surfaceVariant
+              },
+              border = BorderStroke(
+                1.dp,
+                if (showZoomBar || zoomPercent != WISHLIST_ZOOM_DEFAULT) {
+                  MaterialTheme.colorScheme.primary
+                } else {
+                  MaterialTheme.colorScheme.outlineVariant
+                }
+              ),
+              modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("wishlist_zoom_toggle_button")
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+              ) {
+                Icon(
+                  imageVector = Icons.Default.ZoomIn,
+                  contentDescription = "Zoom de tabla",
+                  tint = if (showZoomBar || zoomPercent != WISHLIST_ZOOM_DEFAULT) {
+                    MaterialTheme.colorScheme.primary
+                  } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                  },
+                  modifier = Modifier.size(18.dp)
+                )
+                Text(
+                  text = "${zoomPercent}%",
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.ExtraBold,
+                  color = if (showZoomBar || zoomPercent != WISHLIST_ZOOM_DEFAULT) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                  } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                  }
+                )
+              }
+            }
+
+            IconButton(
+              onClick = { showScreenSettingsDialog = true },
+              modifier = Modifier
+                .size(48.dp)
+                .testTag("wishlist_screen_settings_button")
+            ) {
+              Icon(
+                imageVector = Icons.Default.Tune,
+                contentDescription = "Ajustes y caché de imágenes",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
               )
             }
           }
-
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Text(
-              text = "Orden:",
-              fontSize = 11.sp,
-              fontWeight = FontWeight.SemiBold,
-              color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            FilterChip(
-              selected = sortMode == "NONE",
-              onClick = { sortMode = "NONE" },
-              label = { Text("Reciente", fontSize = 11.sp) },
-              modifier = Modifier.testTag("wishlist_sort_default")
-            )
-            FilterChip(
-              selected = sortMode == "RELEASE_DATE",
-              onClick = { sortMode = "RELEASE_DATE" },
-              label = { Text("Por fecha de salida", fontSize = 11.sp) },
-              modifier = Modifier.testTag("wishlist_sort_release_date")
-            )
-            FilterChip(
-              selected = sortMode == "PREORDER_DATE",
-              onClick = { sortMode = "PREORDER_DATE" },
-              label = { Text("Por fecha de pedido", fontSize = 11.sp) },
-              modifier = Modifier.testTag("wishlist_sort_preorder_date")
-            )
-          }
         }
+      }
       }
     }
 
-    // 3. ITEMS LIST
+    // 3. TABLA TIPO HISTORIAL DE ÓRDENES (ENCABEZADO FIJO + DESPLAZAMIENTO HORIZONTAL)
     if (filteredItems.isEmpty()) {
       item {
         Card(
@@ -519,254 +554,84 @@ fun WishlistScreen(
         }
       }
     } else {
-      items(filteredItems, key = { it.id }) { item ->
-        val isAcquired = item.status == "ACQUIRED"
-        val mxnCost = if (isAcquired && item.finalPaidAmountMxn != null) {
-          item.finalPaidAmountMxn ?: runCatching { onConvertToMxn(item.price, item.currency) }.getOrDefault(item.price)
-        } else {
-          runCatching { onConvertToMxn(item.price, item.currency) }.getOrDefault(item.price)
+      if (tableWidths.total > availableContentWidth) {
+        item {
+          Text(
+            text = "Desliza horizontalmente para ver todas las columnas • Toca Fecha o Tienda para ordenar",
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 6.dp)
+          )
         }
-        val daysToRelease = remember(item.releaseDate) {
-          if (item.releaseDate.isNotBlank()) FinancialEngine.daysUntil(item.releaseDate) else null
-        }
+      }
 
-        FlujoAmoledCard(
-          borderColor = if (isAcquired) EmeraldAccent.copy(alpha = 0.5f) else null,
-          cornerRadius = 16.dp,
-          contentPadding = PaddingValues(14.dp)
-        ) {
-          Column(
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("wishlist_item_card_${item.id}"),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
-              verticalAlignment = Alignment.Top
-            ) {
-              if (!item.imageUrl.isNullOrBlank()) {
-                WishlistThumbnail(
-                  imageUrl = item.imageUrl,
-                  contentDescription = item.title,
-                  size = 56.dp
-                )
-              }
+      stickyHeader(key = "wishlist_table_header") {
+        WishlistOrderTableHeader(
+          widths = tableWidths,
+          horizontalScrollState = tableHorizontalScrollState,
+          sortMode = sortMode,
+          onToggleDateSort = {
+            val next = toggleWishlistDateSort(sortMode)
+            sortMode = next
+            WishlistTableSortPrefs.setSortMode(context, next)
+          },
+          onToggleStoreSort = {
+            val next = toggleWishlistStoreSort(sortMode)
+            sortMode = next
+            WishlistTableSortPrefs.setSortMode(context, next)
+          },
+          zoomScale = zoomScale
+        )
+      }
 
-              Column(modifier = Modifier.weight(1f)) {
-                Text(
-                  text = item.title,
-                  fontWeight = FontWeight.ExtraBold,
-                  fontSize = 15.sp
-                )
-                Text(
-                  text = item.store.ifBlank { "Tienda general" },
-                  fontSize = 12.sp,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-              }
-
-              Column(horizontalAlignment = Alignment.End) {
-                Text(
-                  text = "${FinancialEngine.money(mxnCost)} MXN",
-                  fontWeight = FontWeight.ExtraBold,
-                  fontSize = 15.sp,
-                  color = if (isAcquired) EmeraldAccent else AmberAccent
-                )
-                if (item.currency != "MXN") {
-                  val formattedOriginal = if (
-                    item.currency.equals("JPY", ignoreCase = true) &&
-                    kotlin.math.abs(item.price - item.price.toLong()) < 0.001
-                  ) {
-                    "¥${"%,d".format(Locale.US, item.price.toLong())}"
-                  } else {
-                    "${item.currency} ${"%.2f".format(Locale.US, item.price)}"
-                  }
-                  Text(
-                    text = "Original: $formattedOriginal",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                  )
-                }
-              }
-            }
-
-            // Dates & Release Countdown Badges
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Surface(
-                shape = RoundedCornerShape(50),
-                color = if (isAcquired) EmeraldAccent.copy(alpha = 0.18f) else AmberAccent.copy(alpha = 0.18f)
-              ) {
-                Text(
-                  text = if (isAcquired) "Comprado" else "Pendiente",
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.Bold,
-                  color = if (isAcquired) EmeraldAccent else AmberAccent,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                )
-              }
-
-              if (!item.storeStatus.isNullOrBlank()) {
-                Surface(
-                  shape = RoundedCornerShape(50),
-                  color = VioletAccent.copy(alpha = 0.16f),
-                  modifier = Modifier.testTag("wishlist_store_status_${item.id}")
-                ) {
-                  Text(
-                    text = item.storeStatus!!,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = VioletAccent,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                  )
-                }
-              }
-
-              if (item.preorderDate.isNotBlank()) {
-                Text(
-                  text = "Reserva: ${item.preorderDate}",
-                  fontSize = 11.sp,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-              }
-
-              if (item.releaseDate.isNotBlank()) {
-                val releaseBadgeText = when {
-                  isAcquired -> "Salida: ${item.releaseDate}"
-                  daysToRelease != null && daysToRelease < 0 -> "Lanzado hace ${-daysToRelease}d (${item.releaseDate})"
-                  daysToRelease == 0 -> "¡Sale HOY! (${item.releaseDate})"
-                  daysToRelease != null -> "Faltan ${daysToRelease}d (${item.releaseDate})"
-                  else -> "Salida: ${item.releaseDate}"
-                }
-                val releaseColor = when {
-                  daysToRelease != null && daysToRelease in 0..14 && !isAcquired -> RoseAccent
-                  else -> BluePrimaryDark
-                }
-                Surface(
-                  shape = RoundedCornerShape(50),
-                  color = releaseColor.copy(alpha = 0.16f)
-                ) {
-                  Text(
-                    text = releaseBadgeText,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = releaseColor,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                  )
-                }
-              }
-
-              if (item.releaseDateEstimated) {
-                val estText = item.releaseOriginalLabel?.takeIf { it.isNotBlank() }
-                  ?.let { "Estimada ($it)" }
-                  ?: "Fecha estimada"
-                Surface(
-                  shape = RoundedCornerShape(50),
-                  color = MaterialTheme.colorScheme.secondaryContainer,
-                  modifier = Modifier.testTag("wishlist_estimated_date_${item.id}")
-                ) {
-                  Text(
-                    text = estText,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                  )
-                }
-              }
-            }
-
-            if (item.notes.isNotBlank()) {
-              Text(
-                text = item.notes,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-              )
-            }
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
-
-            // Actions Row: Store Link, Edit, Delete, Mark as Purchased
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (item.url.isNotBlank()) {
-                  OutlinedButton(
-                    onClick = {
-                      SafeUrlOpener.openSafeExternalHttps(context, item.url)
-                    },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp)
-                  ) {
-                    Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Tienda", fontSize = 11.sp)
-                  }
-                }
-
-                IconButton(
-                  onClick = {
-                    editingItem = item
-                    showFormDialog = true
-                  },
-                  modifier = Modifier.size(48.dp)
-                ) {
-                  Icon(Icons.Default.Edit, contentDescription = "Editar", modifier = Modifier.size(20.dp))
-                }
-
-                IconButton(
-                  onClick = { onDeleteItem(item.id) },
-                  modifier = Modifier.size(48.dp)
-                ) {
-                  Icon(
-                    Icons.Default.Delete,
-                    contentDescription = "Eliminar",
-                    tint = RoseAccent,
-                    modifier = Modifier.size(20.dp)
-                  )
-                }
-              }
-
-              if (!isAcquired) {
-                Button(
-                  onClick = { acquiringItem = item },
-                  colors = ButtonDefaults.buttonColors(
-                    containerColor = EmeraldAccent,
-                    contentColor = Color.White
-                  ),
-                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                  modifier = Modifier.height(32.dp)
-                ) {
-                  Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
-                  Spacer(modifier = Modifier.width(4.dp))
-                  Text("Comprado", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                }
-              } else {
-                OutlinedButton(
-                  onClick = { onReopenItem(item) },
-                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                  modifier = Modifier.height(32.dp)
-                ) {
-                  Text("Marcar pendiente", fontSize = 11.sp)
-                }
-              }
-            }
-          }
-        }
+      itemsIndexed(filteredItems, key = { _, item -> item.id }) { index, item ->
+        WishlistOrderTableRow(
+          item = item,
+          widths = tableWidths,
+          horizontalScrollState = tableHorizontalScrollState,
+          onConvertToMxn = onConvertToMxn,
+          onOpenStoreUrl = { url -> SafeUrlOpener.openSafeExternalHttps(context, url) },
+          onEditItem = { target ->
+            editingItem = target
+            showFormDialog = true
+          },
+          onDeleteItem = onDeleteItem,
+          onMarkAcquired = { target -> acquiringItem = target },
+          onReopenItem = onReopenItem,
+          isLastRow = index == filteredItems.lastIndex,
+          zoomScale = zoomScale
+        )
       }
     }
 
       item { Spacer(modifier = Modifier.height(92.dp)) }
+    }
+
+    if (showZoomBar) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .testTag("wishlist_zoom_dismiss_overlay")
+          .clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null
+          ) { showZoomBar = false }
+      )
+      WishlistZoomFloatingBar(
+        zoomPercent = zoomPercent,
+        onZoomChange = { next ->
+          val safe = clampWishlistZoomPercent(next)
+          zoomPercent = safe
+          WishlistTableZoomPrefs.setZoomPercent(context, safe)
+        },
+        onResetZoom = {
+          zoomPercent = WISHLIST_ZOOM_DEFAULT
+          WishlistTableZoomPrefs.setZoomPercent(context, WISHLIST_ZOOM_DEFAULT)
+        },
+        modifier = Modifier
+          .align(Alignment.TopEnd)
+          .padding(top = 12.dp, end = 16.dp)
+      )
     }
 
     val addButtonLabel = if (activeSubTab == "PREORDER") "Añadir preventa" else "Añadir deseo"
@@ -811,9 +676,23 @@ fun WishlistScreen(
       onConvertToMxn = onConvertToMxn,
       onDismiss = { showFormDialog = false },
       onSave = { saved ->
+        val oldUrl = editingItem?.imageUrl?.trim()
+        val newUrl = saved.imageUrl?.trim()
+        if (!oldUrl.isNullOrBlank() && oldUrl != newUrl) {
+          val usedElsewhere = state.wishlist.any { it.id != saved.id && it.imageUrl?.trim() == oldUrl }
+          if (!usedElsewhere) {
+            WishlistThumbnailCache.invalidateUrl(context, oldUrl)
+          }
+        }
         onSaveItem(saved)
         showFormDialog = false
       }
+    )
+  }
+
+  if (showScreenSettingsDialog) {
+    WishlistScreenSettingsDialog(
+      onDismiss = { showScreenSettingsDialog = false }
     )
   }
 

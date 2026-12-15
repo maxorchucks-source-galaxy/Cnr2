@@ -1807,5 +1807,203 @@ Configuration cache entry reused.
 4. Usar los chips de ordenamiento en **Preventas y deseos** (**Por defecto**, **Fecha de salida**, **Fecha de pedido**) y comprobar que las fechas vacías quedan al final al ordenar por lanzamiento.
 5. Exportar el Excel de **Preventas y deseos** y verificar en Excel/Sheets: fechas reales ordenables/filtrables, formato `¥#,##0` en yenes, las 2 columnas nuevas (`¿Fecha estimada?` y `Estado en tienda`) y totales separados cuando hay filas en distintas monedas (sin sumar yenes con pesos).
 
+---
+
+## 26. Preventas en tabla tipo historial de órdenes (`v6.2.20` / `code 30`)
+
+> **Base y alcance:** Parte de **`6.2.19` / `versionCode = 29` (BD `v11`)** y sube a **`6.2.20` / `versionCode = 30`** manteniendo intacta la base de datos **`v11`** (sin migración de esquema). No modifica `Entities`, `FlujoControlDatabase`, `WishlistLinkImporter`, `WishlistExcelExporter`, tarjetas, cuentas, movimientos, préstamos ni matemática financiera.
+
+### 26.1 Cambios implementados
+
+1. **Nueva tabla estilo historial de órdenes (`WishlistOrderTable.kt`, `WishlistScreen.kt`):**
+   - Reemplazadas las tarjetas previas por una tabla con encabezado fijo (`stickyHeader`) y desplazamiento horizontal suave sincronizado (`horizontalScroll(tableHorizontalScrollState)`) dentro de un `BoxWithConstraints` responsivo (`computeWishlistTableColumnWidths`).
+   - Columnas en orden estricto:
+     1. **Detalle de la orden:** título completo con salto de línea, badge de estado (`Estado: Pendiente` o `Estado: Comprado`), badges informativos (`Estimada (...)` / `storeStatus`), `Fecha de pre-orden: {preorderDate}` y `Fecha límite de pago: {computePaymentDeadlineDisplay}` (más fila compacta de acciones `48.dp`: abrir enlace, editar, marcar Comprado/Pendiente y eliminar + menú desplegable al tocar la fila).
+     2. **Producto:** miniatura cuadrada (`WishlistThumbnail`) con marcador neutro cuando no hay `imageUrl`.
+     3. **Precio original:** importe tal como fue guardado en su divisa original (`¥13,013`, `$49.99 USD`, `$1,597.40 MXN`) sin sobrescribir ni recalcular moneda guardada.
+     4. **Precio actual (MXN):** conversión visual en tiempo real mediante `onConvertToMxn` (`$1,597.40 MXN`), con subtítulo `"Estimado al tipo actual"`.
+     5. **Fecha de pre-orden** *(lanzamiento / ordenamiento)*: muestra `releaseDate` (o `"Por confirmar"`) con indicador `▲▼` interactivo en el encabezado (`wishlist_header_sort_release`).
+     6. **Tienda:** nombre de tienda (o `"Sin tienda"`) con indicador `▲▼` interactivo en el encabezado (`wishlist_header_sort_store`).
+2. **Regla de fecha límite de pago (solo cálculo de vista, sin BD):**
+   - `computePaymentDeadlineDisplay(releaseDate, releaseDateEstimated)` calcula exactamente `releaseDate - 15 días` cuando existe una fecha confirmada (`YYYY-MM-DD`) y `!releaseDateEstimated`.
+   - Si `releaseDate` está vacío o `releaseDateEstimated == true`, muestra `"por confirmar"` (`"Fecha límite de pago: por confirmar"`).
+3. **Ordenamiento por encabezado (`▲▼`) y persistencia local:**
+   - Solo **Fecha** (`RELEASE_ASC` / `RELEASE_DESC`) y **Tienda** (`STORE_ASC` / `STORE_DESC`) son ordenables; máximo 1 criterio activo a la vez (`toggleWishlistDateSort`, `toggleWishlistStoreSort`).
+   - En fechas, los registros sin `releaseDate` quedan siempre al final tanto en ascendente como en descendente.
+   - En tiendas, la comparación normaliza mayúsculas y acentos (`normalizeStoreSortKey` vía `Normalizer.Form.NFD`) y desempata por `releaseDate` (vacías al final) y título.
+   - El estado de ordenamiento se persiste en `SharedPreferences` (`WishlistTableSortPrefs`: `flujocontrol_wishlist_ui_prefs` / `wishlist_table_sort_mode`) para conservarse al salir y volver a entrar a la pantalla.
+4. **Funciones previas preservadas intactas:**
+   - Filtros **Todos / Pendientes / Comprados**, subpestañas **Preventas / Deseos**, buscador en tiempo real, botón **Añadir preventa/deseo**, importador por enlace, enlaces compartidos, banner de divisas en vivo con actualización manual y exportación a Excel.
+
+### 26.2 Archivos modificados y creados
+
+- `app/build.gradle.kts` (`versionCode = 30`, `versionName = "6.2.20"`, manteniendo intactos `namespace`, `applicationId` y `signingConfigs`).
+- `app/src/main/java/com/example/ui/screens/WishlistOrderTable.kt` *(nuevo)*: tabla estilo historial de órdenes, encabezado interactivo `▲▼`, filas responsivas de 6 columnas, cálculo de fecha límite `-15 días`, ordenamiento puro y `WishlistTableSortPrefs`.
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`: integración de la tabla en `LazyColumn` con `stickyHeader` y `horizontalScroll` sincronizado, conservando filtros, búsqueda, acciones, divisas, importador y Excel.
+- `app/src/test/java/com/example/PhasePreventasTabla639Test.kt` *(nuevo, 4 pruebas Robolectric + Compose UI)*: fecha límite `-15 días` / `por confirmar`, ordenamiento por fecha con vacías al final y persistencia al reingresar, ordenamiento por tienda sin distinción de acentos/mayúsculas con desempate por fecha, preservación del precio original + conversión visual MXN + filtros/acciones y verificación de `6.2.20`.
+
+### 26.3 Verificación acotada y compilación (`v6.2.20`)
+
+- **Comando ejecutado (solo la suite de esta ronda):**
+  `./gradlew testDebugUnitTest --tests "*PhasePreventasTabla639Test*" --console=plain`
+
+```text
+Reusing configuration cache.
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:kspDebugKotlin UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:checkDebugAarMetadata UP-TO-DATE
+> Task :app:mergeDebugResources UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:mergeDebugAssets UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:processDebugNavigationResources UP-TO-DATE
+> Task :app:processDebugUnitTestManifest UP-TO-DATE
+> Task :app:compileDebugNavigationResources UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:generateDebugRFile UP-TO-DATE
+> Task :app:compileDebugKotlin UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+> Task :app:packageDebugUnitTestForUnitTest UP-TO-DATE
+> Task :app:generateDebugUnitTestConfig UP-TO-DATE
+> Task :app:processDebugJavaRes UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToCompileJar UP-TO-DATE
+> Task :app:bundleDebugClassesToRuntimeJar UP-TO-DATE
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+w: file:///app/applet/app/src/test/java/com/example/PhaseRonda629Ronda4Test.kt:111:68 'val fontIndexAsInt: Int' is deprecated. Deprecated in Java.
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 59s
+32 actionable tasks: 3 executed, 29 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`app/build/test-results/testDebugUnitTest/TEST-com.example.PhasePreventasTabla639Test.xml`):** **`4` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `15.437s`)**:
+  - `test1_paymentDeadline_isFifteenDaysBeforeRelease_andPorConfirmarWhenEmptyOrEstimated`: PASSED (`0.546s`)
+  - `test2_sortByReleaseDate_ascAndDesc_keepsBlankDatesLast_andPersistsAcrossScreenReentry`: PASSED (`0.642s`)
+  - `test3_sortByStore_caseAndAccentInsensitive_tieBreaksByReleaseDate`: PASSED (`13.352s`)
+  - `test4_originalPricePreserved_mxnIsVisualOnly_actionsFiltersAndVersion6220`: PASSED (`0.458s`)
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 26.4 Qué debe probar el usuario en el teléfono
+
+1. Entrar a **Preventas y deseos** y verificar que la lista ahora se muestra en **tabla** con las 6 columnas en orden (`Detalle de la orden`, `Producto`, `Precio original`, `Precio actual (MXN)`, `Fecha de pre-orden`, `Tienda`), con el encabezado fijo arriba al desplazarse verticalmente y scroll horizontal sincronizado al deslizar hacia los lados.
+2. Revisar filas con **fecha de salida exacta** (ej. `2027-04-30`) y confirmar que muestran `Fecha límite de pago: 2027-04-15` (`-15 días`), mientras que las que tienen fecha estimada (`May-2027` / `Estimada`) o sin fecha muestran `Fecha límite de pago: por confirmar`.
+3. Tocar las flechas `▲▼` en el encabezado de **Fecha** y de **Tienda** para alternar ascendente/descendente; confirmar que las fechas vacías siempre quedan hasta abajo, que tiendas como `"amiami"` y `"AmiAmi"` se agrupan juntas desempatando por fecha, y que al salir de la pestaña y volver a entrar se conserva el orden seleccionado.
+4. Verificar que los precios en **JPY** conservan su valor original (ej. `¥13,013`) en *Precio original* y muestran su equivalente actualizado en *Precio actual (MXN)* al tocar **Actualizar** tasas.
+5. Probar los filtros **Todos / Pendientes / Comprados**, el buscador, abrir enlace, marcar **Comprado/Pendiente**, editar/borrar una fila, añadir una nueva preventa y exportar a Excel.
+
+---
+
+## 27. Zoom de tabla y caché de imágenes en Preventas (`v6.2.21` / `code 31`)
+
+> **Base y alcance:** Parte de **`6.2.20` / `versionCode = 30` (BD `v11`)** y sube a **`6.2.21` / `versionCode = 31`** manteniendo intacta la base de datos **`v11`** (sin migración ni cambios en datos, `WishlistLinkImporter`, `WishlistExcelExporter`, tarjetas ni matemática financiera).
+
+### 27.1 Cambios implementados
+
+1. **Parte A — Zoom proporcional de la tabla (`WishlistOrderTable.kt`, `WishlistScreen.kt`):**
+   - Agregado botón de lupa con porcentaje visible sobre la tabla junto a los filtros (`wishlist_zoom_toggle_button`) y barra flotante `WishlistZoomFloatingBar` con botones **−**, porcentaje actual, **+**, deslizador en pasos de `5%` y **Restablecer** (`100%`).
+   - Rango estricto **`10%` a `130%`** en pasos de **`5%`** (`clampWishlistZoomPercent`, `stepWishlistZoomOut`, `stepWishlistZoomIn`).
+   - El zoom escala de manera proporcional todas las columnas, tipografía, interlineados, miniaturas, botones de acción y bordes de la tabla (`computeWishlistTableColumnWidths(availableWidth, zoomPercent)`, `zoomScale = zoomPercent / 100f`), conservando encabezado fijo, flechas de orden, filtros, acciones y `"Añadir preventa"`.
+   - La barra flotante se cierra al volver a tocar la lupa o tocando fuera de ella (`wishlist_zoom_dismiss_overlay`).
+   - Nivel de zoom guardado en preferencia local `SharedPreferences` (`WishlistTableZoomPrefs`: `flujocontrol_wishlist_ui_prefs` / `wishlist_table_zoom_percent`), fuera de la BD, conservándose al salir, volver y cerrar la app.
+2. **Parte B — Caché de imágenes en memoria y disco (`WishlistThumbnailCache.kt`, `WishlistLinkImportDialog.kt`, `WishlistScreen.kt`):**
+   - Implementado caché de dos niveles sin duplicar librerías sobre el cargador propio existente: memoria L1 (`LruCache<String, ImageBitmap>(64)`) + disco L2 en almacenamiento interno (`cacheDir/wishlist_thumbnails/`), fuera de la BD y de los respaldos JSON.
+   - Sin conexión, las miniaturas ya cacheadas se sirven desde el caché; si nunca se descargaron y no hay red (`!isNetworkAvailable`), muestra el marcador neutro sin errores ni reintentos en bucle.
+   - No re-descarga al desplazar la tabla, cambiar zoom, ordenar, filtrar ni reabrir la pantalla; si cambia la `imageUrl` al editar un registro, se invalida únicamente la URL anterior no compartida (`invalidateUrl`), conservando intactas el resto de miniaturas en caché.
+   - Reducción automática a tamaño de miniatura (`MAX_THUMB_PX = 256px`, JPEG/PNG comprimido) antes de guardar en disco, límite máximo de **`300 MB`** (`MAX_DISK_CACHE_BYTES`) con limpieza **LRU** y expiración automática cada **`120` días naturales** (`MAX_AGE_MILLIS`).
+   - Peticiones con `User-Agent` normal de la app (`FlujoControlPro/6.2.21`), deduplicación de descargas simultáneas por URL y límite de concurrencia (`Semaphore(3)`) sin ráfagas.
+   - Agregado botón de ajustes de pantalla junto a la lupa (`wishlist_screen_settings_button` → `WishlistScreenSettingsDialog`) mostrando el espacio ocupado en disco y el botón **"Borrar caché de imágenes"** (`clear_wishlist_image_cache_button`).
+
+### 27.2 Archivos modificados y creados
+
+- `app/build.gradle.kts` (`versionCode = 31`, `versionName = "6.2.21"`, manteniendo intactos `namespace`, `applicationId` y `signingConfigs`).
+- `app/src/main/java/com/example/domain/WishlistThumbnailCache.kt` *(nuevo)*: caché L1+L2 en memoria y disco, reducción a miniatura, control de red/modo avión sin reintentos en bucle, semáforo de concurrencia, limpieza LRU de 300 MB / 120 días e invalidación selectiva/total.
+- `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt`: `WishlistThumbnail` conectado a `WishlistThumbnailCache` con lectura síncrona de memoria L1 y radio proporcional al zoom.
+- `app/src/main/java/com/example/ui/screens/WishlistOrderTable.kt`: `WishlistTableZoomPrefs`, escalado proporcional de columnas/celdas/fuentes/miniaturas/acciones, `WishlistZoomFloatingBar` y `WishlistScreenSettingsDialog`.
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`: botón de lupa y ajustes junto a filtros, overlay de cierre al tocar fuera, persistencia de zoom e invalidación selectiva de `imageUrl` al editar.
+- `app/src/test/java/com/example/PhasePreventasZoomCache640Test.kt` *(nuevo, 4 pruebas Robolectric + Compose UI)*: pasos `+/−` de 5% en rango `10%-130%` y `Restablecer = 100%`, persistencia al reabrir pantalla, servido offline desde caché + marcador sin red + limpieza 120 días/LRU + diálogo `"Borrar caché de imágenes"`, e invalidación selectiva al cambiar `imageUrl` + versión `6.2.21`.
+
+### 27.3 Verificación acotada y compilación (`v6.2.21`)
+
+- **Comando ejecutado (solo la suite solicitada):**
+  `./gradlew testDebugUnitTest --tests "*PhasePreventasZoomCache640Test*" --console=plain`
+
+```text
+Reusing configuration cache.
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:checkDebugAarMetadata UP-TO-DATE
+> Task :app:mergeDebugResources UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:mergeDebugAssets UP-TO-DATE
+> Task :app:processDebugNavigationResources UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:compileDebugNavigationResources UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:generateDebugRFile UP-TO-DATE
+> Task :app:processDebugUnitTestManifest UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+> Task :app:packageDebugUnitTestForUnitTest UP-TO-DATE
+> Task :app:generateDebugUnitTestConfig UP-TO-DATE
+> Task :app:kspDebugKotlin
+> Task :app:compileDebugKotlin
+> Task :app:processDebugJavaRes UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToCompileJar UP-TO-DATE
+> Task :app:bundleDebugClassesToRuntimeJar UP-TO-DATE
+> Task :app:kspDebugUnitTestKotlin UP-TO-DATE
+> Task :app:compileDebugUnitTestKotlin UP-TO-DATE
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 2m 46s
+32 actionable tasks: 7 executed, 25 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML (`app/build/test-results/testDebugUnitTest/TEST-com.example.PhasePreventasZoomCache640Test.xml`):** **`4` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `17.238s`)**:
+  - `test1_zoomPlusMinusStepsBy5_bounds10To130_reset100_andScalesTable`: PASSED (`2.394s`)
+  - `test2_savedZoomPersistsAcrossScreenReentry`: PASSED (`13.072s`)
+  - `test3_cachedImageServesOffline_uncachedOfflineShowsPlaceholder_andMaintenanceRules`: PASSED (`0.732s`)
+  - `test4_changingImageUrlInvalidatesOnlyThatImage_keepsRestCached_andVersion6221`: PASSED (`0.468s`)
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 27.4 Qué debe probar el usuario en el teléfono
+
+1. Entrar a **Preventas y deseos** y tocar el botón de **lupa** junto a los filtros: confirmar que abre la barra flotante con **−**, porcentaje, **+**, deslizador y **Restablecer**.
+2. Probar reducir el zoom (ej. `70%` o `50%`) y ampliarlo hasta `130%`: verificar que columnas, texto, imágenes y filas escalan juntos sin desacomodarse ni cortar textos, que **Restablecer** vuelve a `100%`, que tocar fuera o en la lupa cierra la barra, y que el nivel elegido se conserva al salir y reabrir la app.
+3. Con conexión cargada la tabla una vez, activar **Modo avión**: volver a entrar a **Preventas y deseos**, ordenar, filtrar y cambiar zoom comprobando que las imágenes ya vistas se muestran sin internet y que una imagen nueva sin caché muestra marcador neutro sin errores.
+4. Tocar el ícono de **ajustes** junto a la lupa, verificar el tamaño ocupado en disco y pulsar **"Borrar caché de imágenes"** para comprobar que libera espacio y vuelve a `0 KB`.
+
+
+
 
 
