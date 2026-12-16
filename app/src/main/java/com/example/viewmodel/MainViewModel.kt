@@ -50,13 +50,18 @@ import com.example.domain.FinancialMetrics
 import com.example.domain.HtmlReportGenerator
 import com.example.domain.ImportDraftStatus
 import com.example.domain.ImportedWishlistDraft
+import com.example.domain.PersistentDomainCurrencyCookieJar
+import com.example.domain.SharedPrefsDomainCurrencyCookieStorage
 import com.example.domain.SharedPrefsStoreCurrencyPrefs
 import com.example.domain.StoreCurrencyPrefs
+import com.example.domain.StoreParserRules
+import com.example.domain.StoreWebViewPolicy
 import com.example.domain.WishlistBatchSaveSummary
 import com.example.domain.WishlistExcelExporter
 import com.example.domain.WishlistLinkImporter
 import com.example.domain.WishlistStoreAutocomplete
 import com.example.domain.toCents
+import okhttp3.Cookie
 import com.example.widget.FlujoQuickWidgetProvider
 import com.example.widget.WidgetPreferences
 import com.example.widget.WidgetSkin
@@ -213,7 +218,8 @@ data class WishlistLinkImportUiState(
   val currentProcessingUrl: String = "",
   val drafts: List<ImportedWishlistDraft> = emptyList(),
   val hasParsedBatch: Boolean = false,
-  val inputValidationError: String? = null
+  val inputValidationError: String? = null,
+  val activeWebViewDraftId: String? = null
 )
 
 @Immutable
@@ -294,6 +300,13 @@ class MainViewModel(
   internal var wishlistDelayMsBetweenSameDomainForTests: Long? = null
   internal var storeCurrencyPrefsForTests: StoreCurrencyPrefs? = null
   private val defaultStoreCurrencyPrefs by lazy { SharedPrefsStoreCurrencyPrefs(appContext) }
+  internal var storeCurrencyCookieJarForTests: PersistentDomainCurrencyCookieJar? = null
+  private val defaultStoreCurrencyCookieJar by lazy {
+    PersistentDomainCurrencyCookieJar(SharedPrefsDomainCurrencyCookieStorage(appContext))
+  }
+
+  internal fun activeStoreCurrencyCookieJar(): PersistentDomainCurrencyCookieJar =
+    storeCurrencyCookieJarForTests ?: defaultStoreCurrencyCookieJar
 
   private val _wishlistLinkImportState = MutableStateFlow(WishlistLinkImportUiState())
   val wishlistLinkImportState: StateFlow<WishlistLinkImportUiState> = _wishlistLinkImportState.asStateFlow()
@@ -2662,6 +2675,7 @@ class MainViewModel(
         }
         val delayMs = wishlistDelayMsBetweenSameDomainForTests ?: WishlistLinkImporter.SAME_DOMAIN_DELAY_MS
         val storePrefs = storeCurrencyPrefsForTests ?: defaultStoreCurrencyPrefs
+        val currencyCookieJar = activeStoreCurrencyCookieJar()
 
         val parsedDrafts = WishlistLinkImporter.fetchAndParseBatch(
           urls = allUrls,
@@ -2676,7 +2690,8 @@ class MainViewModel(
               it.copy(progressCurrent = cur, progressTotal = tot, currentProcessingUrl = curUrl)
             }
           },
-          storeCurrencyPrefs = storePrefs
+          storeCurrencyPrefs = storePrefs,
+          cookieJar = currencyCookieJar
         )
 
         _wishlistLinkImportState.update {
@@ -2723,7 +2738,76 @@ class MainViewModel(
     _wishlistLinkImportState.update { st ->
       val remaining = st.drafts.filterNot { it.draftId == draftId }
       val deduplicated = WishlistLinkImporter.recomputeDuplicateFlags(remaining, existingWishlist)
-      st.copy(drafts = deduplicated)
+      st.copy(
+        drafts = deduplicated,
+        activeWebViewDraftId = st.activeWebViewDraftId?.takeIf { activeId -> activeId != draftId }
+      )
+    }
+  }
+
+  fun getStoreCurrencyCookiesForUrl(rawUrl: String): List<Cookie> {
+    return activeStoreCurrencyCookieJar().snapshotCurrencyCookiesForUrl(rawUrl)
+  }
+
+  fun openWishlistDraftWebView(draftId: String) {
+    val draft = _wishlistLinkImportState.value.drafts.firstOrNull { it.draftId == draftId } ?: return
+    val normalized = StoreWebViewPolicy.normalizeInitialWebViewUrl(
+      draft.finalUrl.ifBlank { draft.originalUrl }
+    )
+    if (normalized == null) {
+      showToast("Este enlace no permite abrirse en la vista segura de tienda.")
+      return
+    }
+    _wishlistLinkImportState.update { it.copy(activeWebViewDraftId = draftId) }
+  }
+
+  fun closeWishlistDraftWebView() {
+    _wishlistLinkImportState.update { it.copy(activeWebViewDraftId = null) }
+  }
+
+  fun applyWebViewPageToDraft(
+    draftId: String,
+    pageUrl: String,
+    rawHtml: String,
+    cookieHeader: String?
+  ) {
+    val snapshot = _wishlistLinkImportState.value
+    val targetDraft = snapshot.drafts.firstOrNull { it.draftId == draftId } ?: return
+    val existingWishlist = uiState.value.wishlist
+    val existingStores = uiState.value.wishlistStores
+
+    activeStoreCurrencyCookieJar().saveCurrencyCookiesFromWebViewHeader(pageUrl, cookieHeader)
+
+    val updatedDraft = WishlistLinkImporter.applyWebViewHtmlToDraft(
+      existingDraft = targetDraft,
+      pageUrl = pageUrl,
+      html = rawHtml,
+      existingWishlist = existingWishlist,
+      existingStores = existingStores
+    )
+
+    if (updatedDraft.isJpyLockedStore &&
+      updatedDraft.currency.equals("JPY", ignoreCase = true) &&
+      (updatedDraft.parsedPrice ?: 0.0) > 0.0
+    ) {
+      val rawQuery = runCatching { java.net.URI(pageUrl.trim()).rawQuery }.getOrNull()
+      val safeJpyQuery = StoreParserRules.sanitizeJpySwitchQuery(rawQuery)
+      val hostKey = runCatching {
+        java.net.URI(pageUrl.trim()).host?.lowercase(Locale.US)?.removePrefix("www.").orEmpty()
+      }.getOrDefault("")
+      if (!safeJpyQuery.isNullOrBlank() && hostKey.isNotBlank()) {
+        val storePrefs = storeCurrencyPrefsForTests ?: defaultStoreCurrencyPrefs
+        storePrefs.savePreferredJpyRule(hostKey, safeJpyQuery)
+      }
+    }
+
+    _wishlistLinkImportState.update { st ->
+      val mapped = st.drafts.map { d -> if (d.draftId == draftId) updatedDraft else d }
+      val deduped = WishlistLinkImporter.recomputeDuplicateFlags(mapped, existingWishlist)
+      st.copy(
+        drafts = deduped,
+        activeWebViewDraftId = null
+      )
     }
   }
 

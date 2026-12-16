@@ -118,7 +118,12 @@ fun WishlistScreen(
   onCancelLinkFetch: () -> Unit = {},
   onUpdateImportDraft: (String, (ImportedWishlistDraft) -> ImportedWishlistDraft) -> Unit = { _, _ -> },
   onRemoveImportDraft: (String) -> Unit = {},
-  onConfirmSaveImportBatch: () -> Unit = {}
+  onConfirmSaveImportBatch: () -> Unit = {},
+  onOpenDraftWebView: (String) -> Unit = {},
+  onCloseDraftWebView: () -> Unit = {},
+  onUseWebViewPageHtml: (draftId: String, pageUrl: String, html: String, cookieHeader: String?) -> Unit = { _, _, _, _ -> },
+  getStoreCurrencyCookiesForUrl: (String) -> List<okhttp3.Cookie> = { emptyList() },
+  webViewTestHtmlProvider: ((ImportedWishlistDraft) -> Triple<String, String, String?>)? = null
 ) {
   val context = LocalContext.current
 
@@ -722,7 +727,12 @@ fun WishlistScreen(
       onCancelFetch = onCancelLinkFetch,
       onUpdateDraft = onUpdateImportDraft,
       onRemoveDraft = onRemoveImportDraft,
-      onConfirmSave = onConfirmSaveImportBatch
+      onConfirmSave = onConfirmSaveImportBatch,
+      onOpenDraftWebView = onOpenDraftWebView,
+      onCloseDraftWebView = onCloseDraftWebView,
+      onUseWebViewPageHtml = onUseWebViewPageHtml,
+      getStoreCurrencyCookiesForUrl = getStoreCurrencyCookiesForUrl,
+      webViewTestHtmlProvider = webViewTestHtmlProvider
     )
   }
 }

@@ -2003,6 +2003,142 @@ Configuration cache entry reused.
 3. Con conexión cargada la tabla una vez, activar **Modo avión**: volver a entrar a **Preventas y deseos**, ordenar, filtrar y cambiar zoom comprobando que las imágenes ya vistas se muestran sin internet y que una imagen nueva sin caché muestra marcador neutro sin errores.
 4. Tocar el ícono de **ajustes** junto a la lupa, verificar el tamaño ocupado en disco y pulsar **"Borrar caché de imágenes"** para comprobar que libera espacio y vuelve a `0 KB`.
 
+---
+
+## 28. Importador con reglas reales por tienda desde MHT (`v6.2.22` / `code 32`)
+
+> **Base y alcance:** Parte de **`6.2.21` / `versionCode = 31` (BD `v11`)** y sube a **`6.2.22` / `versionCode = 32`**, conservando **`CURRENT_VERSION = 11` sin migración de base de datos** (`releaseDateEstimated`, `releaseOriginalLabel`, `storeStatus` y `imageUrl` ya existían en `WishlistEntity`). Intactos tarjetas, cuentas, saldos, movimientos, tabla de preventas, zoom, caché de imágenes y matemática financiera.
+
+### 28.1 Cambios implementados
+
+1. **Reglas reales por tienda basadas en estructuras MHT (`JapaneseStoreRules.kt`, `WishlistLinkImporter.kt`):**
+   - **6 tiendas japonesas con precio JPY verificado en MHT:**
+     - `1999.co.jp` (*Hobby Search*): `h1.c-product-detail__info-title`, `.c-product-detail__info-price-element`, `#masterBody_salesDate`, manejo de `After Feb(Dec. 7, 2026 Pre-order start.)`, ignorando `.c-product-detail__info-price-usd`, `.c-slider` y puntos.
+     - `nin-nin-game.com`: `h1.product-short-desc-title`, `.preorder_date_box .status-box-date`, metas/JSON-LD, ignorando `Pay Later Due date`, `Order Stop` y `.related-products`.
+     - `hlj.com`: `#buynow_item_price` / `.product-info p.price`, selección estricta de imagen de producto (`/productimages/`, `/productthumbs/`, evitando logos y `.recently-viewed`), limpieza de `| HLJ.com` en `<title>` y soporte para `<Mes> Release`.
+     - `amiami.com`: `h2.item-detail__section-title`, `.item-detail__price_selling-price`, `.item-detail__delivery` para estado y fecha, ignorando `.item-detail__price_discount-price`, `.item-detail__price_discount-save`, `.item-detail__currency` y `.item-detail__point`.
+     - `hobby-genki.com`: `.product-availability-date` con orden `MM/DD/YYYY`, ignorando `product:pretax_price:*` y `Due date`.
+     - `yoyakunow.com`: `.product-price .current-price`, `.font-es-preorden`, `#product-availability` (*Estado de la Reserva*), eliminando tablas `"Tasa de conversión estimada"`.
+     - Regla de prioridad en `extractStoreSpecificTitle`: utiliza únicamente selectores específicos de cada tienda antes del título `JSON-LD` para no pisar datos estructurados cuando solo existe un `<h1>` genérico.
+     - Soporte de coma opcional tras mes abreviado/completo en `parseReleaseDate` (`"Late Jul, 2027"`, `"Jul., 2027"`).
+   - **2 tiendas nuevas en MXN:**
+     - `amazon.com.mx` (*Amazon MX*): parser dedicado (`parseAmazonMxProduct`) con `#productTitle`, `#corePrice_feature_div .a-price:not([data-a-strike=true]) .a-offscreen`, `#landingImage`, normalización de `/dp/<ASIN>` y `/gp/product/<ASIN>` para detectar duplicados, ignorando precios tachados, carruseles, fechas `"Entrega gratis"`/`"llega el"` y nodos personales (`#nav-global-location-slot`, `#nav-link-accountList`), extrayendo fecha solo en preventas (`#preorder-availability-message`).
+     - `aliexpress.com` (*AliExpress*): parser dedicado (`parseAliExpressProduct`) con `[class*=price-default--current--]`, ignorando `[class*=price-default--original--]`, fecha vacía, detección de rangos/variantes con `NEEDS_REVIEW`, y manejo de muros de inicio de sesión o bloqueo HTTP 403/429 como borrador `NEEDS_REVIEW` editable (invitando a usar `"Abrir tienda"`).
+   - **Regla estricta JPY intacta:** En las tiendas japonesas nunca se convierte USD/MXN/EUR a yenes; si la tienda no devuelve JPY, limpia el precio, marca `NEEDS_REVIEW` con moneda `JPY` y habilita `"Abrir tienda"`.
+
+2. **Cookies persistentes de moneda por dominio (`JapaneseStoreRules.kt`, `MainViewModel.kt`):**
+   - Implementados `DomainCurrencyCookieStorage`, `SharedPrefsDomainCurrencyCookieStorage` (`flujocontrol_store_currency_cookies`) y `PersistentDomainCurrencyCookieJar`.
+   - Allowlist estricta (`StoreParserRules.isAllowedCurrencyCookie`): únicamente guarda cookies explícitas de preferencia de moneda (`id_currency`, `currency`, `currency_code`, `selected_currency`, `hlj_currency`, `amiami_currency`, `*_currency`, etc.) y rechaza sesiones, tokens, auth, carritos y rastreo (`PHPSESSID`, `session`, `token`, `auth`, `jwt`, `prestashop-*`, `user`, `login`, `track`).
+   - Se persiste fuera de Room y jamás se exporta en respaldos JSON ni se muestra en UI o logs.
+
+3. **WebView integrado seguro y claridad de fechas (`WishlistStoreWebViewDialog.kt`, `WishlistLinkImportDialog.kt`, `WishlistScreen.kt`, `MainActivity.kt`):**
+   - Agregado `StoreWebViewPolicy` con normalización HTTPS y restricción estricta al mismo dominio registrable HTTPS (`isSameRegistrableDomainHttps`), bloqueando `http://`, `file://`, `javascript:`, dominios de terceros e IPs privadas/localhost.
+   - Nuevo componente `WishlistStoreWebViewDialog`: sin `addJavascriptInterface`, `allowFileAccess = false`, `allowContentAccess = false`, `mixedContentMode = MIXED_CONTENT_NEVER_ALLOW`, `setSupportMultipleWindows(false)`, cookies de terceros desactivadas, aviso visible `"Solo fija la moneda o la variante; no inicies sesión ni pagues aquí"` y botón `"Usar esta página"` (`applyWebViewHtmlToDraft`) que re-parsea el HTML con las mismas reglas de tienda sin guardar nada automáticamente hasta que el usuario pulse `"Guardar N"`.
+   - Botón `"Abrir tienda"` visible en borradores `NEEDS_REVIEW` y `FAILED` con URL HTTPS válida.
+   - Aclarado en Paso A y tarjetas del importador: `"Fecha de pre-orden (tu registro, hoy por defecto)"`, distinta de la fecha de apertura de tienda y de la fecha de lanzamiento (`releaseDate`), y `storeStatus` separado de `WishlistEntity.status`.
+
+### 28.2 Tiendas verificadas con fixtures MHT sanitizados (`app/src/test/resources/stores/mht_*.html`)
+
+| Tienda | Dominio | Moneda | Fixture MHT | Estado |
+| :--- | :--- | :--- | :--- | :--- |
+| **Hobby Search** | `1999.co.jp` | JPY | `mht_hobby_search.html` | Verificada |
+| **Nin-Nin Game** | `nin-nin-game.com` | JPY | `mht_nin_nin_game.html` | Verificada |
+| **HLJ** | `hlj.com` | JPY | `mht_hlj.html` | Verificada |
+| **AmiAmi** | `amiami.com` | JPY | `mht_amiami.html` | Verificada |
+| **Hobby Genki** | `hobby-genki.com` | JPY | `mht_hobby_genki.html` | Verificada |
+| **Yoyaku Now** | `yoyakunow.com` | JPY | `mht_yoyaku_now.html` | Verificada |
+| **Amazon MX** | `amazon.com.mx` | MXN | `mht_amazon_mx.html` | Verificada |
+| **AliExpress** | `aliexpress.com` | MXN | `mht_aliexpress.html` | Verificada |
+| *Mandarake* | `mandarake.co.jp` | JPY | Fixture sintético 6.2.19 | Sin MHT nueva (se conserva parser JPY) |
+
+### 28.3 Archivos modificados y creados
+
+- `app/build.gradle.kts` (`versionCode = 32`, `versionName = "6.2.22"`).
+- `app/src/main/java/com/example/domain/JapaneseStoreRules.kt`: reglas `amazon.com.mx` / `aliexpress.com`, `DomainCurrencyCookieStorage`, `SharedPrefsDomainCurrencyCookieStorage`, `PersistentDomainCurrencyCookieJar`, `isAllowedCurrencyCookie` y `StoreWebViewPolicy`.
+- `app/src/main/java/com/example/domain/WishlistLinkImporter.kt`: selectores MHT para las 8 tiendas, parsers `parseAmazonMxProduct` y `parseAliExpressProduct`, `applyWebViewHtmlToDraft`, `normalizeWishlistUrl` ASIN para Amazon MX, ajuste de `extractStoreSpecificTitle` y coma opcional en `parseReleaseDate`.
+- `app/src/main/java/com/example/ui/components/WishlistStoreWebViewDialog.kt` *(nuevo)*: WebView endurecido por dominio con aviso de seguridad y botón `"Usar esta página"`.
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`: `activeWebViewDraftId`, `PersistentDomainCurrencyCookieJar`, `openWishlistDraftWebView`, `closeWishlistDraftWebView` y `applyWebViewPageToDraft`.
+- `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt`: etiquetas aclaradas de `"Fecha de pre-orden"`, botón `"Abrir tienda"` en `NEEDS_REVIEW`/`FAILED` e integración con `WishlistStoreWebViewDialog`.
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt` y `app/src/main/java/com/example/MainActivity.kt`: conexión de callbacks retrocompatibles de WebView y cookies.
+- `app/src/test/resources/stores/mht_*.html` *(8 fixtures MHT sanitizados sin scripts, cookies ni datos personales)*: `mht_hobby_search.html`, `mht_nin_nin_game.html`, `mht_hlj.html`, `mht_amiami.html`, `mht_hobby_genki.html`, `mht_yoyaku_now.html`, `mht_amazon_mx.html`, `mht_aliexpress.html`.
+- `app/src/test/java/com/example/PhaseImportadorMht622Test.kt` *(nuevo, 11 pruebas)*.
+- `app/src/test/java/com/example/PhaseImportarEnlaces638Test.kt`: actualización de aserciones de versión/esquema (`6.2.*`, `versionCode >= 29`, esquema `11.json`).
+
+### 28.4 Verificación acotada y compilación (`v6.2.22`)
+
+- **Comando ejecutado (solo las 2 clases indicadas):**
+  `./gradlew testDebugUnitTest --tests "*PhaseImportadorMht622Test*" --tests "*PhaseImportarEnlaces638Test*" --console=plain`
+
+```text
+Reusing configuration cache.
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:checkDebugAarMetadata UP-TO-DATE
+> Task :app:mergeDebugResources UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :app:processDebugNavigationResources UP-TO-DATE
+> Task :app:mergeDebugAssets UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:compileDebugNavigationResources UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:generateDebugRFile UP-TO-DATE
+> Task :app:processDebugUnitTestManifest UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+> Task :app:packageDebugUnitTestForUnitTest UP-TO-DATE
+> Task :app:generateDebugUnitTestConfig UP-TO-DATE
+> Task :app:kspDebugKotlin
+> Task :app:compileDebugKotlin
+> Task :app:processDebugJavaRes UP-TO-DATE
+> Task :app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :app:bundleDebugClassesToRuntimeJar
+> Task :app:bundleDebugClassesToCompileJar
+> Task :app:kspDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 3m 2s
+32 actionable tasks: 7 executed, 25 up-to-date
+Configuration cache entry reused.
+```
+
+- **Resultados XML:**
+  - `TEST-com.example.PhaseImportadorMht622Test.xml`: **`11` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `17.52s`)**:
+    - `t01_sixJapaneseMhtFixtures_extractExactJpyAndIgnoreTrapNoise`: PASSED (`0.374s`)
+    - `t02_japaneseStoreNonJpyResponse_clearsPriceNeverConvertsAndShowsOpenStoreButton`: PASSED (`0.811s`)
+    - `t03_persistentDomainCurrencyCookieJar_persistsAcrossInstancesRejectsSessionAndNotInBackup`: PASSED (`0.092s`)
+    - `t04_amazonMxMht_extractsMxnIgnoresStruckDeliveryPersonalAndNormalizesDuplicates`: PASSED (`0.143s`)
+    - `t05_aliExpressMht_extractsCurrentPriceVariantsReviewAndHandlesLoginOrBlock`: PASSED (`0.098s`)
+    - `t06_unknownStoreGeneralParser_worksNormallyAndThroughWebViewUpdate`: PASSED (`0.136s`)
+    - `t07_webViewDomainWhitelist_blocksHttpFileJavascriptThirdPartyAndPrivateHosts`: PASSED (`0.14s`)
+    - `t08_inAppWebViewFlow_updatesPreviewSavesCurrencyCookieNeverAutoSavesAndRespectsJpyRule`: PASSED (`4.59s`)
+    - `t09_preorderDateDefaultsTodayDistinctFromReleaseDateAndStoreStatusSeparateFromUserStatus`: PASSED (`0.359s`)
+    - `t10_offlineFallback_keepsDraftEditableWithoutCrashAndShowsOpenStore`: PASSED (`10.061s`)
+    - `t11_versionBumpedAndDbRemainsV11WithoutMigration`: PASSED (`0.099s`)
+  - `TEST-com.example.PhaseImportarEnlaces638Test.xml`: **`11` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `12.392s`)**: todas en `PASSED`.
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 28.5 Qué debe probar el usuario en el teléfono
+
+1. Exportar primero un **respaldo JSON manual** en **Ajustes → Respaldo** antes de instalar/probar la nueva versión (aunque la BD sigue en `v11` sin migración).
+2. En **Preventas y deseos → Importar desde enlace**, pegar enlaces reales de las 6 tiendas japonesas (`1999.co.jp`, `nin-nin-game.com`, `hlj.com`, `amiami.com`, `hobby-genki.com`, `yoyakunow.com`), `amazon.com.mx`, `es.aliexpress.com` y 1 tienda desconocida.
+3. Si alguna tienda japonesa responde en USD/MXN o AliExpress pide validar navegador, tocar **"Abrir tienda"**, comprobar el aviso de seguridad, fijar la moneda a **JPY** (o variante) y tocar **"Usar esta página"**; verificar que la vista previa actualiza el precio sin guardar nada hasta pulsar **"Guardar N"**.
+4. Importar un **segundo enlace** de la misma tienda en otro lote (o tras cerrar y reabrir la app) y confirmar que la cookie de moneda guardada recuerda la moneda en JPY.
+5. Revisar que **"Fecha de pre-orden (tu registro, hoy por defecto)"** aparece con la fecha de hoy y no sobrescribe ni se confunde con **"Fecha de lanzamiento"**.
+
+
 
 
 

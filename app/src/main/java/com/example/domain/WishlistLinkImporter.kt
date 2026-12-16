@@ -167,7 +167,7 @@ object WishlistLinkImporter {
   const val SAME_DOMAIN_DELAY_MS = 2_000L
 
   private const val USER_AGENT =
-    "Mozilla/5.0 (Linux; Android 14; Mobile) FlujoControlPro/6.2.19 (Product Link Preview)"
+    "Mozilla/5.0 (Linux; Android 14; Mobile) FlujoControlPro/6.2.22 (Product Link Preview)"
 
   private val URL_EXTRACT_REGEX = Regex(
     pattern = """https?://[^\s<>"'`]+""",
@@ -233,11 +233,19 @@ object WishlistLinkImporter {
       else -> ":$port"
     }
 
-    val cleanPath = (uri.rawPath ?: "")
+    var cleanPath = (uri.rawPath ?: "")
       .trimEnd('/')
       .replace(Regex("/+"), "/")
 
     val storeRule = StoreParserRules.findRuleForHost(host)
+    if (storeRule?.domain == "amazon.com.mx") {
+      val asinMatch = Regex("""/(?:dp|gp/product)/([A-Za-z0-9]{10})(?:/|$)""", RegexOption.IGNORE_CASE)
+        .find(cleanPath)
+      if (asinMatch != null) {
+        cleanPath = "/dp/${asinMatch.groupValues[1].uppercase(Locale.US)}"
+      }
+    }
+
     val rawQuery = uri.rawQuery
     val keptQuery = if (!rawQuery.isNullOrBlank()) {
       val filteredParams = rawQuery.split('&')
@@ -564,12 +572,13 @@ object WishlistLinkImporter {
     fetcher: (suspend (String) -> FetchHtmlResult)? = null,
     delayMsBetweenSameDomain: Long = SAME_DOMAIN_DELAY_MS,
     onProgress: (current: Int, total: Int, currentUrl: String) -> Unit = { _, _, _ -> },
-    storeCurrencyPrefs: StoreCurrencyPrefs? = null
+    storeCurrencyPrefs: StoreCurrencyPrefs? = null,
+    cookieJar: CookieJar? = null
   ): List<ImportedWishlistDraft> {
     val cleanUrls = urls.map { it.trim() }.filter { it.isNotEmpty() }.take(MAX_BATCH_URLS)
     if (cleanUrls.isEmpty()) return emptyList()
 
-    val batchCookieJar = if (fetcher == null) InMemoryBatchCookieJar() else null
+    val batchCookieJar = if (fetcher == null) (cookieJar ?: InMemoryBatchCookieJar()) else null
     val batchClient = if (fetcher == null) {
       createImportHttpClient(enforcePublicHosts = true, cookieJar = batchCookieJar!!)
     } else {
@@ -741,24 +750,141 @@ object WishlistLinkImporter {
         val friendlyReason = mapFetchErrorMessage(e)
         val norm = normalizeWishlistUrl(rawUrl)
         val rule = StoreParserRules.findRuleForUrl(rawUrl)
-        ImportedWishlistDraft(
-          draftId = FinancialEngine.uid(),
-          originalUrl = rawUrl,
-          finalUrl = rawUrl,
-          normalizedUrl = norm,
-          status = ImportDraftStatus.FAILED,
-          errorMessage = friendlyReason,
-          type = defaultType,
-          store = mapStoreFromUrl(rawUrl, existingStores),
-          isJpyLockedStore = rule?.forceJpy == true,
-          preorderDate = defaultPreorderDate
-        )
+        if (rule?.domain == "aliexpress.com" && (e is StoreBlockedException || friendlyReason == "La tienda bloqueó la lectura")) {
+          val existingMatch = existingByNormUrl[norm]
+          val batchMatchDraftId = seenInBatch[norm]
+          val isDup = existingMatch != null || batchMatchDraftId != null
+          val dupSource = when {
+            existingMatch != null -> "Ya existe en tus registros"
+            batchMatchDraftId != null -> "Repetido en este lote"
+            else -> null
+          }
+          val id = FinancialEngine.uid()
+          if (!isDup && norm.isNotBlank()) seenInBatch[norm] = id
+          ImportedWishlistDraft(
+            draftId = id,
+            originalUrl = rawUrl,
+            finalUrl = rawUrl,
+            normalizedUrl = norm,
+            status = ImportDraftStatus.NEEDS_REVIEW,
+            errorMessage = friendlyReason,
+            type = defaultType,
+            store = mapStoreFromUrl(rawUrl, existingStores),
+            currency = "MXN",
+            priceText = "",
+            preorderDate = defaultPreorderDate,
+            releaseDate = "",
+            isJpyLockedStore = false,
+            notes = "La tienda solicitó inicio de sesión o bloqueó la lectura. Usa 'Abrir tienda' o captura el producto manualmente.",
+            reviewTitle = true,
+            reviewPrice = true,
+            reviewCurrency = false,
+            isDuplicate = isDup,
+            duplicateExistingId = existingMatch?.id,
+            duplicateMatchSource = dupSource,
+            duplicateResolution = DuplicateResolution.SKIP
+          )
+        } else {
+          ImportedWishlistDraft(
+            draftId = FinancialEngine.uid(),
+            originalUrl = rawUrl,
+            finalUrl = rawUrl,
+            normalizedUrl = norm,
+            status = ImportDraftStatus.FAILED,
+            errorMessage = friendlyReason,
+            type = defaultType,
+            store = mapStoreFromUrl(rawUrl, existingStores),
+            isJpyLockedStore = rule?.forceJpy == true,
+            preorderDate = defaultPreorderDate
+          )
+        }
       }
 
       drafts.add(draft)
     }
 
     return drafts
+  }
+
+  /**
+   * Re-analiza el HTML obtenido desde el WebView integrado y actualiza un borrador existente
+   * aplicando exactamente las mismas reglas de tienda y protección JPY, sin guardar automáticamente.
+   */
+  fun applyWebViewHtmlToDraft(
+    existingDraft: ImportedWishlistDraft,
+    pageUrl: String,
+    html: String,
+    existingWishlist: List<WishlistEntity>,
+    existingStores: List<String>
+  ): ImportedWishlistDraft {
+    val effectiveUrl = pageUrl.trim().ifBlank {
+      existingDraft.finalUrl.ifBlank { existingDraft.originalUrl }
+    }
+    val rule = StoreParserRules.findRuleForUrl(effectiveUrl)
+      ?: StoreParserRules.findRuleForUrl(existingDraft.originalUrl)
+    val doc = Jsoup.parse(html, effectiveUrl)
+    var parsed = parseProductDocument(
+      doc = doc,
+      pageUrl = effectiveUrl,
+      existingStores = existingStores,
+      rule = rule
+    )
+
+    if (rule?.forceJpy == true && !parsed.currency.equals("JPY", ignoreCase = true)) {
+      parsed = enforceNonJpyFallbackReview(
+        parsed = parsed,
+        seenPrice = parsed.price,
+        seenCurrency = parsed.currency.trim().uppercase(Locale.US)
+      )
+    } else if (rule?.forceJpy == true && parsed.currency.isBlank()) {
+      parsed = parsed.copy(
+        price = null,
+        currency = "JPY",
+        reviewPrice = true,
+        reviewCurrency = true
+      )
+    }
+
+    val finalNorm = normalizeWishlistUrl(effectiveUrl)
+    val existingByNormUrl = existingWishlist
+      .filter { it.url.isNotBlank() }
+      .associateBy { normalizeWishlistUrl(it.url) }
+    val existingMatch = if (finalNorm.isNotBlank()) existingByNormUrl[finalNorm] else null
+    val isDup = existingMatch != null
+    val dupSource = if (existingMatch != null) "Ya existe en tus registros" else null
+
+    val priceStr = parsed.price?.let { formatExtractedPrice(it, parsed.currency) } ?: ""
+    val hasAnyReview = parsed.reviewTitle || parsed.reviewPrice || parsed.reviewCurrency || parsed.reviewDate
+    val status = if (hasAnyReview || parsed.title.isBlank() || parsed.price == null || parsed.currency.isBlank()) {
+      ImportDraftStatus.NEEDS_REVIEW
+    } else {
+      ImportDraftStatus.READY
+    }
+
+    return existingDraft.copy(
+      finalUrl = effectiveUrl,
+      normalizedUrl = finalNorm,
+      status = status,
+      errorMessage = null,
+      title = parsed.title.ifBlank { existingDraft.title },
+      store = parsed.store.ifBlank { existingDraft.store },
+      priceText = priceStr,
+      currency = parsed.currency,
+      releaseDate = parsed.releaseDate,
+      releaseDateEstimated = parsed.releaseDateEstimated,
+      releaseOriginalLabel = parsed.releaseOriginalLabel,
+      storeStatus = parsed.storeStatus,
+      isJpyLockedStore = rule?.forceJpy == true,
+      imageUrl = parsed.imageUrl ?: existingDraft.imageUrl,
+      notes = parsed.notes,
+      reviewTitle = parsed.title.isBlank(),
+      reviewPrice = parsed.reviewPrice || parsed.price == null,
+      reviewCurrency = parsed.reviewCurrency || parsed.currency.isBlank(),
+      reviewDate = parsed.reviewDate,
+      isDuplicate = isDup,
+      duplicateExistingId = existingMatch?.id,
+      duplicateMatchSource = dupSource
+    )
   }
 
   private suspend fun waitSameDomainDelayIfNeeded(
@@ -921,11 +1047,14 @@ object WishlistLinkImporter {
       "hobby-genki.com",
       "hlj.com",
       "yoyakunow.com" -> parseJapaneseStoreProduct(doc, pageUrl, resolvedStore, rule)
+      "amazon.com.mx" -> parseAmazonMxProduct(doc, pageUrl, resolvedStore, rule)
+      "aliexpress.com" -> parseAliExpressProduct(doc, pageUrl, resolvedStore, rule)
       else -> parseGeneralProduct(doc, pageUrl, resolvedStore)
     }
   }
 
   private data class CleanedProductBlock(
+    val container: Element,
     val cleanedText: String,
     val rawTextBeforeNoiseRemoval: String,
     val struckPriceNote: String?,
@@ -934,19 +1063,51 @@ object WishlistLinkImporter {
     val hasVariantMultiPrice: Boolean
   )
 
-  private fun inspectAndCleanProductBlock(
-    doc: Document,
-    rule: StoreRule?
-  ): CleanedProductBlock {
-    val container = rule?.productContainerSelectors
+  private fun selectPrimaryProductContainer(doc: Document, rule: StoreRule?): Element {
+    return rule?.productContainerSelectors
       ?.firstNotNullOfOrNull { sel -> doc.selectFirst(sel) }
       ?: doc.selectFirst("main, #main, #center_column, .product-detail")
       ?: doc.body()
       ?: doc
+  }
+
+  private fun inspectAndCleanProductBlock(
+    doc: Document,
+    rule: StoreRule?
+  ): CleanedProductBlock {
+    val container = selectPrimaryProductContainer(doc, rule)
 
     val clone = container.clone()
     val rawText = clone.text().trim()
-    clone.select("script, style, noscript").remove()
+    clone.select("script, style, noscript, template").remove()
+
+    // 0. Excluir productos relacionados, vistos recientemente, plantillas, carruseles y bloques personales
+    clone.select(
+      listOf(
+        ".recently-viewed",
+        "[class*=recently-viewed]",
+        "[class*=recently_viewed]",
+        ".recommended-products",
+        ".related-products",
+        "[class*=related-product]",
+        "[class*=more-to-love]",
+        "#sims-consolidated",
+        "#rhf",
+        ".a-carousel-container",
+        "#anonCarousel1",
+        "#nav-global-location-slot",
+        "#contextualIngressPt",
+        "#nav-link-accountList",
+        ".c-slider",
+        ".c-card__price",
+        ".c-card__price-usd",
+        ".c-product-detail__info-price-usd",
+        ".item-detail__price_discount-save",
+        ".item-detail__currency",
+        ".item-detail__point",
+        ".btn-cart-template"
+      ).joinToString(", ")
+    ).remove()
 
     // 1. Extraer y eliminar tablas de tasa de conversión estimada (ej. Yoyaku Now)
     clone.select("table, div, section").forEach { el ->
@@ -967,30 +1128,52 @@ object WishlistLinkImporter {
 
     // 2. Extraer y eliminar precios tachados / de lista
     val struckNoteParts = mutableListOf<String>()
-    val expectedCurr = if (rule?.forceJpy == true) "JPY" else null
-    clone.select("del, s, strike, .old-price, .regular-price, .list-price, .was-price, [style*=line-through]")
-      .forEach { el ->
-        val txt = el.text().trim()
-        if (txt.isNotBlank()) {
-          val parsedStruck = extractPriceFromVisibleText(txt, expectedCurrency = expectedCurr)
-          if (parsedStruck != null && parsedStruck.first > 0.0) {
-            val currLabel = parsedStruck.second ?: expectedCurr.orEmpty()
-            val formatted = if (currLabel == "JPY") {
-              "¥${formatExtractedPrice(parsedStruck.first, "JPY")}"
-            } else {
-              "${currLabel.ifBlank { "" }} ${formatExtractedPrice(parsedStruck.first, currLabel)}".trim()
-            }
-            if (formatted.isNotBlank() && formatted !in struckNoteParts) {
-              struckNoteParts.add(formatted)
-            }
+    val expectedCurr = when {
+      rule?.forceJpy == true -> "JPY"
+      rule?.defaultCurrencyIfAmbiguous != null -> rule.defaultCurrencyIfAmbiguous
+      else -> null
+    }
+    clone.select(
+      listOf(
+        "del",
+        "s",
+        "strike",
+        ".old-price",
+        ".regular-price",
+        ".list-price",
+        ".was-price",
+        ".item-detail__price_discount-price",
+        ".a-text-price",
+        ".a-price[data-a-strike=true]",
+        "[class*=price-default--original--]",
+        "[class*=price--originalText--]",
+        "[style*=line-through]"
+      ).joinToString(", ")
+    ).forEach { el ->
+      val txt = el.text().trim()
+      if (txt.isNotBlank()) {
+        val parsedStruck = extractPriceFromVisibleText(txt, expectedCurrency = expectedCurr)
+          ?: if (expectedCurr != null && txt.contains("$")) {
+            parseLocalizedPrice(txt, expectedCurrency = expectedCurr)?.let { it to expectedCurr }
+          } else null
+        if (parsedStruck != null && parsedStruck.first > 0.0) {
+          val currLabel = parsedStruck.second ?: expectedCurr.orEmpty()
+          val formatted = if (currLabel == "JPY") {
+            "¥${formatExtractedPrice(parsedStruck.first, "JPY")}"
+          } else {
+            "${currLabel.ifBlank { "" }} ${formatExtractedPrice(parsedStruck.first, currLabel)}".trim()
+          }
+          if (formatted.isNotBlank() && formatted !in struckNoteParts) {
+            struckNoteParts.add(formatted)
           }
         }
-        el.remove()
       }
+      el.remove()
+    }
     val struckPriceNote = struckNoteParts.firstOrNull()?.let { "Precio lista/tachado: $it" }
 
     // 3. Detectar estado en tienda (sin pisar fecha de salida ni estado usuario)
-    val storeStatus = extractStoreStatus(clone.text())
+    val storeStatus = extractStoreStatusForRule(clone, rule)
 
     // 4. Texto limpio sin bloques irrelevantes de puntos/ahorro/equivalentes
     val cleanedText = stripNonProductPriceNoise(clone.text())
@@ -1003,6 +1186,7 @@ object WishlistLinkImporter {
     val hasVariantMultiPrice = detectMultipleActivePrices(clone, expectedCurr)
 
     return CleanedProductBlock(
+      container = clone,
       cleanedText = cleanedText,
       rawTextBeforeNoiseRemoval = rawText,
       struckPriceNote = struckPriceNote,
@@ -1019,13 +1203,20 @@ object WishlistLinkImporter {
       ".price",
       ".current-price",
       ".selling_price",
+      ".item-detail__price_selling-price",
       ".item-detail__price",
-      ".variant-price"
+      ".variant-price",
+      "[class*=price-default--current--]",
+      "[class*=price--currentPriceText--]"
     )
     val distinctPrices = mutableSetOf<Long>()
     activePriceSelectors.forEach { sel ->
       block.select(sel).forEach { el ->
-        val cleanElText = stripNonProductPriceNoise(el.attr("content").ifBlank { el.text() })
+        val rawStr = el.attr("content").ifBlank { el.text() }
+        val cleanElText = stripNonProductPriceNoise(rawStr)
+        if (Regex("""\d[\d.,]*\s*[\-–~]\s*(?:MX\$|US\$|\$|¥)?\s*\d[\d.,]*""").containsMatchIn(cleanElText)) {
+          return true
+        }
         val parsed = parseLocalizedPrice(cleanElText, expectedCurrency)
         if (parsed != null && parsed > 0.0) {
           distinctPrices.add(parsed.toCents())
@@ -1067,9 +1258,9 @@ object WishlistLinkImporter {
     val stopSafeFragment =
       """(?:(?!(?:release\s*date|expected\s+to\s+release|availability\s*date|fecha\s+de\s+(?:salida|lanzamiento))\b)[^\n\r|•;.]){0,35}"""
 
-    // Eliminar frases trampa (Due date / Cancellation Deadline / Order Stop / cancelled until) sin comerse la oración siguiente
+    // Eliminar frases trampa (Due date / Cancellation Deadline / Order Stop / Entrega gratis / cancelled until)
     txt = txt.replace(
-      Regex("""(?i)\b(?:due\s*date|buy\s*now\s*pay\s*later|pay\s*later|cancellation\s*deadline|deadline|order\s*stop|fecha\s*l[ií]mite)\s*[:\-]?\s*(?:$trapDateValuePart|$stopSafeFragment)"""),
+      Regex("""(?i)\b(?:due\s*date|buy\s*now\s*pay\s*later|pay\s*later|cancellation\s*deadline|deadline|order\s*stop|fecha\s*l[ií]mite|entrega\s+gratis|llega\s+el|arrives)\s*[:\-]?\s*(?:$trapDateValuePart|$stopSafeFragment)"""),
       " "
     )
     txt = txt.replace(
@@ -1084,10 +1275,49 @@ object WishlistLinkImporter {
     return txt.replace(Regex("""\s{2,}"""), " ").trim()
   }
 
-  private fun extractStoreStatus(text: String): String? {
+  private fun extractStoreStatusForRule(container: Element, rule: StoreRule?): String? {
+    when (rule?.domain) {
+      "yoyakunow.com" -> {
+        val explicit = container.selectFirst("#product-availability, .product-availability, .status")
+          ?.text()?.trim()?.takeIf { it.isNotBlank() }
+        if (explicit != null) {
+          extractStoreStatus(explicit, allowSimplePreorder = true)?.let { return it }
+          val cleaned = explicit.replace(Regex("""(?i)^Estado(?:\s+de\s+la\s+Reserva)?\s*[:\-]\s*"""), "").trim()
+          if (cleaned.isNotBlank() && cleaned.length <= 45) return cleaned
+        }
+        Regex("""(?i)Estado(?:\s+de\s+la\s+Reserva)?\s*[:\-]\s*([^\n\r|•]{3,40})""")
+          .find(container.text())
+          ?.let { m ->
+            val raw = m.groupValues[1].trim()
+            extractStoreStatus(raw, allowSimplePreorder = true)?.let { return it }
+            if (raw.isNotBlank() && raw.length <= 40) return raw
+          }
+      }
+      "amiami.com" -> {
+        val delivery = container.selectFirst(".item-detail__delivery")?.text()?.trim().orEmpty()
+        if (delivery.isNotBlank()) {
+          extractStoreStatus(delivery, allowSimplePreorder = true)?.let { return it }
+        }
+      }
+      "amazon.com.mx" -> {
+        val avail = container.selectFirst("#availability, #preorder-availability-message")?.text()?.trim().orEmpty()
+        if (avail.isNotBlank()) {
+          extractStoreStatus(avail, allowSimplePreorder = true)?.let { return it }
+        }
+      }
+    }
+    return extractStoreStatus(container.text(), allowSimplePreorder = false)
+  }
+
+  private fun extractStoreStatus(text: String, allowSimplePreorder: Boolean = false): String? {
     if (text.isBlank()) return null
-    val statusPatterns = listOf(
+    val cleanForStatus = text.replace(
+      Regex("""(?i)pre[\s-]*order\s*start"""),
+      " "
+    )
+    val statusPatterns = mutableListOf(
       Regex("""(?i)\b(Liberada\s+al\s+p[uú]blico)\b"""),
+      Regex("""(?i)\b(Reserva\s+Disponible)\b"""),
       Regex("""(?i)\b(Available\s+for\s+Pre[\s-]*order)\b"""),
       Regex("""(?i)\b(Pre[\s-]*order\s+Closed)\b"""),
       Regex("""(?i)\b(Reservations?\s+Closed)\b"""),
@@ -1096,10 +1326,15 @@ object WishlistLinkImporter {
       Regex("""(?i)\b(In\s+Stock)\b"""),
       Regex("""(?i)\b(Backordered?)\b"""),
       Regex("""(?i)\b(Sold\s+Out)\b"""),
+      Regex("""(?i)\b(Temporalmente\s+agotado)\b"""),
+      Regex("""(?i)\b(No\s+disponible\s+por\s+el\s+momento)\b"""),
       Regex("""(?i)\b(Agotado)\b""")
     )
+    if (allowSimplePreorder) {
+      statusPatterns.add(Regex("""(?i)\b(Pre[\s-]*order|Pre[\s-]*venta|Disponible)\b"""))
+    }
     for (pattern in statusPatterns) {
-      val match = pattern.find(text)
+      val match = pattern.find(cleanForStatus)
       if (match != null) {
         return match.groupValues[1].trim()
       }
@@ -1114,19 +1349,20 @@ object WishlistLinkImporter {
     rule: StoreRule
   ): ParsedHtmlProduct {
     val block = inspectAndCleanProductBlock(doc, rule)
-    val h1Title = doc.selectFirst("h1")?.text()?.trim().orEmpty()
+    val containerTitle = block.container.selectFirst("h1.product-short-desc-title, h1")?.text()?.trim().orEmpty()
+    val h1Title = doc.selectFirst("h1.product-short-desc-title, h1")?.text()?.trim().orEmpty()
     val ogTitle = metaContent(doc, "property", "og:title").orEmpty()
     val docTitle = doc.title().trim()
-    val title = listOf(h1Title, ogTitle, docTitle).firstOrNull { it.isNotBlank() }.orEmpty()
+    val title = listOf(containerTitle, h1Title, ogTitle, docTitle).firstOrNull { it.isNotBlank() }.orEmpty()
 
     val metaPriceRaw = metaContent(doc, "property", "product:price:amount")
       ?: metaContent(doc, "property", "og:price:amount")
-      ?: doc.selectFirst("[itemprop=price]")?.let { el ->
+      ?: block.container.selectFirst("[itemprop=price], .our_price_display")?.let { el ->
         el.attr("content").takeIf { it.isNotBlank() } ?: el.text()
       }
     val metaCurrencyRaw = metaContent(doc, "property", "product:price:currency")
       ?: metaContent(doc, "property", "og:price:currency")
-      ?: doc.selectFirst("[itemprop=priceCurrency]")?.let { el ->
+      ?: block.container.selectFirst("[itemprop=priceCurrency]")?.let { el ->
         el.attr("content").takeIf { it.isNotBlank() } ?: el.text()
       }
 
@@ -1144,8 +1380,8 @@ object WishlistLinkImporter {
     val ogImage = resolveImageUrl(
       metaContent(doc, "property", "og:image")
         ?: metaContent(doc, "property", "og:image:secure_url")
-        ?: doc.selectFirst("#bigpic")?.attr("src")
-        ?: doc.selectFirst("img[itemprop=image]")?.attr("src"),
+        ?: block.container.selectFirst("#bigpic")?.attr("src")
+        ?: block.container.selectFirst("img[itemprop=image]")?.attr("src"),
       pageUrl
     )
 
@@ -1200,6 +1436,8 @@ object WishlistLinkImporter {
 
   private fun extractNinNinReleaseDate(doc: Document, cleanedBlockText: String): ParsedReleaseDate? {
     val priorityContainers = listOf(
+      ".preorder_date_box .status-box-date",
+      ".preorder_date_box",
       "#availability",
       ".availability",
       "#availability_value",
@@ -1221,7 +1459,10 @@ object WishlistLinkImporter {
     val cleanedNoTrap = stripTrapDatePhrases(cleanedBlockText)
     if (cleanedNoTrap.isNotBlank()) candidateTexts.add(cleanedNoTrap)
 
-    // Prioridad 1 en Nin-Nin: etiqueta PRE-ORDER arriba/junto al título (ej. 2027/03/31)
+    // Prioridad 1 en Nin-Nin: fecha directa en .preorder_date_box .status-box-date o etiqueta PRE-ORDER
+    doc.selectFirst(".preorder_date_box .status-box-date")?.text()?.trim()?.let { statusDate ->
+      parseReleaseDate(statusDate)?.let { return it }
+    }
     val preOrderRegex = Regex(
       """PRE[\s-]*ORDER\s*[:\-]?\s*([0-9]{4}\s*[/\-]\s*[0-9]{1,2}(?:\s*[/\-]\s*[0-9]{1,2})?)""",
       RegexOption.IGNORE_CASE
@@ -1250,6 +1491,141 @@ object WishlistLinkImporter {
     return extractReleaseDateFromVisibleText(cleanedNoTrap)
   }
 
+  private fun cleanStoreDocumentTitle(rawTitle: String, rule: StoreRule?): String {
+    var result = rawTitle.trim()
+    if (rule?.domain == "hlj.com") {
+      result = result
+        .replace(Regex("""\s*\|\s*HLJ\.com.*$""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\s*[-–|]\s*HobbyLink Japan.*$""", RegexOption.IGNORE_CASE), "")
+        .trim()
+    }
+    return result
+  }
+
+  private fun extractStoreSpecificTitle(doc: Document, container: Element, rule: StoreRule): String? {
+    val selectors = when (rule.domain) {
+      "1999.co.jp" -> listOf("h1.c-product-detail__info-title")
+      "amiami.com" -> listOf("h2.item-detail__section-title")
+      "hlj.com" -> listOf("h1.page-title")
+      "hobby-genki.com" -> listOf("h1.h1")
+      "yoyakunow.com" -> listOf("h1.h1")
+      else -> emptyList()
+    }
+    return selectors.firstNotNullOfOrNull { sel ->
+      container.selectFirst(sel)?.text()?.trim()?.takeIf { it.isNotBlank() }
+    }
+  }
+
+  private fun extractStoreSpecificActivePrice(
+    doc: Document,
+    container: Element,
+    rule: StoreRule
+  ): Pair<Double, String?>? {
+    val defaultExpected = if (rule.forceJpy) "JPY" else rule.defaultCurrencyIfAmbiguous
+    return when (rule.domain) {
+      "1999.co.jp" -> {
+        val el = container.selectFirst(".c-product-detail__info-price-element")
+        val raw = el?.attr("content")?.ifBlank { el.text() } ?: el?.text()
+        raw?.let {
+          extractPriceFromVisibleText(it, expectedCurrency = "JPY")
+            ?: parseLocalizedPrice(it, expectedCurrency = "JPY")?.let { p -> p to "JPY" }
+        }
+      }
+      "amiami.com" -> {
+        val el = container.selectFirst(".item-detail__price_selling-price")
+        val raw = el?.let { stripNonProductPriceNoise(it.attr("content").ifBlank { it.text() }) }
+        raw?.let {
+          extractPriceFromVisibleText(it, expectedCurrency = "JPY")
+            ?: parseLocalizedPrice(it, expectedCurrency = "JPY")?.let { p -> p to "JPY" }
+        }
+      }
+      "hlj.com" -> {
+        val el = container.selectFirst("#buynow_item_price, .product-info p.price, p.price, .price-box [itemprop=price], [itemprop=price]")
+        val raw = el?.let { stripNonProductPriceNoise(it.attr("content").ifBlank { it.text() }) }
+        val currencyMeta = metaContent(doc, "property", "product:price:currency")
+          ?: container.selectFirst("[itemprop=priceCurrency]")?.let { c ->
+            c.attr("content").ifBlank { c.text() }
+          }
+        val currCode = normalizeCurrencyCode(currencyMeta)
+        if (!raw.isNullOrBlank()) {
+          val fromText = extractPriceFromVisibleText(raw, expectedCurrency = currCode ?: defaultExpected)
+          if (fromText != null) {
+            fromText.first to (fromText.second ?: currCode)
+          } else {
+            parseLocalizedPrice(raw, expectedCurrency = currCode ?: defaultExpected)?.let { p -> p to currCode }
+          }
+        } else null
+      }
+      "hobby-genki.com" -> {
+        val metaAmt = metaContent(doc, "property", "product:price:amount")
+        val metaCurr = normalizeCurrencyCode(metaContent(doc, "property", "product:price:currency"))
+        val pMeta = metaAmt?.let { parseLocalizedPrice(it, metaCurr ?: "JPY") }?.takeIf { it > 0.0 }
+        if (pMeta != null) return pMeta to metaCurr
+        val el = container.selectFirst(".current-price [itemprop=price], .current-price, [itemprop=price]")
+        val raw = el?.attr("content")?.ifBlank { el.text() }
+        raw?.let {
+          extractPriceFromVisibleText(it, expectedCurrency = defaultExpected)
+            ?: parseLocalizedPrice(it, expectedCurrency = defaultExpected)?.let { p -> p to null }
+        }
+      }
+      "yoyakunow.com" -> {
+        val el = container.selectFirst(".product-price .current-price, [itemprop=price]")
+        val raw = el?.attr("content")?.ifBlank { el.text() }
+        val metaAmt = metaContent(doc, "property", "product:price:amount")
+        val metaCurr = normalizeCurrencyCode(metaContent(doc, "property", "product:price:currency"))
+        val fromEl = raw?.let {
+          extractPriceFromVisibleText(it, expectedCurrency = metaCurr ?: "JPY")
+            ?: parseLocalizedPrice(it, expectedCurrency = metaCurr ?: "JPY")?.let { p ->
+              p to (metaCurr ?: if (it.contains("¥") || it.contains("￥")) "JPY" else null)
+            }
+        }
+        if (fromEl != null) return fromEl
+        val pMeta = metaAmt?.let { parseLocalizedPrice(it, metaCurr ?: "JPY") }?.takeIf { it > 0.0 }
+        if (pMeta != null) pMeta to metaCurr else null
+      }
+      else -> null
+    }
+  }
+
+  private fun extractStoreSpecificImage(
+    doc: Document,
+    container: Element,
+    pageUrl: String,
+    rule: StoreRule,
+    jsonLdImageUrl: String?
+  ): String? {
+    if (rule.domain == "hlj.com") {
+      val productImg = container.select("img[src], img[data-src]")
+        .mapNotNull { img ->
+          val cand = img.attr("data-src").ifBlank { img.attr("src") }
+          resolveImageUrl(cand, pageUrl)
+        }
+        .firstOrNull { url ->
+          val lower = url.lowercase(Locale.US)
+          (lower.contains("/productimages/") || lower.contains("/productthumbs/") || lower.contains("/media/catalog/product/")) &&
+            !lower.contains("logo")
+        }
+      if (productImg != null) return productImg
+      val ogCandidate = resolveImageUrl(
+        metaContent(doc, "property", "og:image")
+          ?: metaContent(doc, "property", "og:image:secure_url"),
+        pageUrl
+      )?.takeUnless { it.contains("logo", ignoreCase = true) }
+      return ogCandidate ?: jsonLdImageUrl?.takeUnless { it.contains("logo", ignoreCase = true) }
+    }
+
+    return jsonLdImageUrl
+      ?: resolveImageUrl(
+        metaContent(doc, "property", "og:image")
+          ?: metaContent(doc, "property", "og:image:secure_url")
+          ?: metaContent(doc, "name", "twitter:image")
+          ?: container.selectFirst("#bigpic")?.attr("src")
+          ?: container.selectFirst("img[itemprop=image]")?.attr("src")
+          ?: doc.selectFirst("link[rel=image_src]")?.attr("href"),
+        pageUrl
+      )
+  }
+
   private fun parseJapaneseStoreProduct(
     doc: Document,
     pageUrl: String,
@@ -1259,40 +1635,45 @@ object WishlistLinkImporter {
     val jsonLd = extractFromJsonLd(doc, pageUrl)
     val block = inspectAndCleanProductBlock(doc, rule)
 
+    val containerTitle = extractStoreSpecificTitle(doc, block.container, rule)
     val metaTitle = metaContent(doc, "property", "og:title")
       ?: metaContent(doc, "name", "twitter:title")
     val h1Title = doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
-    val htmlTitle = doc.title().trim().takeIf { it.isNotBlank() }
+    val htmlTitle = cleanStoreDocumentTitle(doc.title(), rule).takeIf { it.isNotBlank() }
 
-    val title = jsonLd.title.takeIf { it.isNotBlank() }
+    val title = containerTitle
+      ?: jsonLd.title.takeIf { it.isNotBlank() }
       ?: h1Title
       ?: metaTitle?.takeIf { it.isNotBlank() }
       ?: htmlTitle
       ?: ""
 
+    val domActivePrice = extractStoreSpecificActivePrice(doc, block.container, rule)
     val metaPriceRaw = metaContent(doc, "property", "product:price:amount")
       ?: metaContent(doc, "property", "og:price:amount")
-      ?: doc.selectFirst("[itemprop=price]")?.let { el ->
+      ?: block.container.selectFirst("[itemprop=price]")?.let { el ->
         el.attr("content").takeIf { it.isNotBlank() } ?: el.text()
       }
     val metaCurrencyRaw = metaContent(doc, "property", "product:price:currency")
       ?: metaContent(doc, "property", "og:price:currency")
-      ?: doc.selectFirst("[itemprop=priceCurrency]")?.let { el ->
+      ?: block.container.selectFirst("[itemprop=priceCurrency]")?.let { el ->
         el.attr("content").takeIf { it.isNotBlank() } ?: el.text()
       }
 
-    var currency = jsonLd.currency.takeIf { it.isNotBlank() }
+    var currency = domActivePrice?.second?.takeIf { it.isNotBlank() }
+      ?: jsonLd.currency.takeIf { it.isNotBlank() }
       ?: normalizeCurrencyCode(metaCurrencyRaw).orEmpty()
 
-    var price = jsonLd.price ?: metaPriceRaw?.let {
-      parseLocalizedPrice(it, expectedCurrency = currency.ifBlank { if (rule.forceJpy) "JPY" else null })
-    }?.takeIf { it > 0.0 }
+    var price = domActivePrice?.first?.takeIf { it > 0.0 }
+      ?: jsonLd.price
+      ?: metaPriceRaw?.let {
+        parseLocalizedPrice(it, expectedCurrency = currency.ifBlank { if (rule.forceJpy) "JPY" else null })
+      }?.takeIf { it > 0.0 }
 
     var reviewPrice = false
     var reviewCurrency = false
 
     val hasConversionTable = block.rawTextBeforeNoiseRemoval.contains("Tasa de conversión estimada", ignoreCase = true)
-    // En Yoyaku Now u otras tiendas con tabla o precio visible, validar también el bloque limpio si no hubo JSON-LD/meta fiable
     if ((price == null || currency.isBlank() || (hasConversionTable && currency.isBlank())) &&
       block.cleanedText.isNotBlank()
     ) {
@@ -1310,18 +1691,9 @@ object WishlistLinkImporter {
       }
     }
 
-    val image = jsonLd.imageUrl
-      ?: resolveImageUrl(
-        metaContent(doc, "property", "og:image")
-          ?: metaContent(doc, "property", "og:image:secure_url")
-          ?: metaContent(doc, "name", "twitter:image")
-          ?: doc.selectFirst("#bigpic")?.attr("src")
-          ?: doc.selectFirst("img[itemprop=image]")?.attr("src")
-          ?: doc.selectFirst("link[rel=image_src]")?.attr("href"),
-        pageUrl
-      )
+    val image = extractStoreSpecificImage(doc, block.container, pageUrl, rule, jsonLd.imageUrl)
 
-    val storeDate = extractStoreSpecificReleaseDate(doc, block.cleanedText, rule)
+    val storeDate = extractStoreSpecificReleaseDate(block.container, block.cleanedText, rule)
     var releaseDate = ""
     var releaseEstimated = false
     var releaseLabel: String? = null
@@ -1383,8 +1755,239 @@ object WishlistLinkImporter {
     )
   }
 
-  private fun extractStoreSpecificReleaseDate(
+  private fun parseAmazonMxProduct(
     doc: Document,
+    pageUrl: String,
+    resolvedStore: String,
+    rule: StoreRule
+  ): ParsedHtmlProduct {
+    val jsonLd = extractFromJsonLd(doc, pageUrl)
+    val block = inspectAndCleanProductBlock(doc, rule)
+    val c = block.container
+
+    val title = c.selectFirst("#productTitle, h1#title, h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+      ?: jsonLd.title.takeIf { it.isNotBlank() }
+      ?: metaContent(doc, "property", "og:title")?.takeIf { it.isNotBlank() }
+      ?: doc.title().replace(Regex("""\s*[:|]\s*Amazon\.com\.mx.*$""", RegexOption.IGNORE_CASE), "").trim()
+
+    val priceSelectors = listOf(
+      "#corePrice_feature_div .a-price:not([data-a-strike=true]) .a-offscreen",
+      "#corePriceDisplay_desktop_feature_div .a-price:not([data-a-strike=true]) .a-offscreen",
+      ".apexPriceToPay .a-offscreen",
+      "#priceblock_ourprice",
+      "#priceblock_dealprice",
+      "#tp_price_block_total_price_ww .a-offscreen"
+    )
+    var rawPriceText = priceSelectors.firstNotNullOfOrNull { sel ->
+      c.selectFirst(sel)?.text()?.trim()?.takeIf { it.isNotBlank() }
+    }
+    if (rawPriceText == null) {
+      val whole = c.selectFirst("#corePrice_feature_div .a-price-whole, #corePriceDisplay_desktop_feature_div .a-price-whole")
+        ?.text()?.replace(Regex("""[^\d]"""), "")
+      val frac = c.selectFirst("#corePrice_feature_div .a-price-fraction, #corePriceDisplay_desktop_feature_div .a-price-fraction")
+        ?.text()?.replace(Regex("""[^\d]"""), "")
+      if (!whole.isNullOrBlank()) {
+        rawPriceText = if (!frac.isNullOrBlank()) "$$whole.$frac" else "$$whole"
+      }
+    }
+
+    var currency = jsonLd.currency.takeIf { it.isNotBlank() }.orEmpty()
+    var price = rawPriceText?.let {
+      val parsedVis = extractPriceFromVisibleText(it, expectedCurrency = "MXN")
+      if (parsedVis != null) {
+        if (currency.isBlank()) currency = parsedVis.second ?: "MXN"
+        parsedVis.first
+      } else {
+        parseLocalizedPrice(it, expectedCurrency = "MXN")?.also {
+          if (currency.isBlank()) currency = "MXN"
+        }
+      }
+    } ?: jsonLd.price
+
+    var reviewPrice = false
+    if (price == null) {
+      val fb = extractPriceFromVisibleText(block.cleanedText, expectedCurrency = "MXN")
+      if (fb != null) {
+        price = fb.first
+        if (currency.isBlank()) currency = fb.second ?: "MXN"
+        reviewPrice = true
+      }
+    }
+    if (price != null && currency.isBlank()) {
+      currency = "MXN"
+    }
+
+    val image = resolveImageUrl(
+      c.selectFirst("#landingImage")?.let { img ->
+        img.attr("data-old-hires").ifBlank { img.attr("src") }
+      } ?: c.selectFirst("#imgBlkFront")?.attr("src")
+        ?: jsonLd.imageUrl
+        ?: metaContent(doc, "property", "og:image"),
+      pageUrl
+    )
+
+    val preorderText = listOfNotNull(
+      c.selectFirst("#preorder-availability-message")?.text(),
+      c.selectFirst("#availability")?.text(),
+      c.selectFirst("#detailBullets_feature_div, #productDetails_detailBullets_sections1")?.text()
+    ).joinToString("\n")
+    val cleanedPreorderText = stripTrapDatePhrases(preorderText)
+    val explicitReleaseMatch = Regex(
+      """(?i)(?:fecha\s+de\s+lanzamiento|saldr[aá]\s+a\s+la\s+venta\s+el|disponible\s+el|release\s*date)\s*[:\-]?\s*([^\n\r|•;.]{4,45})"""
+    ).find(cleanedPreorderText)
+    val parsedRelease = explicitReleaseMatch?.let { parseReleaseDate(it.groupValues[1].trim(), preferMonthDayOrder = false) }
+      ?: jsonLd.releaseDate.takeIf { it.isNotBlank() }?.let {
+        ParsedReleaseDate(it, jsonLd.releaseDateEstimated, jsonLd.releaseOriginalLabel ?: it)
+      }
+
+    var notes = buildEstimateNote(parsedRelease?.isEstimated ?: false, parsedRelease?.originalLabel)
+    block.struckPriceNote?.let { notes = appendNote(notes, it) }
+
+    return ParsedHtmlProduct(
+      title = title,
+      price = price,
+      currency = currency,
+      store = resolvedStore,
+      releaseDate = parsedRelease?.isoDate.orEmpty(),
+      releaseDateEstimated = parsedRelease?.isEstimated ?: false,
+      releaseOriginalLabel = parsedRelease?.originalLabel,
+      storeStatus = block.storeStatus,
+      isJpyLockedStore = false,
+      imageUrl = image,
+      notes = notes,
+      reviewTitle = title.isBlank(),
+      reviewPrice = reviewPrice || price == null,
+      reviewCurrency = price != null && currency.isBlank(),
+      reviewDate = parsedRelease?.requiresReview ?: false
+    )
+  }
+
+  private fun parseAliExpressProduct(
+    doc: Document,
+    pageUrl: String,
+    resolvedStore: String,
+    rule: StoreRule
+  ): ParsedHtmlProduct {
+    val block = inspectAndCleanProductBlock(doc, rule)
+    val c = block.container
+    val lowerUrl = pageUrl.lowercase(Locale.US)
+    val bodyLower = doc.body()?.text().orEmpty().lowercase(Locale.US)
+
+    val titleCandidate = c.selectFirst("h1[data-pl=product-title], h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+      ?: metaContent(doc, "property", "og:title")?.takeIf { it.isNotBlank() }
+      ?: ""
+
+    val isLoginOrBlocked = lowerUrl.contains("login.aliexpress") ||
+      doc.selectFirst("form[name=login], #login-form, #x5secdata") != null ||
+      (titleCandidate.isBlank() && (
+        bodyLower.contains("sign in to") ||
+          bodyLower.contains("iniciar sesión") ||
+          bodyLower.contains("slide to verify") ||
+          bodyLower.contains("desliza para verificar")
+        ))
+
+    if (isLoginOrBlocked) {
+      return ParsedHtmlProduct(
+        title = "",
+        price = null,
+        currency = "MXN",
+        store = resolvedStore,
+        releaseDate = "",
+        releaseDateEstimated = false,
+        releaseOriginalLabel = null,
+        storeStatus = null,
+        isJpyLockedStore = false,
+        imageUrl = null,
+        notes = "La tienda solicitó iniciar sesión o bloqueó la lectura. Usa 'Abrir tienda' o captura los datos manualmente.",
+        reviewTitle = true,
+        reviewPrice = true,
+        reviewCurrency = false,
+        reviewDate = false
+      )
+    }
+
+    val currentPriceNodes = c.select(
+      "[class*=price-default--current--], [class*=price--currentPriceText--], [class*=product-price-value]"
+    )
+    val extractedPrices = mutableListOf<Pair<Double, String?>>()
+    var hasRangeSyntax = false
+    currentPriceNodes.forEach { el ->
+      val txt = el.text().trim()
+      if (txt.isNotBlank()) {
+        if (Regex("""\d[\d.,]*\s*[\-–~]\s*(?:MX\$|US\$|\$|€|¥)?\s*\d[\d.,]*""").containsMatchIn(txt)) {
+          hasRangeSyntax = true
+        }
+        val parsedVis = extractPriceFromVisibleText(txt, expectedCurrency = "MXN")
+        if (parsedVis != null && parsedVis.first > 0.0) {
+          extractedPrices.add(parsedVis)
+        } else {
+          parseLocalizedPrice(txt, expectedCurrency = "MXN")?.takeIf { it > 0.0 }?.let { p ->
+            extractedPrices.add(p to if (txt.contains("US$", true)) "USD" else "MXN")
+          }
+        }
+      }
+    }
+
+    var price: Double? = extractedPrices.firstOrNull()?.first
+    var currency = extractedPrices.firstOrNull()?.second.orEmpty()
+    val distinctActive = extractedPrices.map { it.first.toCents() }.toSet().size > 1
+    var reviewPrice = hasRangeSyntax || distinctActive || block.hasVariantMultiPrice
+
+    if (price == null) {
+      val metaAmt = metaContent(doc, "property", "product:price:amount")
+      val metaCurr = normalizeCurrencyCode(metaContent(doc, "property", "product:price:currency"))
+      if (metaAmt != null) {
+        price = parseLocalizedPrice(metaAmt, metaCurr ?: "MXN")
+        if (currency.isBlank()) currency = metaCurr ?: ""
+      }
+    }
+    if (price == null) {
+      val jsonLd = extractFromJsonLd(doc, pageUrl)
+      if (jsonLd.price != null) {
+        price = jsonLd.price
+        if (currency.isBlank()) currency = jsonLd.currency
+      }
+    }
+    if (price != null && currency.isBlank()) {
+      currency = "MXN"
+    }
+    if (currency.isBlank()) {
+      currency = "MXN"
+    }
+
+    val image = resolveImageUrl(
+      metaContent(doc, "property", "og:image")
+        ?: c.selectFirst("img[class*=magnifier--image--], .pdp-info-left img, img")?.attr("src"),
+      pageUrl
+    )
+
+    var notes = ""
+    block.struckPriceNote?.let { notes = appendNote(notes, it) }
+    if (reviewPrice) {
+      notes = appendNote(notes, "Múltiples precios por variante detectados: elige la variante en 'Abrir tienda' o verifica el precio.")
+    }
+
+    return ParsedHtmlProduct(
+      title = titleCandidate,
+      price = price,
+      currency = currency,
+      store = resolvedStore,
+      releaseDate = "",
+      releaseDateEstimated = false,
+      releaseOriginalLabel = null,
+      storeStatus = block.storeStatus,
+      isJpyLockedStore = false,
+      imageUrl = image,
+      notes = notes,
+      reviewTitle = titleCandidate.isBlank(),
+      reviewPrice = reviewPrice || price == null,
+      reviewCurrency = false,
+      reviewDate = false
+    )
+  }
+
+  private fun extractStoreSpecificReleaseDate(
+    container: Element,
     cleanedText: String,
     rule: StoreRule
   ): ParsedReleaseDate? {
@@ -1392,23 +1995,25 @@ object WishlistLinkImporter {
 
     return when (rule.domain) {
       "hobby-genki.com" -> {
+        container.select(".product-availability-date, [itemprop=availabilityStarts], .availability-date, #availability_date_value")
+          .forEach { el ->
+            parseReleaseDate(stripTrapDatePhrases(el.text()), preferMonthDayOrder = true)?.let { return it }
+          }
         val availRegex = Regex(
           """(?i)Availability\s*date\s*[:\-]?\s*([^\n\r|•;]{4,40})"""
         )
         availRegex.find(noTrap)?.let { m ->
           parseReleaseDate(m.groupValues[1].trim(), preferMonthDayOrder = true)?.let { return it }
         }
-        doc.select("[itemprop=availabilityStarts], .availability-date, #availability_date_value")
-          .forEach { el ->
-            parseReleaseDate(stripTrapDatePhrases(el.text()), preferMonthDayOrder = true)?.let { return it }
-          }
         extractReleaseDateFromVisibleText(noTrap, preferMonthDayOrder = true)
       }
 
       "1999.co.jp" -> {
-        // Primero detectar "After Month(Dec. 7, 2026 Pre-order start.)" directamente antes de limpiar
+        container.selectFirst("#masterBody_salesDate")?.text()?.trim()?.let { rawSales ->
+          parseReleaseDate(rawSales, preferMonthDayOrder = false)?.let { return it }
+        }
         val releaseBlockRegex = Regex(
-          """(?i)Release\s*Date\s*[:\-]?\s*([^\n\r|•;]{4,75})"""
+          """(?i)(?:Release|Sales)\s*Date\s*[:\-]?\s*([^\n\r|•;]{4,75})"""
         )
         releaseBlockRegex.find(cleanedText)?.let { m ->
           parseReleaseDate(m.groupValues[1].trim(), preferMonthDayOrder = false)?.let { return it }
@@ -1420,6 +2025,14 @@ object WishlistLinkImporter {
       }
 
       "amiami.com" -> {
+        container.selectFirst(".item-detail__delivery")?.text()?.trim()?.let { deliveryTxt ->
+          val cleanedDeliv = stripTrapDatePhrases(deliveryTxt)
+          val relMatch = Regex("""(?i)Release\s*Date\s*[:\-]?\s*([^\n\r|•;)]{3,40})""").find(cleanedDeliv)
+          if (relMatch != null) {
+            parseReleaseDate(relMatch.groupValues[1].trim(), preferMonthDayOrder = false)?.let { return it }
+          }
+          parseReleaseDate(cleanedDeliv, preferMonthDayOrder = false)?.let { return it }
+        }
         val releaseRegex = Regex(
           """(?i)Release\s*Date\s*[:\-]?\s*([^\n\r|•;)]{3,40})"""
         )
@@ -1430,16 +2043,23 @@ object WishlistLinkImporter {
       }
 
       "hlj.com" -> {
+        val detailsScope = container.select(".product-details, .details")
+          .joinToString("\n") { it.text() }
+          .ifBlank { noTrap }
+          .let { stripTrapDatePhrases(it) }
         val hljSpecificRegex = Regex(
           """(?i)(?:Release\s*Date|expected\s+to\s+release\s+in)\s*[:\-]?\s*([^\n\r|•;]{4,45})"""
         )
-        hljSpecificRegex.find(noTrap)?.let { m ->
+        hljSpecificRegex.find(detailsScope)?.let { m ->
           parseReleaseDate(m.groupValues[1].trim(), preferMonthDayOrder = false)?.let { return it }
         }
-        extractReleaseDateFromVisibleText(noTrap, preferMonthDayOrder = false)
+        extractReleaseDateFromVisibleText(detailsScope, preferMonthDayOrder = false)
       }
 
       "yoyakunow.com" -> {
+        container.select(".font-es-preorden").forEach { el ->
+          parseReleaseDate(stripTrapDatePhrases(el.text()), preferMonthDayOrder = false)?.let { return it }
+        }
         val yoyakuDateRegex = Regex(
           """(?i)Fecha\s+de\s+lanzamiento\s*[:\-]?\s*([^\n\r|•;]{4,45})"""
         )
@@ -1959,8 +2579,8 @@ object WishlistLinkImporter {
         }
       }
 
-    // 5. Early / Mid / Late Month Year (ej. Late May 2027)
-    Regex("""(?i)\b(early|mid|late)\s+([a-záéíóúñ]{3,10})\.?[\s\-]+((?:19|20)\d{2})\b""")
+    // 5. Early / Mid / Late Month Year (ej. Late May 2027, Late Jul, 2027)
+    Regex("""(?i)\b(early|mid|late)\s+([a-záéíóúñ]{3,10})\.?,?[\s\-]+((?:19|20)\d{2})\b""")
       .find(text)?.let { m ->
         val modifier = m.groupValues[1].lowercase(Locale.US)
         val month = MONTH_MAP[m.groupValues[2].lowercase(Locale.US)]
@@ -2016,13 +2636,32 @@ object WishlistLinkImporter {
         if (iso != null) return ParsedReleaseDate(iso, isEstimated = true, originalLabel = m.value.trim())
       }
 
-    // 10. Month name + Year (EN/ES): May-2027, Sept. 2027, dic 2027, agosto de 2027
-    Regex("""(?i)\b([a-záéíóúñ]{3,10})\.?(?:\s+de)?[\s\-]+((?:19|20)\d{2})\b""")
+    // 10. Month name + Year (EN/ES): May-2027, Sept. 2027, dic 2027, agosto de 2027, Jul, 2027
+    Regex("""(?i)\b([a-záéíóúñ]{3,10})\.?,?(?:\s+de)?[\s\-]+((?:19|20)\d{2})\b""")
       .find(text)?.let { m ->
         val month = MONTH_MAP[m.groupValues[1].lowercase(Locale.US)]
         if (month != null) {
           val iso = buildValidIso(m.groupValues[2].toInt(), month, 1)
           if (iso != null) return ParsedReleaseDate(iso, isEstimated = true, originalLabel = m.value.trim())
+        }
+      }
+
+    // 11. Month + "Release" sin año (ej. HLJ "June Release"): proponer próxima ocurrencia del mes con revisión
+    Regex("""(?i)\b([a-záéíóúñ]{3,10})\.?\s+Release\b""")
+      .find(text)?.let { m ->
+        val month = MONTH_MAP[m.groupValues[1].lowercase(Locale.US)]
+        if (month != null) {
+          val today = LocalDate.now()
+          val year = if (month < today.monthValue) today.year + 1 else today.year
+          val iso = buildValidIso(year, month, 1)
+          if (iso != null) {
+            return ParsedReleaseDate(
+              isoDate = iso,
+              isEstimated = true,
+              originalLabel = m.value.trim(),
+              requiresReview = true
+            )
+          }
         }
       }
 

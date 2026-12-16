@@ -9,6 +9,9 @@ import java.util.concurrent.ConcurrentHashMap
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.nodes.Document
 
 /**
@@ -126,10 +129,264 @@ class InMemoryBatchCookieJar : CookieJar {
   }
 }
 
+interface DomainCurrencyCookieStorage {
+  fun readRawDomainJson(domainKey: String): String?
+  fun writeRawDomainJson(domainKey: String, json: String)
+  fun clearDomain(domainKey: String)
+}
+
+class InMemoryDomainCurrencyCookieStorage : DomainCurrencyCookieStorage {
+  private val map = ConcurrentHashMap<String, String>()
+  override fun readRawDomainJson(domainKey: String): String? = map[domainKey]
+  override fun writeRawDomainJson(domainKey: String, json: String) {
+    map[domainKey] = json
+  }
+  override fun clearDomain(domainKey: String) {
+    map.remove(domainKey)
+  }
+}
+
+class SharedPrefsDomainCurrencyCookieStorage(context: Context) : DomainCurrencyCookieStorage {
+  private val prefs = context.applicationContext
+    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  override fun readRawDomainJson(domainKey: String): String? = prefs.getString(domainKey, null)
+
+  override fun writeRawDomainJson(domainKey: String, json: String) {
+    prefs.edit().putString(domainKey, json).apply()
+  }
+
+  override fun clearDomain(domainKey: String) {
+    prefs.edit().remove(domainKey).apply()
+  }
+
+  companion object {
+    const val PREFS_NAME = "flujocontrol_store_currency_cookies"
+  }
+}
+
+/**
+ * Jarra persistente por dominio ÚNICAMENTE para cookies estrictamente de moneda/preferencia de tienda.
+ * Rechaza tokens de sesión, credenciales, auth, tracking y jamás se exporta en respaldos ni se muestra en UI.
+ */
+class PersistentDomainCurrencyCookieJar(
+  private val storage: DomainCurrencyCookieStorage
+) : CookieJar {
+
+  override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+    if (cookies.isEmpty()) return
+    val domainKey = StoreWebViewPolicy.extractRegistrableDomain(url.host)
+    if (domainKey.isBlank()) return
+
+    val safeIncoming = cookies.filter { StoreParserRules.isAllowedCurrencyCookie(it.name, it.value) }
+    if (safeIncoming.isEmpty()) return
+
+    val now = System.currentTimeMillis()
+    val defaultTtl = now + DEFAULT_PERSIST_TTL_MS
+    synchronized(this) {
+      val currentList = readCookiesForDomain(domainKey, now).toMutableList()
+      safeIncoming.forEach { incoming ->
+        currentList.removeAll {
+          it.name.equals(incoming.name, ignoreCase = true) &&
+            it.domain.equals(incoming.domain, ignoreCase = true) &&
+            it.path == incoming.path
+        }
+        val effectiveExpiry = if (incoming.persistent) incoming.expiresAt else defaultTtl
+        if (effectiveExpiry > now) {
+          val normalizedCookie = Cookie.Builder()
+            .name(incoming.name)
+            .value(incoming.value)
+            .domain(incoming.domain)
+            .path(incoming.path)
+            .expiresAt(effectiveExpiry)
+            .apply {
+              if (incoming.secure) secure()
+              if (incoming.hostOnly) hostOnlyDomain(incoming.domain)
+            }
+            .build()
+          currentList.add(normalizedCookie)
+        }
+      }
+      writeCookiesForDomain(domainKey, currentList)
+    }
+  }
+
+  override fun loadForRequest(url: HttpUrl): List<Cookie> {
+    val domainKey = StoreWebViewPolicy.extractRegistrableDomain(url.host)
+    if (domainKey.isBlank()) return emptyList()
+    val now = System.currentTimeMillis()
+    synchronized(this) {
+      val active = readCookiesForDomain(domainKey, now)
+      return active.filter { cookie ->
+        StoreParserRules.isAllowedCurrencyCookie(cookie.name, cookie.value) && cookie.matches(url)
+      }
+    }
+  }
+
+  fun saveCurrencyCookiesFromWebViewHeader(pageUrl: String, cookieHeader: String?): Int {
+    if (cookieHeader.isNullOrBlank()) return 0
+    val httpUrl = pageUrl.trim().toHttpUrlOrNull() ?: return 0
+    if (httpUrl.scheme != "https") return 0
+    val hostDomain = StoreWebViewPolicy.extractRegistrableDomain(httpUrl.host)
+    if (hostDomain.isBlank()) return 0
+
+    val parsedSafeCookies = cookieHeader.split(';')
+      .mapNotNull { rawPair ->
+        val trimmed = rawPair.trim()
+        val eqIdx = trimmed.indexOf('=')
+        if (eqIdx <= 0) return@mapNotNull null
+        val name = trimmed.substring(0, eqIdx).trim()
+        val value = trimmed.substring(eqIdx + 1).trim()
+        if (!StoreParserRules.isAllowedCurrencyCookie(name, value)) return@mapNotNull null
+        Cookie.Builder()
+          .name(name)
+          .value(value)
+          .domain(httpUrl.host)
+          .path("/")
+          .expiresAt(System.currentTimeMillis() + DEFAULT_PERSIST_TTL_MS)
+          .secure()
+          .build()
+      }
+
+    if (parsedSafeCookies.isNotEmpty()) {
+      saveFromResponse(httpUrl, parsedSafeCookies)
+    }
+    return parsedSafeCookies.size
+  }
+
+  fun snapshotCurrencyCookiesForUrl(rawUrl: String): List<Cookie> {
+    val httpUrl = rawUrl.trim().toHttpUrlOrNull() ?: return emptyList()
+    return loadForRequest(httpUrl)
+  }
+
+  private fun readCookiesForDomain(domainKey: String, now: Long): List<Cookie> {
+    val raw = storage.readRawDomainJson(domainKey) ?: return emptyList()
+    val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+    val list = mutableListOf<Cookie>()
+    var needsPrune = false
+    for (i in 0 until arr.length()) {
+      val obj = arr.optJSONObject(i) ?: continue
+      val name = obj.optString("name", "")
+      val value = obj.optString("value", "")
+      val domain = obj.optString("domain", "")
+      val path = obj.optString("path", "/").ifBlank { "/" }
+      val expiresAt = obj.optLong("expiresAt", 0L)
+      val hostOnly = obj.optBoolean("hostOnly", false)
+      val secure = obj.optBoolean("secure", true)
+      if (!StoreParserRules.isAllowedCurrencyCookie(name, value) ||
+        domain.isBlank() ||
+        expiresAt <= now
+      ) {
+        needsPrune = true
+        continue
+      }
+      val built = runCatching {
+        Cookie.Builder()
+          .name(name)
+          .value(value)
+          .path(path)
+          .expiresAt(expiresAt)
+          .apply {
+            if (hostOnly) hostOnlyDomain(domain) else domain(domain)
+            if (secure) secure()
+          }
+          .build()
+      }.getOrNull()
+      if (built != null) list.add(built)
+    }
+    if (needsPrune) {
+      writeCookiesForDomain(domainKey, list)
+    }
+    return list
+  }
+
+  private fun writeCookiesForDomain(domainKey: String, cookies: List<Cookie>) {
+    if (cookies.isEmpty()) {
+      storage.clearDomain(domainKey)
+      return
+    }
+    val arr = JSONArray()
+    cookies.forEach { cookie ->
+      if (StoreParserRules.isAllowedCurrencyCookie(cookie.name, cookie.value)) {
+        arr.put(
+          JSONObject()
+            .put("name", cookie.name)
+            .put("value", cookie.value)
+            .put("domain", cookie.domain)
+            .put("path", cookie.path)
+            .put("expiresAt", cookie.expiresAt)
+            .put("hostOnly", cookie.hostOnly)
+            .put("secure", cookie.secure)
+        )
+      }
+    }
+    if (arr.length() == 0) {
+      storage.clearDomain(domainKey)
+    } else {
+      storage.writeRawDomainJson(domainKey, arr.toString())
+    }
+  }
+
+  companion object {
+    private const val DEFAULT_PERSIST_TTL_MS = 30L * 24L * 60L * 60L * 1000L
+  }
+}
+
+object StoreWebViewPolicy {
+  private val MULTI_LABEL_PUBLIC_SUFFIXES = setOf(
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "com.mx", "org.mx", "gob.mx", "edu.mx", "net.mx",
+    "co.uk", "org.uk", "me.uk",
+    "com.br", "com.ar", "com.au", "co.kr", "com.tw", "com.hk"
+  )
+
+  fun normalizeInitialWebViewUrl(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+    val upgraded = when {
+      trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+      trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substringAfter("://")
+      else -> return null
+    }
+    return upgraded.takeIf { WishlistLinkImporter.isSafeRemoteUrlSyntax(it) }
+  }
+
+  fun extractRegistrableDomain(rawHost: String?): String {
+    val host = rawHost?.trim()?.lowercase(Locale.US)?.trimEnd('.').orEmpty()
+    if (host.isBlank() || host.contains(':')) return ""
+    val labels = host.split('.').filter { it.isNotBlank() }
+    if (labels.size < 2) return host
+    val lastTwo = "${labels[labels.size - 2]}.${labels.last()}"
+    return if (labels.size >= 3 && lastTwo in MULTI_LABEL_PUBLIC_SUFFIXES) {
+      "${labels[labels.size - 3]}.$lastTwo"
+    } else {
+      lastTwo
+    }
+  }
+
+  fun isSameRegistrableDomainHttps(candidateUrl: String, rootUrl: String): Boolean {
+    if (!WishlistLinkImporter.isSafeRemoteUrlSyntax(candidateUrl)) return false
+    if (!WishlistLinkImporter.isSafeRemoteUrlSyntax(rootUrl)) return false
+    val candidateUri = runCatching { URI(candidateUrl.trim()) }.getOrNull() ?: return false
+    val rootUri = runCatching { URI(rootUrl.trim()) }.getOrNull() ?: return false
+    if (!candidateUri.scheme.equals("https", ignoreCase = true)) return false
+    val candidateHost = candidateUri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return false
+    val rootHost = rootUri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return false
+
+    val candidateBase = extractRegistrableDomain(candidateHost)
+    val rootBase = extractRegistrableDomain(rootHost)
+    if (candidateBase.isBlank() || rootBase.isBlank() || candidateBase != rootBase) return false
+
+    return (candidateHost == candidateBase || candidateHost.endsWith(".$candidateBase")) &&
+      (rootHost == rootBase || rootHost.endsWith(".$rootBase"))
+  }
+}
+
 data class StoreRule(
   val domain: String,
   val displayName: String,
   val forceJpy: Boolean = true,
+  val defaultCurrencyIfAmbiguous: String? = null,
   val allowedQueryParams: Set<String> = emptySet(),
   val preferMonthDayOrder: Boolean = false,
   val isVerifiedFixturePending: Boolean = false,
@@ -145,22 +402,52 @@ object StoreParserRules {
     "curr"
   )
 
+  private val ALLOWED_CURRENCY_COOKIE_EXACT = setOf(
+    "id_currency",
+    "currency",
+    "currency_code",
+    "selected_currency",
+    "preferred_currency",
+    "display_currency",
+    "site_currency",
+    "curr",
+    "hlj_currency",
+    "amiami_currency",
+    "hs_currency",
+    "yoyaku_currency",
+    "intl-currency",
+    "x-currency",
+    "lc-acbmx"
+  )
+
+  private val SAFE_COOKIE_VALUE_REGEX = Regex("^[A-Za-z0-9_.-]{1,32}$")
+
   private val FORBIDDEN_SECRET_PARAM_FRAGMENTS = listOf(
     "sid",
     "phpsessid",
     "jsessionid",
     "aspsessionid",
     "session",
+    "sess",
     "token",
     "auth",
+    "jwt",
     "csrf",
+    "xsrf",
     "cookie",
     "key",
     "signature",
     "secret",
     "pass",
     "email",
-    "user"
+    "user",
+    "account",
+    "login",
+    "cart",
+    "checkout",
+    "order",
+    "prestashop-",
+    "track"
   )
 
   private val SAFE_CURRENCY_PARAM_VALUE_REGEX = Regex("^[A-Za-z0-9_-]{1,12}$")
@@ -218,6 +505,7 @@ object StoreParserRules {
       isVerifiedFixturePending = false,
       productContainerSelectors = listOf(
         "#masterBody",
+        ".c-product-detail",
         ".detail_area",
         ".product-detail",
         "main"
@@ -245,6 +533,7 @@ object StoreParserRules {
       preferMonthDayOrder = false,
       isVerifiedFixturePending = false,
       productContainerSelectors = listOf(
+        ".product-info",
         ".product-detail",
         ".pdp-main",
         "#product-detail",
@@ -264,10 +553,54 @@ object StoreParserRules {
         ".product-detail",
         "main"
       )
+    ),
+    StoreRule(
+      domain = "amazon.com.mx",
+      displayName = "Amazon MX",
+      forceJpy = false,
+      defaultCurrencyIfAmbiguous = "MXN",
+      allowedQueryParams = emptySet(),
+      preferMonthDayOrder = false,
+      isVerifiedFixturePending = false,
+      productContainerSelectors = listOf(
+        "#dp-container",
+        "#ppd",
+        "#centerCol",
+        "#dp",
+        "main"
+      )
+    ),
+    StoreRule(
+      domain = "aliexpress.com",
+      displayName = "AliExpress",
+      forceJpy = false,
+      defaultCurrencyIfAmbiguous = "MXN",
+      allowedQueryParams = emptySet(),
+      preferMonthDayOrder = false,
+      isVerifiedFixturePending = false,
+      productContainerSelectors = listOf(
+        ".pdp-body",
+        ".pdp-info-right",
+        "#root",
+        "main"
+      )
     )
   )
 
   val rulesByDomain: Map<String, StoreRule> = rulesList.associateBy { it.domain }
+
+  fun isAllowedCurrencyCookie(rawName: String?, rawValue: String?): Boolean {
+    val name = rawName?.trim().orEmpty()
+    val value = rawValue?.trim().orEmpty()
+    if (name.isEmpty() || value.isEmpty()) return false
+    if (!SAFE_COOKIE_VALUE_REGEX.matches(value)) return false
+
+    val lower = name.lowercase(Locale.US)
+    if (FORBIDDEN_SECRET_PARAM_FRAGMENTS.any { frag -> lower.contains(frag) }) {
+      return false
+    }
+    return lower in ALLOWED_CURRENCY_COOKIE_EXACT || lower.endsWith("_currency")
+  }
 
   fun normalizeDomainKey(rawHostOrDomain: String): String {
     return rawHostOrDomain.trim().lowercase(Locale.US).removePrefix("www.")

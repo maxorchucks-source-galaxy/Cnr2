@@ -2008,7 +2008,13 @@ fun FlujoControlNativeApp(
               onCancelLinkFetch = { vm.cancelWishlistLinkFetch() },
               onUpdateImportDraft = { draftId, transform -> vm.updateWishlistImportDraft(draftId, transform) },
               onRemoveImportDraft = { vm.removeWishlistImportDraft(it) },
-              onConfirmSaveImportBatch = { vm.confirmSaveWishlistImportBatch() }
+              onConfirmSaveImportBatch = { vm.confirmSaveWishlistImportBatch() },
+              onOpenDraftWebView = { vm.openWishlistDraftWebView(it) },
+              onCloseDraftWebView = { vm.closeWishlistDraftWebView() },
+              onUseWebViewPageHtml = { draftId, pageUrl, html, cookieHeader ->
+                vm.applyWebViewPageToDraft(draftId, pageUrl, html, cookieHeader)
+              },
+              getStoreCurrencyCookiesForUrl = { vm.getStoreCurrencyCookiesForUrl(it) }
             )
           }
 

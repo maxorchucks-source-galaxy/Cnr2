@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
@@ -77,6 +78,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.domain.DuplicateResolution
 import com.example.domain.ImportDraftStatus
 import com.example.domain.ImportedWishlistDraft
+import com.example.domain.StoreWebViewPolicy
 import com.example.domain.WishlistCurrency
 import com.example.domain.WishlistLinkImporter
 import com.example.domain.WishlistStoreAutocomplete
@@ -87,6 +89,7 @@ import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.RoseAccent
 import com.example.viewmodel.WishlistLinkImportUiState
 import java.util.Locale
+import okhttp3.Cookie
 
 @Composable
 fun WishlistThumbnail(
@@ -155,10 +158,18 @@ fun WishlistLinkImportDialog(
   onCancelFetch: () -> Unit,
   onUpdateDraft: (String, (ImportedWishlistDraft) -> ImportedWishlistDraft) -> Unit,
   onRemoveDraft: (String) -> Unit,
-  onConfirmSave: () -> Unit
+  onConfirmSave: () -> Unit,
+  onOpenDraftWebView: (String) -> Unit = {},
+  onCloseDraftWebView: () -> Unit = {},
+  onUseWebViewPageHtml: (draftId: String, pageUrl: String, html: String, cookieHeader: String?) -> Unit = { _, _, _, _ -> },
+  getStoreCurrencyCookiesForUrl: (String) -> List<Cookie> = { emptyList() },
+  webViewTestHtmlProvider: ((ImportedWishlistDraft) -> Triple<String, String, String?>)? = null
 ) {
   val dismissAllowed = !state.isFetching
   val validSaveCount = remember(state.drafts) { state.drafts.count { it.isValidToSave } }
+  val activeWebViewDraft = remember(state.activeWebViewDraftId, state.drafts) {
+    state.activeWebViewDraftId?.let { id -> state.drafts.firstOrNull { it.draftId == id } }
+  }
 
   Dialog(
     onDismissRequest = { if (dismissAllowed) onDismiss() },
@@ -304,10 +315,15 @@ fun WishlistLinkImportDialog(
 
               FlujoDatePickerField(
                 value = state.defaultPreorderDate,
-                label = "Fecha de reserva por defecto (YYYY-MM-DD)",
+                label = "Fecha de pre-orden (tu registro, hoy por defecto)",
                 onDateSelectedIso = { if (!state.isFetching) onPreorderDateChanged(it) },
                 fieldTestTag = "link_import_preorder_date",
                 allowClear = true
+              )
+              Text(
+                text = "Indica cuándo registras tu pre-orden (no es la fecha de apertura de tienda ni la de lanzamiento).",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
               )
 
               state.inputValidationError?.let { errMsg ->
@@ -429,7 +445,8 @@ fun WishlistLinkImportDialog(
                       existingStores = existingStores,
                       onConvertToMxn = onConvertToMxn,
                       onUpdate = { transform -> onUpdateDraft(draft.draftId, transform) },
-                      onRemove = { onRemoveDraft(draft.draftId) }
+                      onRemove = { onRemoveDraft(draft.draftId) },
+                      onOpenStoreWebView = { onOpenDraftWebView(draft.draftId) }
                     )
                   }
                 }
@@ -481,6 +498,22 @@ fun WishlistLinkImportDialog(
       }
     }
   }
+
+  if (activeWebViewDraft != null) {
+    val targetUrl = activeWebViewDraft.finalUrl.ifBlank { activeWebViewDraft.originalUrl }
+    WishlistStoreWebViewDialog(
+      initialUrl = targetUrl,
+      draftTitle = activeWebViewDraft.title.ifBlank { activeWebViewDraft.store },
+      initialCurrencyCookies = remember(targetUrl) { getStoreCurrencyCookiesForUrl(targetUrl) },
+      testHtmlProvider = webViewTestHtmlProvider?.let { provider ->
+        { provider(activeWebViewDraft) }
+      },
+      onDismiss = onCloseDraftWebView,
+      onUsePageHtml = { finalUrl, html, cookieHeader ->
+        onUseWebViewPageHtml(activeWebViewDraft.draftId, finalUrl, html, cookieHeader)
+      }
+    )
+  }
 }
 
 @Composable
@@ -508,7 +541,8 @@ private fun ImportedWishlistDraftCard(
   existingStores: List<String>,
   onConvertToMxn: (Double, String) -> Double,
   onUpdate: ((ImportedWishlistDraft) -> ImportedWishlistDraft) -> Unit,
-  onRemove: () -> Unit
+  onRemove: () -> Unit,
+  onOpenStoreWebView: () -> Unit = {}
 ) {
   var showStoreSuggestions by remember { mutableStateOf(false) }
   val storeSuggestions = remember(draft.store, existingStores) {
@@ -517,6 +551,9 @@ private fun ImportedWishlistDraftCard(
 
   val isFailed = draft.status == ImportDraftStatus.FAILED
   val needsAttention = draft.hasReviewAlert || (!draft.hasSupportedCurrency && !isFailed)
+  val canOpenStoreWebView = remember(draft.finalUrl, draft.originalUrl) {
+    StoreWebViewPolicy.normalizeInitialWebViewUrl(draft.finalUrl.ifBlank { draft.originalUrl }) != null
+  }
   val cardBorderColor = when {
     isFailed -> RoseAccent.copy(alpha = 0.55f)
     needsAttention -> AmberAccent.copy(alpha = 0.65f)
@@ -703,7 +740,51 @@ private fun ImportedWishlistDraftCard(
             modifier = Modifier.padding(10.dp)
           )
         }
+        if (canOpenStoreWebView) {
+          OutlinedButton(
+            onClick = onOpenStoreWebView,
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(min = 48.dp)
+              .testTag("import_draft_open_store_webview_$index")
+          ) {
+            Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Abrir tienda", fontWeight = FontWeight.Bold)
+          }
+        }
         return@Column
+      }
+
+      if ((draft.status == ImportDraftStatus.NEEDS_REVIEW || needsAttention) && canOpenStoreWebView) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = AmberAccent.copy(alpha = 0.10f),
+          border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.35f)),
+          modifier = Modifier.fillMaxWidth()
+        ) {
+          Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Text(
+              text = "Si la tienda mostró otra moneda o bloqueó la lectura, ábrela aquí para fijar moneda o variante y luego toca \"Usar esta página\".",
+              fontSize = 11.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(
+              onClick = onOpenStoreWebView,
+              modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("import_draft_open_store_webview_$index")
+            ) {
+              Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Abrir tienda", fontWeight = FontWeight.Bold)
+            }
+          }
+        }
       }
 
       // Type chips per card
@@ -924,12 +1005,17 @@ private fun ImportedWishlistDraftCard(
 
       FlujoDatePickerField(
         value = draft.preorderDate,
-        label = "Fecha de reserva (YYYY-MM-DD)",
+        label = "Fecha de pre-orden (tu registro)",
         onDateSelectedIso = { newIso ->
           onUpdate { it.copy(preorderDate = newIso) }
         },
         fieldTestTag = "import_draft_preorder_date_$index",
         allowClear = true
+      )
+      Text(
+        text = "Fecha en que tú registras el pedido (distinta a la fecha de lanzamiento).",
+        fontSize = 10.5.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
       )
 
       OutlinedTextField(

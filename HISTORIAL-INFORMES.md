@@ -1096,6 +1096,15 @@ Configuration cache entry reused.
 - **Resumen:** Agregado botón de lupa junto a los filtros con barra flotante (`−`, `%`, `+`, deslizador, `Restablecer`) en rango **`10%–130%`** pasos de **`5%`**, escalando proporcionalmente columnas, texto, imágenes y botones de la tabla (`WishlistOrderTable.kt`, `WishlistScreen.kt`) con persistencia local en `WishlistTableZoomPrefs`; implementado caché de miniaturas en memoria L1 + disco L2 (`WishlistThumbnailCache.kt`, `WishlistLinkImportDialog.kt`) con reducción a `<= 256px`, tope **`300 MB`** LRU + expiración **`120` días**, límite de 3 descargas concurrentes con `User-Agent` normal, soporte sin conexión y opción **"Borrar caché de imágenes"** con tamaño ocupado en el menú de ajustes de la pantalla (`WishlistScreenSettingsDialog`).
 - **Verificación acotada (`./gradlew testDebugUnitTest --tests "*PhasePreventasZoomCache640Test*" --console=plain`):** **`4` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `17.238s`)** + `compile_applet` exitoso. Ver detalle, salida real y checklist manual en `INFORME-CORRECCIONES.md` §27.
 
+---
+
+## 29. Importador con reglas reales por tienda desde MHT (`v6.2.22` / `code 32`, BD `v11` sin migración)
+
+- **Versión:** `versionCode = 32`, `versionName = "6.2.22"`, Room **`CURRENT_VERSION = 11` sin cambios de esquema**. Intactos tarjetas, cuentas, saldos, movimientos, tabla de preventas, zoom, caché de imágenes y matemática financiera.
+- **Resumen:** Entrenamiento de `WishlistLinkImporter` y `JapaneseStoreRules` con estructuras reales MHT de 8 tiendas (6 japonesas siempre JPY: `1999.co.jp`, `nin-nin-game.com`, `hlj.com`, `amiami.com`, `hobby-genki.com`, `yoyakunow.com`; más `amazon.com.mx` y `aliexpress.com` con soporte ASIN, variantes y bloqueo/login editable); implementado `PersistentDomainCurrencyCookieJar` con `SharedPrefsDomainCurrencyCookieStorage` restringido estrictamente a cookies de preferencia de moneda (excluyendo sesiones/tokens y respaldos); agregado `WishlistStoreWebViewDialog` endurecido por dominio (`StoreWebViewPolicy`) con botones `"Abrir tienda"` y `"Usar esta página"` sin guardado automático; y aclaradas las etiquetas `"Fecha de pre-orden (tu registro, hoy por defecto)"` frente a `"Fecha de lanzamiento"`.
+- **Verificación acotada (`./gradlew testDebugUnitTest --tests "*PhaseImportadorMht622Test*" --tests "*PhaseImportarEnlaces638Test*" --console=plain`):** **`22` pruebas ejecutadas (`11` + `11`, `0` fallos, `0` errores, `0` omitidas)** + `compile_applet` exitoso. Ver detalle, tiendas verificadas, salida real y checklist manual en `INFORME-CORRECCIONES.md` §28.
+
+
 
 
 
