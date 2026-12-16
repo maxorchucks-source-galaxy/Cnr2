@@ -2143,3 +2143,264 @@ Configuration cache entry reused.
 
 
 
+
+
+---
+
+## 29. Corrección WebView de tienda: vista escritorio + botón JPY (`6.2.23`, `versionCode 33`)
+
+- **Base:** `6.2.22 / versionCode 32` (`BD v11`) → **`6.2.23 / versionCode 33`**, Room **`CURRENT_VERSION = 11` sin migración de esquema**.
+- **Alcance respetado:** Solo se corrigió el WebView integrado de tiendas y su preferencia por dominio; intactos parsers de `WishlistLinkImporter`, tabla `WishlistOrderTable`, zoom, `WishlistThumbnailCache`, exportación Excel/JSON, tarjetas, cuentas, saldos y matemática financiera. Sin nuevas dependencias Gradle.
+
+### 29.1 Cambios realizados por archivo
+
+1. **`app/build.gradle.kts`**
+   - Subida a `versionCode = 33`, `versionName = "6.2.23"`.
+2. **`app/src/main/java/com/example/domain/JapaneseStoreRules.kt`**
+   - Nuevos tipos `StoreWebViewMode` (`DESKTOP`, `MOBILE`), `JpySwitchActionResult`, `WebViewPageProbeResult` y preferencia por dominio `StoreWebViewViewModePrefs` (`InMemoryStoreWebViewViewModePrefs` y `SharedPrefsStoreWebViewViewModePrefs`).
+   - En `StoreWebViewPolicy`:
+     - `resolveDefaultViewMode`: abre en **`DESKTOP`** por defecto en las 7 tiendas japonesas (`forceJpy == true`) y en otras tiendas no-Amazon/no-AliExpress con moneda distinta de `JPY`, y en **`MOBILE`** en `amazon.com.mx`, `aliexpress.com` y demás casos; respeta siempre la preferencia guardada del usuario por dominio registrable.
+     - `DESKTOP_USER_AGENT` (Chrome escritorio sin token Mobile/Android) + `computeDesktopInitialScalePercent(viewportWidthPx, 1280)` con pellizco/zoom habilitado (`builtInZoomControls = true`, `displayZoomControls = false`).
+     - `BUILD_JPY_SWITCH_CLICK_SCRIPT` y `FIND_HLJ_JPY_OPTION_SCRIPT`: orden estricto (1) PrestaShop (`#setCurrency` / `#setCurrency_mobile` / `SubmitCurrency` sin re-clicar si ya tiene `li.selected`), (2) HLJ (`.switcher-currency__button` + reintento hasta 3 veces en 2 s), (3) selector genérico solo dentro de `[id*="currency"]` / `[class*="currency"]` para texto exacto `JPY` / `Japanese Yen` / `¥`, excluyendo siempre enlaces de carrito, compra, checkout, registro o inicio de sesión.
+     - `BUILD_PAGE_STATUS_PROBE_SCRIPT` y `parsePageProbeResult`: verifica título/precio en DOM y devuelve chip nativo (`"Detectado: ¥18,018 JPY"` o aviso si sigue en USD/MXN sin convertir divisas).
+3. **`app/src/main/java/com/example/ui/components/WishlistStoreWebViewDialog.kt`**
+   - Pantalla completa real en teléfonos (`maxWidth < 840.dp`, sin márgenes externos ni redondeo; `statusBarsPadding()` + `navigationBarsPadding()`), manteniendo ancho acotado en tablet (`max = 960.dp`).
+   - Encabezado compacto con candado HTTPS, dominio, recargar (`48.dp`) y cerrar (`48.dp`); aviso de seguridad de 1 línea; selector **`Escritorio` / `Móvil`** persistido por dominio y botón nativo **`¥ JPY`** con sondeo hasta 5 s para mostrar el chip detectado.
+   - Botón Atrás (`BackHandler`) navega `webView.goBack()` mientras exista historial y solo cierra el diálogo cuando ya no hay historial.
+   - Barra de progreso mientras carga; `"Usar esta página"` habilitado en cuanto hay título/precio en DOM o tras **8 s** con aviso `"La página tardó en cargar; revisa que se vea el precio"`.
+   - `CookieManager.getInstance().flush()` en `onPageFinished` y antes de leer cookies en `"Usar esta página"`.
+   - Manejo explícito de `onReceivedError` (`isForMainFrame == true`) y `onReceivedSslError` (`handler?.cancel()` obligatorio) mostrando mensaje y botón **"Reintentar"** sin cerrar ni perder el borrador.
+4. **`MainViewModel.kt`, `WishlistLinkImportDialog.kt`, `WishlistScreen.kt`, `MainActivity.kt`**
+   - Resolución y guardado por dominio de `StoreWebViewMode` (`resolveWebViewModeForDraft` / `saveWebViewModeForUrl`) conectados al diálogo sin alterar compatibilidad hacia atrás ni guardado automático.
+5. **Pruebas (`PhaseWebViewTienda623Test.kt` y `PhaseImportadorMht622Test.kt`)**
+   - Nueva suite `PhaseWebViewTienda623Test` (`7` pruebas unitarias + Compose Robolectric) y ajuste menor en `PhaseImportadorMht622Test.t11` para validar `versionCode >= 32` y `BD v11`.
+
+### 29.2 Verificación acotada y compilación
+
+- **Comando ejecutado:**
+  ```text
+  ./gradlew testDebugUnitTest --tests "*PhaseWebViewTienda623Test*" --tests "*PhaseImportadorMht622Test*" --tests "*PhaseImportarEnlaces638Test*" --console=plain
+  ```
+- **Salida real:** `BUILD SUCCESSFUL in 1m 41s` (`32 actionable tasks: 4 executed, 28 up-to-date`).
+- **Resultados XML:**
+  - `TEST-com.example.PhaseWebViewTienda623Test.xml`: **`7` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `2.235s`)**:
+    - `t01_defaultViewMode_desktopForJapaneseStoresAndNonJpyOther_mobileForAmazonAliExpress_andPersistsPerDomain`: PASSED (`0.103s`)
+    - `t02_desktopScaleCalculation_andDesktopUserAgent_validBounds`: PASSED (`0.128s`)
+    - `t03_jpySwitchScripts_preserveStrictOrderAndSafetyExclusions`: PASSED (`0.099s`)
+    - `t04_pageProbeResult_formatsJpyChipAndNonJpyWarningWithoutConversion`: PASSED (`0.105s`)
+    - `t05_composeUi_webViewDialog_defaultsToDesktopOnNinNin_togglesAndPersistsModePerDomain`: PASSED (`0.855s`)
+    - `t06_composeUi_jpySwitchButton_showsDetectedChipAlreadyJpyAndNotFoundNotices`: PASSED (`0.792s`)
+    - `t07_versionBumpedTo623Code33AndDbRemainsV11WithoutMigration`: PASSED (`0.144s`)
+  - `TEST-com.example.PhaseImportadorMht622Test.xml`: **`11` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `25.41s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportarEnlaces638Test.xml`: **`11` pruebas ejecutadas (`0` fallos, `0` errores, `0` omitidas, `21.984s`)**: todas en `PASSED`.
+- **Total verificación acotada:** **`29` pruebas (`0` fallos, `0` errores)**.
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 29.3 Qué probar en teléfono (checklist breve)
+
+1. Exportar primero un **respaldo JSON manual** en **Ajustes → Respaldo** antes de instalar/probar.
+2. En **Preventas y deseos → Importar desde enlace**, pegar un enlace real de **Nin-Nin Game** que llegue en USD/MXN y tocar **"Abrir tienda"**.
+3. Confirmar que el navegador abre a pantalla completa sin capa oscura bloqueando el contenido, en vista **Escritorio** y con **"Cancelar"** / **"Usar esta página"** completos arriba de la barra de navegación.
+4. Tocar **`¥ JPY`** en la barra superior del WebView: esperar la detección (chip **`Detectado: ¥... JPY`**), verificar que permite hacer zoom con pellizco o cambiar entre **Escritorio / Móvil**, y tocar **"Usar esta página"** para actualizar la vista previa sin guardar aún.
+5. Abrir un **segundo enlace de Nin-Nin Game** para confirmar que la cookie de JPY y el modo de vista elegido por dominio se recuerdan.
+
+---
+
+## 30. Mejora completa del WebView de tienda + traspaso del precio detectado (`6.2.24`, `versionCode 34`)
+
+- **Base:** `6.2.23 / versionCode 33` (`BD v11`) → **`6.2.24 / versionCode 34`**, Room **`CURRENT_VERSION = 11` sin migración de esquema**.
+- **Alcance respetado:** Intactos tabla de preventas (`WishlistOrderTable`), zoom, caché de imágenes (`WishlistThumbnailCache`), exportación Excel/JSON, tarjetas, cuentas, saldos, movimientos, préstamos y matemática financiera. Sin nuevas dependencias Gradle ni guardado automático.
+
+### 30.1 Causas reales corregidas y mejoras implementadas
+
+1. **Extracción unificada del chip y `"Usar esta página"` (`JapaneseStoreRules.kt`, `WishlistLinkImporter.kt`, `WishlistStoreWebViewDialog.kt`, `MainViewModel.kt`):**
+   - Nuevo contrato `WebViewExtractedSnapshot` alimentado por `BUILD_STRUCTURED_EXTRACT_SCRIPT` y `buildUsePageExtractScript()` (incluye `<head>` + bloque de producto + campos visibles en DOM sin truncarse en páginas largas).
+   - **Regla estricta visible > `<meta>`:** si el precio visible en el DOM indica `JPY` (p. ej. `#our_price_display` con `¥6,699`) pero `<meta property="product:price:amount/currency">` sigue en `USD`, el monto y moneda visibles ganan sobre las metas desactualizadas. Nunca se mezcla monto y moneda de fuentes distintas ni se convierte `USD`/`MXN` a `JPY`.
+   - **Regla de conflicto en tiendas JPY:** si el precio visible sigue en otra moneda (ej. `USD`) aunque las metas digan `JPY`, se fuerza precio vacío + `NEEDS_REVIEW` + `reviewReason` legible (`"La tienda sigue en USD (...)"` o `"La página se ve en ¥... pero no pude leer el bloque del precio"`), mostrado en la tarjeta editable (`import_draft_review_reason_$index`).
+   - En `parseNinNinProduct` y `parseJapaneseStoreProduct`: prioridad al selector visible `#our_price_display`, `.product_layout_top_prices .current-price`, `[itemprop=price]`, `.our_price_display` leyendo `.text()` visible antes que atributos `content` o `<meta>`.
+   - En `extractNinNinReleaseDate`: `preOrderRegex` ahora soporta tanto `PRE-ORDER YYYY/MM/DD` como `PRE-ORDER DD/MM/YYYY` (p. ej. `PRE-ORDER 31/08/2027` → `2027-08-31`).
+2. **Vista Escritorio real (`width=1280`), Móvil por defecto y capa oscura del menú (`JapaneseStoreRules.kt`, `WishlistStoreWebViewDialog.kt`):**
+   - `StoreWebViewPolicy.resolveDefaultViewMode` ahora abre en **`Móvil`** por defecto (cuando el dominio aún no tiene preferencia guardada) y persiste la elección por dominio en `StoreWebViewViewModePrefs`.
+   - En **`Escritorio`**, además del User-Agent desktop, `buildViewportOverrideScript` inyecta/actualiza `<meta name="viewport" content="width=1280, initial-scale=...">` y `textZoom = 100` (restaurando el `data-fc-orig-viewport` original al volver a **`Móvil`**), evitando que la tienda siga renderizando en ~390 px CSS con franja blanca derecha. Controles manuales de zoom `−` / `+` disponibles en modo Escritorio.
+   - Detección automática de capa oscura / menú hamburguesa abierto (`hasDarkOverlay`) con botón visible **"Cerrar menú de la tienda"** (`BUILD_CLOSE_OVERLAY_SCRIPT`: Escape + clic en botón de cierre/backdrop sin tocar cookies, captcha, login, carrito ni compra). `BackHandler` sigue orden: cerrar overlay → `webView.goBack()` → `onDismiss()`.
+3. **Diálogo edge-to-edge sin recorte inferior, controles seguros y diagnóstico (`WishlistStoreWebViewDialog.kt`):**
+   - `DialogWindowProvider` configura `WindowCompat.setDecorFitsSystemWindows(win, false)` y `MATCH_PARENT`, con `WindowInsets.safeDrawing` para garantizar que los botones inferiores (`Cancelar`, `Usar esta página`) nunca queden cortados por la barra del sistema.
+   - Controles compactos en barra: **Atrás**, **Adelante**, **Recargar**, botón **"Ir al precio"** (`BUILD_SCROLL_TO_PRICE_SCRIPT`), menú **"Más → Olvidar moneda de esta tienda"** (`clearCurrencyCookiesForUrl` + `expireCookiesForStoreDomain` respetando los demás dominios) y cerrar.
+   - Bloqueo de descargas (`setDownloadListener`), bloqueo de popups (`setSupportMultipleWindows(false)` / `onCreateWindow`), `CookieManager.flush()` y franja copiable de diagnóstico por fases (`store_webview_phase_diagnostic`).
+
+### 30.2 Archivos modificados y agregados
+
+- `app/build.gradle.kts` (`versionCode = 34`, `versionName = "6.2.24"`)
+- `app/src/main/java/com/example/domain/JapaneseStoreRules.kt`
+- `app/src/main/java/com/example/domain/WishlistLinkImporter.kt`
+- `app/src/main/java/com/example/ui/components/WishlistStoreWebViewDialog.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt`
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/src/test/java/com/example/PhaseWebViewTienda624Test.kt` *(nuevo, 7 pruebas)*
+- `app/src/test/java/com/example/PhaseWebViewTienda623Test.kt` *(ajustado para alinearse con default `MOBILE` y nuevo formato snapshot)*
+
+### 30.3 Verificación acotada y compilación
+
+- **Comando ejecutado (solo suites acotadas):**
+  ```text
+  ./gradlew testDebugUnitTest --tests "*PhaseWebViewTienda624Test*" --tests "*PhaseWebViewTienda623Test*" --tests "*PhaseImportadorMht622Test*" --tests "*PhaseImportarEnlaces638Test*" --console=plain
+  ```
+- **Salida real:** `BUILD SUCCESSFUL in 3m 48s` (`32 actionable tasks: 17 executed, 15 up-to-date`).
+- **Resultados XML (`app/build/test-results/testDebugUnitTest/`): `36` pruebas ejecutadas en `4` suites (`0` fallos, `0` errores, `0` omitidas):**
+  - `TEST-com.example.PhaseWebViewTienda624Test.xml`: **`7` tests (`0` fallos, `0` errores, `0` omitidas, `1.308s`)**:
+    - `t01_ninNin_staleUsdMetaWithVisibleOurPriceJpyAndPreorderDate_resolvesReady6699Jpy20270831`: PASSED (`0.091s`)
+    - `t02_ninNin_visibleUsdWithStaleJpyMeta_staysInReviewWithEmptyPriceAndClearReason`: PASSED (`0.097s`)
+    - `t03_chipAndDraftUseSameUnifiedExtraction_viaStructuredSnapshot`: PASSED (`0.074s`)
+    - `t04_desktopModeForcesWidth1280AndMobileRestoresOriginalViewport`: PASSED (`0.084s`)
+    - `t05_composeUi_darkOverlayDetected_showsCloseMenuButton_fullFooterAndPhaseDiagnostics`: PASSED (`0.771s`)
+    - `t06_forgetStoreCurrency_clearsOnlyTargetDomainAndPreservesOthers`: PASSED (`0.112s`)
+    - `t07_versionBumpedTo624Code34AndDbRemainsV11WithoutMigration`: PASSED (`0.073s`)
+  - `TEST-com.example.PhaseWebViewTienda623Test.xml`: **`7` tests (`0` fallos, `0` errores, `0` omitidas, `2.73s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportadorMht622Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `20.544s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportarEnlaces638Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `16.079s`)**: todas en `PASSED`.
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 30.4 Checklist para probar en teléfono
+
+1. Exportar primero un **respaldo JSON manual** en **Ajustes → Respaldo** antes de instalar/probar.
+2. En **Preventas y deseos → Importar desde enlace**, pegar el enlace real de **Nin-Nin Game (Nendoroid 3224)** y tocar **"Abrir tienda"**.
+3. Verificar en vista **Móvil** (por defecto): si aparece la capa oscura del menú de la tienda, confirmar que aparece **"Cerrar menú de la tienda"** y la despeja; tocar **`¥ JPY`** y **"Ir al precio"**, esperar el chip **`Detectado: ¥6,699 JPY`** y tocar **"Usar esta página"** (comprobando que el pie completo es visible y sin recortes).
+4. Comprobar en la vista previa editable que el borrador llega listo con **`6699`** en **`JPY`** y fecha **`2027-08-31`** (sin quedar vacío en revisión, sin haberse guardado automáticamente).
+5. Volver a abrir el navegador de tienda y cambiar a **Escritorio**: confirmar que la página se ajusta a ancho real `1280 px` sin franja blanca derecha ni menú oscuro encima, probar el zoom `−`/`+` y **"Olvidar moneda de esta tienda"** en el menú **Más**.
+6. Probar un **segundo enlace de Nin-Nin Game** para confirmar que conserva la moneda JPY y la preferencia de vista del dominio.
+
+---
+
+## 31. Capturar desde el navegador cuando la lectura directa falla (`6.2.25`, `versionCode 35`)
+
+- **Base:** `6.2.24 / versionCode 34` (`BD v11`) → **`6.2.25 / versionCode 35`**, Room **`CURRENT_VERSION = 11` sin migración de esquema**.
+- **Alcance respetado:** Intactos tabla de preventas (`WishlistOrderTable`), zoom, caché de imágenes (`WishlistThumbnailCache`), exportación Excel/JSON, tarjetas, cuentas, saldos, movimientos, préstamos y matemática financiera. Sin nuevas dependencias Gradle ni guardado automático.
+
+### 31.1 Cambios realizados y reglas implementadas
+
+1. **Respaldo de captura desde navegador ante fallo directo (`WishlistLinkImporter.kt`, `JapaneseStoreRules.kt`, `WishlistLinkImportDialog.kt`):**
+   - Nuevo estado no terminal `ImportDraftStatus.NEEDS_BROWSER_CAPTURE` (`"Capturar desde navegador"`): cualquier enlace HTTPS válido cuya lectura directa falle por timeout, error de conexión, bloqueo HTTP `403`/`429`/`5xx` o HTML ilegible ya **no** queda como `FAILED` definitivo; pasa a `NEEDS_BROWSER_CAPTURE` cuando `allowBrowserCaptureFallback = true`, mantiene visible el motivo técnico de fase y habilita como acción principal el botón **`"Abrir tienda y capturar"`** (`import_draft_open_store_webview_$index`).
+   - Enlaces inválidos o inseguros (`http://`, URL malformada, IP local/privada o bloqueados por validación DNS/SSRF mediante `SecurityUrlBlockedException`) permanecen como `FAILED` terminal **sin** mostrar `"Abrir tienda y capturar"`.
+   - Contador dedicado **`"Por capturar: N"`** en la vista previa por lotes cuando hay borradores pendientes en `NEEDS_BROWSER_CAPTURE`, además del botón **`"Capturar pendientes en cola (N)"`**.
+2. **Captura unificada, reintento automático y campos faltantes (`WishlistStoreWebViewDialog.kt`, `WishlistLinkImporter.kt`, `MainViewModel.kt`):**
+   - El botón principal del navegador de tienda pasa a llamarse **`"Capturar datos de esta página"`** (`store_webview_use_page_button`).
+   - `applyWebViewHtmlToDraft` reconstruye el borrador limpio desde cero a partir del `WebViewExtractedSnapshot` (`BUILD_STRUCTURED_EXTRACT_SCRIPT` con soporte `innerText || textContent` y `YYYY/MM`), limpia `errorMessage` y valida fecha de lanzamiento cuando el estado detectado en tienda es `PREORDER`.
+   - Si tras pulsar `"Capturar datos de esta página"` falta título, precio, moneda o fecha de lanzamiento (en `PREORDER`), el diálogo ejecuta **1 reintento automático de extracción** (`delay(120L)` en proveedor de pruebas / `delay(650L)` en WebView real); si aun así falta algún dato, conserva todos los datos parciales ya capturados y marca el borrador como `NEEDS_REVIEW` indicando exactamente `missingCaptureFields` y `reviewReason`.
+3. **Preferencia persistida de respaldo y cola secuencial de captura (`JapaneseStoreRules.kt`, `MainViewModel.kt`, `WishlistLinkImportDialog.kt`, `WishlistStoreWebViewDialog.kt`):**
+   - Nueva preferencia `DirectFetchFallbackMode` (`ASK_ME` por defecto = `"Preguntarme"`, `AUTO_BROWSER` = `"Abrir navegador automáticamente"`, `DIRECT_ONLY` = `"Solo lectura directa"`), persistida en `SharedPrefsImportFallbackModePrefs` bajo el selector **`"Si no puede leer la tienda:"`** en el paso de captura de enlaces.
+   - Soporte de **cola de captura por lotes** (`pendingBrowserQueueDraftIds`, `nextQueuedDraftPromptId`) con controles **`"Abrir siguiente"`**, **`"Saltar"`** y **`"Cancelar cola"`** tanto en el banner de vista previa como en la barra del WebView, sin perder borradores ya capturados ni guardar nada automáticamente.
+4. **Compartición segura de cookies de moneda y diagnóstico por fases (`MainViewModel.kt`, `WishlistStoreWebViewDialog.kt`, `WishlistLinkImporter.kt`, `JapaneseStoreRules.kt`):**
+   - Sincronización bidireccional `CookieManager` ↔ `PersistentDomainCurrencyCookieJar` filtrada estrictamente mediante `StoreParserRules.isAllowedCurrencyCookie` (nunca se exportan ni muestran cookies de sesión/token) junto con User-Agent real de Chrome móvil y `Accept-Language`.
+   - Cadena de diagnóstico copiable por fases (`StoreWebViewPolicy.buildLivePhaseDiagnostic` y `buildPostCaptureDiagnostic`, p. ej. `Lectura directa falló (Timeout) → WebView ok → Captura: ¥7,608 JPY + 2027-06-30`) sin exponer cookies, tokens ni parámetros query sensibles.
+
+### 31.2 Archivos modificados y agregados
+
+- `app/build.gradle.kts` (`versionCode = 35`, `versionName = "6.2.25"`)
+- `app/src/main/java/com/example/domain/JapaneseStoreRules.kt`
+- `app/src/main/java/com/example/domain/WishlistLinkImporter.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/ui/components/WishlistStoreWebViewDialog.kt`
+- `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt`
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/src/test/java/com/example/PhaseCapturarNavegador625Test.kt` *(nuevo, 7 pruebas)*
+- `app/src/test/java/com/example/PhaseImportadorMht622Test.kt` *(ajustado en `t05` y `t10` para transición `NEEDS_BROWSER_CAPTURE` y código `"Timeout"`)*
+- `app/src/test/java/com/example/PhaseImportarEnlaces638Test.kt` *(ajustado en `test7` para estado no terminal `NEEDS_BROWSER_CAPTURE`)*
+- `app/src/test/java/com/example/PhaseWebViewTienda624Test.kt` *(ajustado en `t07` para validar base `6.2.x` y `versionCode >= 34`)*
+
+### 31.3 Verificación acotada y compilación
+
+- **Comando ejecutado (solo suites acotadas):**
+  ```text
+  ./gradlew testDebugUnitTest --tests "*PhaseCapturarNavegador625Test*" --tests "*PhaseWebViewTienda624Test*" --tests "*PhaseWebViewTienda623Test*" --tests "*PhaseImportadorMht622Test*" --tests "*PhaseImportarEnlaces638Test*" --console=plain
+  ```
+- **Salida real:** `BUILD SUCCESSFUL in 1m 26s`.
+- **Resultados XML (`app/build/test-results/testDebugUnitTest/`): `43` pruebas ejecutadas en `5` suites (`0` fallos, `0` errores, `0` omitidas):**
+  - `TEST-com.example.PhaseCapturarNavegador625Test.xml`: **`7` tests (`0` fallos, `0` errores, `0` omitidas, `21.012s`)**:
+    - `t01_directFetchTimeoutAnd403_becomeNeedsBrowserCaptureWithPorCapturarAndPrimaryButton`: PASSED (`14.868s`)
+    - `t02_strongBodyBrowserCapture_fillsReady7608Jpy20270630_noAutoSaveAndDiagnosticChain`: PASSED (`0.939s`)
+    - `t03_incompleteCaptureMissingDate_retriesOnceAutomatically_thenMarksNeedsReviewPreservingPartialData`: PASSED (`0.715s`)
+    - `t04_fallbackModePreferencePersists_andAutoBrowserVsDirectOnlyWorkAsExpected`: PASSED (`1.032s`)
+    - `t05_batchCaptureQueue_capturesFirstToReady_offersNextSkipCancelWithoutLosingFirst`: PASSED (`1.949s`)
+    - `t06_invalidOrNonHttpsUrls_stayTerminalFailedWithoutCaptureButton_andCookieFilterStaysCurrencyOnly`: PASSED (`0.73s`)
+    - `t07_versionBumpedTo625Code35AndDbRemainsV11WithoutMigration`: PASSED (`0.109s`)
+  - `TEST-com.example.PhaseWebViewTienda624Test.xml`: **`7` tests (`0` fallos, `0` errores, `0` omitidas, `0.927s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseWebViewTienda623Test.xml`: **`7` tests (`0` fallos, `0` errores, `0` omitidas, `2.187s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportadorMht622Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `2.554s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportarEnlaces638Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `12.279s`)**: todas en `PASSED`.
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 31.4 Checklist para probar en teléfono
+
+1. Exportar primero un **respaldo JSON manual** en **Ajustes → Respaldo** antes de compilar/instalar (y confirmar que la rama/commit local está sincronizada antes de generar el APK).
+2. En **Preventas y deseos → Importar desde enlace**, pegar enlaces reales de **Nin-Nin Game** (por ejemplo *Strong Body 1/12*) que antes terminaban en error de conexión directa: confirmar que ahora muestran estado **"Capturar desde navegador"**, contador **"Por capturar: 1"** y botón principal **"Abrir tienda y capturar"** (mientras que un enlace inválido o `http://` queda en fallido sin ese botón).
+3. Tocar **"Abrir tienda y capturar"**, verificar el chip **`Detectado: ¥7,608 JPY`** y la fecha **`2027-06-30`**, pulsar **"Capturar datos de esta página"** y comprobar que el borrador editable queda listo sin haberse guardado automáticamente hasta confirmar **"Guardar N"**.
+4. Pegar 2–3 enlaces juntos para probar la **cola de captura** (**"Capturar pendientes en cola"**, **"Abrir siguiente"**, **"Saltar"**, **"Cancelar cola"**) y verificar que alternar el selector **"Si no puede leer la tienda:"** entre **"Preguntarme"**, **"Abrir navegador automáticamente"** y **"Solo lectura directa"** se conserva al cerrar y reabrir el diálogo.
+5. Verificar la franja de diagnóstico por fases (`Lectura directa falló (...) → WebView ok → Captura: ...`) comprobando que se puede copiar sin exponer cookies ni tokens.
+
+---
+
+## 32. Autocaptura al detectar + botones alcanzables + llenar todo el formulario (`6.2.26`, `versionCode 36`)
+
+- **Base:** `6.2.25 / versionCode 35` (`BD v11`) → **`6.2.26 / versionCode 36`**, Room **`CURRENT_VERSION = 11` sin migración de esquema**.
+- **Alcance respetado:** Intactos tabla de preventas (`WishlistOrderTable`), zoom, caché de imágenes (`WishlistThumbnailCache`), exportación Excel/JSON, tarjetas, cuentas, saldos, movimientos, préstamos y matemática financiera. Sin nuevas dependencias Gradle ni guardado automático en BD.
+
+### 32.1 Cambios realizados y reglas implementadas
+
+1. **Autocaptura al detectar datos completos estables (`JapaneseStoreRules.kt`, `WishlistStoreWebViewDialog.kt`, `MainViewModel.kt`, `WishlistLinkImportDialog.kt`):**
+   - Nueva preferencia persistida **`"Capturar automáticamente al detectar"`** (`isAutoCaptureOnDetectEnabled` / `saveAutoCaptureOnDetectEnabled` en `SharedPrefsImportFallbackModePrefs`, activada por defecto en `true`), mostrada junto a `"Si no puede leer la tienda:"`.
+   - Agregados `StoreWebViewPolicy.isProbeCompleteForAutoCapture` y `StoreWebViewPolicy.autoCaptureSignature`: exigen título + precio numérico `> 0` + moneda válida; en tiendas japonesas con moneda fija a yenes (`isJpyLockedStore = true`), nunca dispara si la divisa detectada no es `JPY` (permanece en el navegador con el botón `¥ JPY` visible). Si falta la fecha de lanzamiento, **sí** autocaptura y deja únicamente la fecha pendiente en revisión (`reviewDate = true`).
+   - En `WishlistStoreWebViewDialog`, al detectar 2 lecturas consecutivas idénticas y estables (`autoCaptureStabilityDelayMs = 500L`), muestra durante **`2 segundos`** el aviso **`"Datos detectados, capturando…"`** con botón **`"Cancelar"`** (`store_webview_autocapture_cancel_button`); si no se cancela, captura automáticamente los datos completos y regresa al formulario ya llenado (sin auto-guardar en Room). Cancelar aplica únicamente al `draftId` en curso sin desactivar los siguientes enlaces, y el botón manual **`"Capturar datos de esta página"`** permanece disponible como respaldo.
+   - Mejorado `BUILD_STRUCTURED_EXTRACT_SCRIPT` para priorizar selectores no vacíos de título, ampliar selectores de imagen principal (`#bigpic`, `#image-block img`, `.product-cover img`, `img.js-qv-product-cover`, `.images-container img`, `img[itemprop="image"]`, `og:image`, `og:image:secure_url`) y detectar `(?:Release|Available)\s*Date`.
+2. **Ventanas y controles alcanzables sin recortes ni desbordes (`WishlistStoreWebViewDialog.kt`, `WishlistLinkImportDialog.kt`):**
+   - Ambos diálogos (`WishlistStoreWebViewDialog` y `WishlistLinkImportDialog`) migraron a `Scaffold` (`store_webview_scaffold` / `link_import_dialog_scaffold`) con `topBar`, contenido central con `weight(1f)` / desplazamiento vertical y `bottomBar` fija (`store_webview_bottom_bar` / `link_import_bottom_bar`), respetando `WindowInsets.safeDrawing` y `SOFT_INPUT_ADJUST_RESIZE` para que las barras del sistema o el teclado jamás corten los botones inferiores.
+   - Los botones de pie de ambos diálogos (`Cancelar` / `Capturar datos de esta página`, `Cerrar` / `Guardar N`) cumplen altura mínima `>= 52.dp`.
+   - En la barra superior del navegador de tienda, el antiguo `Row` con `horizontalScroll` oculto se reemplazó por un `FlowRow` (`store_webview_controls_flow`) que envuelve limpiamente **Móvil**, **Escritorio**, **`¥ JPY`**, **Ir al precio**, **Cerrar menú de la tienda** y zoom sin desbordar en pantallas chicas (`360dp`) ni con texto grande (`fontScale = 1.3f`).
+   - El chip de precio detectado (`store_webview_detected_chip`) y la barra de diagnóstico por fases (`store_webview_phase_diagnostic`) van en filas independientes con `maxLines = 2` y elipsis.
+3. **Llenado completo del formulario sin sobrescribir ediciones del usuario (`WishlistLinkImporter.kt`, `WishlistLinkImportDialog.kt`):**
+   - `ImportedWishlistDraft` registra `userEditedFields` desde los campos editables de `WishlistLinkImportDialog` y añade `lastCaptureSummary`.
+   - `applyWebViewHtmlToDraft` conserva cualquier campo no vacío editado manualmente por el usuario y rellena todos los campos vacíos o provenientes de un fallo previo (`title`, `store`, `priceText`, `currency`, `releaseDate` + etiquetas de fecha estimada, `preorderDate` con `FinancialEngine.todayISO()` si estaba vacío, `finalUrl` normalizada, `imageUrl`, `storeStatus` y `notes` con `"Capturado desde navegador; lectura directa falló"` cuando aplica).
+   - Limpia `errorMessage`, recalcula `READY` / `NEEDS_REVIEW` (`Listos: N` / `Guardar N`) y genera `lastCaptureSummary` (`"Capturado: título · ¥7,608 JPY · 2027/06/30 · imagen ✓"`) mostrado en la tarjeta.
+   - En cola por lote, tras capturar un enlace vuelve al formulario y ofrece **`"Capturar siguiente"`** (`queue_open_next_button`) sin abrir automáticamente el siguiente enlace.
+
+### 32.2 Archivos modificados y agregados
+
+- `app/build.gradle.kts` (`versionCode = 36`, `versionName = "6.2.26"`)
+- `app/src/main/java/com/example/domain/JapaneseStoreRules.kt`
+- `app/src/main/java/com/example/domain/WishlistLinkImporter.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/ui/components/WishlistStoreWebViewDialog.kt`
+- `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt`
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/src/test/java/com/example/PhaseAutocaptura626Test.kt` *(nuevo, 5 pruebas)*
+- `app/src/test/java/com/example/PhaseCapturarNavegador625Test.kt` *(ajustado en `t07` para aceptar versión `6.2.x` y `versionCode >= 35`)*
+
+### 32.3 Verificación acotada y compilación
+
+- **Comando ejecutado (solo suites acotadas):**
+  ```text
+  ./gradlew :app:testDebugUnitTest --tests "com.example.PhaseAutocaptura626Test" --tests "com.example.PhaseCapturarNavegador625Test" --tests "com.example.PhaseImportadorMht622Test" --tests "com.example.PhaseImportarEnlaces638Test" --console=plain
+  ```
+- **Salida real:** `BUILD SUCCESSFUL in 3m 15s` (`32 actionable tasks: 7 executed, 25 up-to-date`).
+- **Resultados XML (`app/build/test-results/testDebugUnitTest/`): `34` pruebas ejecutadas en `4` suites (`0` fallos, `0` errores, `0` omitidas):**
+  - `TEST-com.example.PhaseAutocaptura626Test.xml`: **`5` tests (`0` fallos, `0` errores, `0` omitidas, `21.903s`)**:
+    - `t01_autoCaptureStableDetection_shows2sCancelBanner_cancelsPerDraftAndCapturesNextWithoutAutoSave`: PASSED (`1.671s`)
+    - `t02_autoCaptureWithoutReleaseDate_capturesAnywayAndLeavesOnlyDateInReview`: PASSED (`1.065s`)
+    - `t03_nonJpyCurrencyOnJapaneseStore_neverAutoCapturesAndKeepsYenButtonVisible`: PASSED (`1.194s`)
+    - `t04_capturePreservesUserEditedFieldsAndFillsAllEmptyFieldsWithSummary`: PASSED (`16.255s`)
+    - `t05_compactPhoneLargeFontLayout_allButtonsAndControlsReachableNoOverflow_batchNextAndVersion`: PASSED (`1.187s`)
+  - `TEST-com.example.PhaseCapturarNavegador625Test.xml`: **`7` tests (`0` fallos, `0` errores, `0` omitidas, `4.407s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportadorMht622Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `2.472s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportarEnlaces638Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `12.358s`)**: todas en `PASSED`.
+- **Compilación (`compile_applet`):** verificada tras el último cambio.
+
+### 32.4 Checklist para probar en teléfono
+
+1. Exportar primero un **respaldo JSON manual** en **Ajustes → Respaldo** y confirmar que el código local está sincronizado antes de compilar/instalar.
+2. En **Preventas y deseos → Importar desde enlace**, comprobar que aparece activado **"Capturar automáticamente al detectar"** y pegar el enlace real de **Nin-Nin Game (Strong Body 1/12)** y pulsar **"Abrir tienda y capturar"**.
+3. Observar el aviso **"Datos detectados, capturando…"** durante `2 s` y probar dos flujos: (a) dejar completar los `2 s` para comprobar que captura automáticamente, cierra el navegador, muestra el resumen **`"Capturado: Strong Body 1/12 · ¥7,608 JPY · 2027/06/30 · imagen ✓"`**, deja **`Listos: 1` / `Guardar 1`** y **no guarda automáticamente**; (b) tocar **"Cancelar"** en el aviso de `2 s` para comprobar que se queda en el navegador en ese enlace y deja activo el siguiente.
+4. En **pantalla angosta / texto grande del sistema**, revisar que todos los chips de la barra superior del navegador envuelven sin cortarse horizontalmente y que los botones inferiores (**Cancelar** / **Capturar datos de esta página** y **Cerrar** / **Guardar 1**) se ven completos por encima de la barra de navegación.
+5. Probar un enlace japonés en **USD/MXN** para verificar que **no** autocaptura y mantiene visible el botón **`¥ JPY`** hasta cambiar a yenes; y probar un lote de 2 enlaces verificando que después del primero vuelve al formulario con **`"Capturar siguiente"`**.

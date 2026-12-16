@@ -600,11 +600,11 @@ class PhaseImportarEnlaces638Test {
 
     assertEquals(4, drafts.size)
     assertEquals(ImportDraftStatus.READY, drafts[0].status)
-    assertEquals(ImportDraftStatus.FAILED, drafts[1].status)
+    assertEquals(ImportDraftStatus.NEEDS_BROWSER_CAPTURE, drafts[1].status)
     assertTrue(drafts[1].errorMessage!!.contains("bloqueó", ignoreCase = true))
-    assertEquals(ImportDraftStatus.FAILED, drafts[2].status)
+    assertEquals(ImportDraftStatus.NEEDS_BROWSER_CAPTURE, drafts[2].status)
     assertTrue(drafts[2].errorMessage!!.contains("información legible", ignoreCase = true))
-    assertEquals(ImportDraftStatus.FAILED, drafts[3].status)
+    assertEquals(ImportDraftStatus.NEEDS_BROWSER_CAPTURE, drafts[3].status)
     assertTrue(drafts[3].errorMessage!!.contains("conectar", ignoreCase = true))
 
     // 7b. Cancelación a mitad del lote en MainViewModel detiene la lectura

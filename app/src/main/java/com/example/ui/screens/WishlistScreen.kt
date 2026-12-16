@@ -78,7 +78,12 @@ import com.example.data.local.WishlistEntity
 import com.example.data.security.SafeUrlOpener
 import com.example.domain.FinancialEngine
 import com.example.domain.ImportedWishlistDraft
+import com.example.domain.JpySwitchActionResult
 import com.example.domain.Money
+import com.example.domain.StoreWebViewMode
+import com.example.domain.StoreWebViewPolicy
+import com.example.domain.WebViewExtractedSnapshot
+import com.example.domain.WebViewPageProbeResult
 import com.example.domain.WishlistStoreAutocomplete
 import com.example.domain.WishlistThumbnailCache
 import com.example.ui.components.FlujoAccountDropdownSelector
@@ -122,8 +127,32 @@ fun WishlistScreen(
   onOpenDraftWebView: (String) -> Unit = {},
   onCloseDraftWebView: () -> Unit = {},
   onUseWebViewPageHtml: (draftId: String, pageUrl: String, html: String, cookieHeader: String?) -> Unit = { _, _, _, _ -> },
+  onUseWebViewPageData: (
+    draftId: String,
+    pageUrl: String,
+    html: String,
+    cookieHeader: String?,
+    extractedSnapshot: WebViewExtractedSnapshot?
+  ) -> Unit = { draftId, pageUrl, html, cookieHeader, _ ->
+    onUseWebViewPageHtml(draftId, pageUrl, html, cookieHeader)
+  },
   getStoreCurrencyCookiesForUrl: (String) -> List<okhttp3.Cookie> = { emptyList() },
-  webViewTestHtmlProvider: ((ImportedWishlistDraft) -> Triple<String, String, String?>)? = null
+  onForgetStoreCurrency: (pageUrl: String) -> Unit = {},
+  resolveStoreWebViewMode: (pageUrl: String, draftCurrency: String?) -> StoreWebViewMode = { url, curr ->
+    StoreWebViewPolicy.resolveDefaultViewMode(url, curr, null)
+  },
+  onSaveStoreWebViewMode: (pageUrl: String, mode: StoreWebViewMode) -> Unit = { _, _ -> },
+  onLinkImportFallbackModeChanged: (com.example.domain.DirectFetchFallbackMode) -> Unit = {},
+  onLinkImportAutoCaptureChanged: (Boolean) -> Unit = {},
+  onStartBrowserQueue: () -> Unit = {},
+  onOpenNextQueuedDraft: () -> Unit = {},
+  onSkipQueuedDraft: (String?) -> Unit = {},
+  onCancelBrowserQueue: () -> Unit = {},
+  onSyncCurrencyCookies: (pageUrl: String, cookieHeader: String?) -> Unit = { _, _ -> },
+  webViewTestHtmlProvider: ((ImportedWishlistDraft) -> Triple<String, String, String?>)? = null,
+  webViewTestJpySwitchExecutor: ((ImportedWishlistDraft, StoreWebViewMode) -> JpySwitchActionResult)? = null,
+  webViewTestPageProbeOverride: ((ImportedWishlistDraft) -> WebViewPageProbeResult)? = null,
+  webViewTestSnapshotProvider: ((ImportedWishlistDraft) -> Pair<WebViewExtractedSnapshot?, String>)? = null
 ) {
   val context = LocalContext.current
 
@@ -731,8 +760,22 @@ fun WishlistScreen(
       onOpenDraftWebView = onOpenDraftWebView,
       onCloseDraftWebView = onCloseDraftWebView,
       onUseWebViewPageHtml = onUseWebViewPageHtml,
+      onUseWebViewPageData = onUseWebViewPageData,
       getStoreCurrencyCookiesForUrl = getStoreCurrencyCookiesForUrl,
-      webViewTestHtmlProvider = webViewTestHtmlProvider
+      onForgetStoreCurrency = onForgetStoreCurrency,
+      resolveStoreWebViewMode = resolveStoreWebViewMode,
+      onSaveStoreWebViewMode = onSaveStoreWebViewMode,
+      onFallbackModeChanged = onLinkImportFallbackModeChanged,
+      onAutoCaptureChanged = onLinkImportAutoCaptureChanged,
+      onStartBrowserQueue = onStartBrowserQueue,
+      onOpenNextQueuedDraft = onOpenNextQueuedDraft,
+      onSkipQueuedDraft = onSkipQueuedDraft,
+      onCancelBrowserQueue = onCancelBrowserQueue,
+      onSyncCurrencyCookies = onSyncCurrencyCookies,
+      webViewTestHtmlProvider = webViewTestHtmlProvider,
+      webViewTestJpySwitchExecutor = webViewTestJpySwitchExecutor,
+      webViewTestPageProbeOverride = webViewTestPageProbeOverride,
+      webViewTestSnapshotProvider = webViewTestSnapshotProvider
     )
   }
 }

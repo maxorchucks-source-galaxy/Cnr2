@@ -37,6 +37,7 @@ import org.jsoup.nodes.Element
 enum class ImportDraftStatus {
   READY,
   NEEDS_REVIEW,
+  NEEDS_BROWSER_CAPTURE,
   FAILED
 }
 
@@ -52,6 +53,12 @@ data class ImportedWishlistDraft(
   val normalizedUrl: String,
   val status: ImportDraftStatus,
   val errorMessage: String? = null,
+  val directFetchPhaseCode: String? = null,
+  val lastCapturePhaseDiagnostic: String? = null,
+  val lastCaptureSummary: String? = null,
+  val missingCaptureFields: List<String> = emptyList(),
+  val captureRetryAttempted: Boolean = false,
+  val userEditedFields: Set<String> = emptySet(),
   val type: String = "PREORDER",
   val title: String = "",
   val store: String = "",
@@ -69,6 +76,7 @@ data class ImportedWishlistDraft(
   val reviewPrice: Boolean = false,
   val reviewCurrency: Boolean = false,
   val reviewDate: Boolean = false,
+  val reviewReason: String? = null,
   val isDuplicate: Boolean = false,
   val duplicateExistingId: String? = null,
   val duplicateMatchSource: String? = null,
@@ -76,6 +84,9 @@ data class ImportedWishlistDraft(
   val estimatedMxnText: String = "",
   val createScheduledObligation: Boolean = false
 ) {
+  val needsBrowserCapture: Boolean
+    get() = status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE
+
   val hasReviewAlert: Boolean
     get() = reviewTitle || reviewPrice || reviewCurrency || reviewDate
 
@@ -142,7 +153,8 @@ data class ParsedHtmlProduct(
   val reviewTitle: Boolean = false,
   val reviewPrice: Boolean = false,
   val reviewCurrency: Boolean = false,
-  val reviewDate: Boolean = false
+  val reviewDate: Boolean = false,
+  val reviewReason: String? = null
 )
 
 data class FetchHtmlResult(
@@ -167,7 +179,7 @@ object WishlistLinkImporter {
   const val SAME_DOMAIN_DELAY_MS = 2_000L
 
   private const val USER_AGENT =
-    "Mozilla/5.0 (Linux; Android 14; Mobile) FlujoControlPro/6.2.22 (Product Link Preview)"
+    "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
   private val URL_EXTRACT_REGEX = Regex(
     pattern = """https?://[^\s<>"'`]+""",
@@ -446,29 +458,16 @@ object WishlistLinkImporter {
     enforcePublicHosts: Boolean = true
   ): FetchHtmlResult = withContext(Dispatchers.IO) {
     val cleanUrl = rawUrl.trim()
+    if (!cleanUrl.startsWith("https://", ignoreCase = true)) {
+      throw SecurityUrlBlockedException("Enlace inválido o no HTTPS (solo se permiten enlaces https://).")
+    }
     if (enforcePublicHosts && !verifyRemoteUrlSafeWithDns(cleanUrl, dnsLookup)) {
-      throw SecurityUrlBlockedException("Enlace no válido o no permitido (solo HTTP/HTTPS públicos).")
+      throw SecurityUrlBlockedException("Enlace no válido o no permitido (solo HTTPS público).")
     }
-    if (!enforcePublicHosts && !cleanUrl.lowercase(Locale.US).let { it.startsWith("http://") || it.startsWith("https://") }) {
-      throw SecurityUrlBlockedException("Enlace no válido (usa http:// o https://).")
+    if (!enforcePublicHosts && !isSafeRemoteUrlSyntax(cleanUrl)) {
+      throw SecurityUrlBlockedException("Enlace no válido (solo https://).")
     }
-
-    try {
-      executeHtmlRequest(cleanUrl, client, enforcePublicHosts, dnsLookup)
-    } catch (e: IOException) {
-      val msg = e.message.orEmpty().lowercase(Locale.US)
-      if (cleanUrl.startsWith("http://", ignoreCase = true) &&
-        (msg.contains("cleartext") || e is java.net.UnknownServiceException)
-      ) {
-        val upgraded = "https://" + cleanUrl.substringAfter("://")
-        if (enforcePublicHosts && !verifyRemoteUrlSafeWithDns(upgraded, dnsLookup)) {
-          throw SecurityUrlBlockedException("Enlace no válido o no permitido.")
-        }
-        executeHtmlRequest(upgraded, client, enforcePublicHosts, dnsLookup)
-      } else {
-        throw e
-      }
-    }
+    executeHtmlRequest(cleanUrl, client, enforcePublicHosts, dnsLookup)
   }
 
   private fun executeHtmlRequest(
@@ -481,14 +480,17 @@ object WishlistLinkImporter {
       .url(targetUrl)
       .header("User-Agent", USER_AGENT)
       .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-      .header("Accept-Language", "es-MX,es;q=0.9,en;q=0.8,ja;q=0.7")
+      .header("Accept-Language", "es-MX,es;q=0.9,en-US;q=0.8,en;q=0.7,ja;q=0.6")
+      .header("Upgrade-Insecure-Requests", "1")
       .get()
       .build()
 
     client.newCall(request).execute().use { response ->
       val finalUrl = response.request.url.toString()
-      if (enforcePublicHosts && !verifyRemoteUrlSafeWithDns(finalUrl, dnsLookup)) {
-        throw SecurityUrlBlockedException("La redirección apunta a una dirección no permitida.")
+      if (!finalUrl.startsWith("https://", ignoreCase = true) ||
+        (enforcePublicHosts && !verifyRemoteUrlSafeWithDns(finalUrl, dnsLookup))
+      ) {
+        throw SecurityUrlBlockedException("La redirección apunta a una dirección no HTTPS o no permitida.")
       }
 
       val body = response.body
@@ -573,7 +575,8 @@ object WishlistLinkImporter {
     delayMsBetweenSameDomain: Long = SAME_DOMAIN_DELAY_MS,
     onProgress: (current: Int, total: Int, currentUrl: String) -> Unit = { _, _, _ -> },
     storeCurrencyPrefs: StoreCurrencyPrefs? = null,
-    cookieJar: CookieJar? = null
+    cookieJar: CookieJar? = null,
+    allowBrowserCaptureFallback: Boolean = true
   ): List<ImportedWishlistDraft> {
     val cleanUrls = urls.map { it.trim() }.filter { it.isNotEmpty() }.take(MAX_BATCH_URLS)
     if (cleanUrls.isEmpty()) return emptyList()
@@ -604,6 +607,9 @@ object WishlistLinkImporter {
       waitSameDomainDelayIfNeeded(hostKey, lastHostFetchTimeMs, delayMsBetweenSameDomain)
 
       val draft = try {
+        if (!rawUrl.startsWith("https://", ignoreCase = true) || !isSafeRemoteUrlSyntax(rawUrl)) {
+          throw SecurityUrlBlockedException("Enlace inválido o no HTTPS (solo se permiten enlaces https://).")
+        }
         val fetched = activeFetcher(rawUrl)
         val fetchedHostKey = extractHostKey(fetched.finalUrl).ifBlank { hostKey }
         if (fetchedHostKey.isNotEmpty()) {
@@ -619,7 +625,10 @@ object WishlistLinkImporter {
           existingStores = existingStores,
           rule = rule
         )
-        var displayFinalUrl = fetched.finalUrl
+        if (parsed.title.isBlank() && parsed.price == null && parsed.releaseDate.isBlank()) {
+          throw NonHtmlResponseException("La página no contiene información legible")
+        }
+        val displayFinalUrl = fetched.finalUrl
 
         // Si es una de las 7 tiendas JPY y devolvió otra moneda, intentar a lo sumo 1 cambio seguro a JPY
         if (rule?.forceJpy == true && !parsed.currency.equals("JPY", ignoreCase = true)) {
@@ -747,38 +756,48 @@ object WishlistLinkImporter {
       } catch (cancel: CancellationException) {
         throw cancel
       } catch (e: Throwable) {
-        val friendlyReason = mapFetchErrorMessage(e)
+        val (friendlyReason, phaseCode) = mapFetchErrorWithPhaseCode(e)
         val norm = normalizeWishlistUrl(rawUrl)
         val rule = StoreParserRules.findRuleForUrl(rawUrl)
-        if (rule?.domain == "aliexpress.com" && (e is StoreBlockedException || friendlyReason == "La tienda bloqueó la lectura")) {
-          val existingMatch = existingByNormUrl[norm]
-          val batchMatchDraftId = seenInBatch[norm]
-          val isDup = existingMatch != null || batchMatchDraftId != null
-          val dupSource = when {
-            existingMatch != null -> "Ya existe en tus registros"
-            batchMatchDraftId != null -> "Repetido en este lote"
-            else -> null
-          }
-          val id = FinancialEngine.uid()
-          if (!isDup && norm.isNotBlank()) seenInBatch[norm] = id
+        val existingMatch = if (norm.isNotBlank()) existingByNormUrl[norm] else null
+        val batchMatchDraftId = if (norm.isNotBlank()) seenInBatch[norm] else null
+        val isDup = existingMatch != null || batchMatchDraftId != null
+        val dupSource = when {
+          existingMatch != null -> "Ya existe en tus registros"
+          batchMatchDraftId != null -> "Repetido en este lote"
+          else -> null
+        }
+        val id = FinancialEngine.uid()
+        if (!isDup && norm.isNotBlank()) {
+          seenInBatch[norm] = id
+        }
+
+        val canFallbackToBrowser = allowBrowserCaptureFallback &&
+          e !is SecurityUrlBlockedException &&
+          StoreWebViewPolicy.normalizeInitialWebViewUrl(rawUrl) != null
+
+        if (canFallbackToBrowser) {
+          val lockedJpy = rule?.forceJpy == true
           ImportedWishlistDraft(
             draftId = id,
             originalUrl = rawUrl,
             finalUrl = rawUrl,
             normalizedUrl = norm,
-            status = ImportDraftStatus.NEEDS_REVIEW,
+            status = ImportDraftStatus.NEEDS_BROWSER_CAPTURE,
             errorMessage = friendlyReason,
+            directFetchPhaseCode = phaseCode,
+            lastCapturePhaseDiagnostic = "Lectura directa falló ($phaseCode) → Listo para abrir navegador",
             type = defaultType,
             store = mapStoreFromUrl(rawUrl, existingStores),
-            currency = "MXN",
+            currency = if (lockedJpy) "JPY" else "",
             priceText = "",
             preorderDate = defaultPreorderDate,
             releaseDate = "",
-            isJpyLockedStore = false,
-            notes = "La tienda solicitó inicio de sesión o bloqueó la lectura. Usa 'Abrir tienda' o captura el producto manualmente.",
+            isJpyLockedStore = lockedJpy,
             reviewTitle = true,
             reviewPrice = true,
-            reviewCurrency = false,
+            reviewCurrency = lockedJpy,
+            reviewReason = friendlyReason,
             isDuplicate = isDup,
             duplicateExistingId = existingMatch?.id,
             duplicateMatchSource = dupSource,
@@ -786,16 +805,22 @@ object WishlistLinkImporter {
           )
         } else {
           ImportedWishlistDraft(
-            draftId = FinancialEngine.uid(),
+            draftId = id,
             originalUrl = rawUrl,
             finalUrl = rawUrl,
             normalizedUrl = norm,
             status = ImportDraftStatus.FAILED,
             errorMessage = friendlyReason,
+            directFetchPhaseCode = phaseCode,
+            lastCapturePhaseDiagnostic = "Lectura directa falló ($phaseCode)",
             type = defaultType,
             store = mapStoreFromUrl(rawUrl, existingStores),
             isJpyLockedStore = rule?.forceJpy == true,
-            preorderDate = defaultPreorderDate
+            preorderDate = defaultPreorderDate,
+            isDuplicate = isDup,
+            duplicateExistingId = existingMatch?.id,
+            duplicateMatchSource = dupSource,
+            duplicateResolution = DuplicateResolution.SKIP
           )
         }
       }
@@ -807,18 +832,20 @@ object WishlistLinkImporter {
   }
 
   /**
-   * Re-analiza el HTML obtenido desde el WebView integrado y actualiza un borrador existente
-   * aplicando exactamente las mismas reglas de tienda y protección JPY, sin guardar automáticamente.
+   * Re-analiza el HTML y/o el snapshot estructurado del DOM visible obtenido desde el WebView integrado,
+   * garantizando que lo detectado en el chip y lo pasado al borrador provengan de la misma extracción.
    */
   fun applyWebViewHtmlToDraft(
     existingDraft: ImportedWishlistDraft,
     pageUrl: String,
     html: String,
     existingWishlist: List<WishlistEntity>,
-    existingStores: List<String>
+    existingStores: List<String>,
+    extractedSnapshot: WebViewExtractedSnapshot? = null
   ): ImportedWishlistDraft {
     val effectiveUrl = pageUrl.trim().ifBlank {
-      existingDraft.finalUrl.ifBlank { existingDraft.originalUrl }
+      extractedSnapshot?.url?.trim()?.takeIf { it.isNotBlank() }
+        ?: existingDraft.finalUrl.ifBlank { existingDraft.originalUrl }
     }
     val rule = StoreParserRules.findRuleForUrl(effectiveUrl)
       ?: StoreParserRules.findRuleForUrl(existingDraft.originalUrl)
@@ -829,6 +856,55 @@ object WishlistLinkImporter {
       existingStores = existingStores,
       rule = rule
     )
+
+    if (extractedSnapshot != null) {
+      val snapProbe = StoreWebViewPolicy.resolveProbeFromSnapshot(
+        snapshot = extractedSnapshot,
+        isJpyLockedStore = rule?.forceJpy == true
+      )
+      val snapCurr = snapProbe.detectedCurrency?.trim()?.uppercase(Locale.US).orEmpty()
+      val snapPrice = snapProbe.detectedPriceDisplay?.let { raw ->
+        extractPriceFromVisibleText(raw, expectedCurrency = snapCurr.ifBlank { null })?.first
+          ?: parseLocalizedPrice(raw, expectedCurrency = snapCurr.ifBlank { null })
+      }?.takeIf { it > 0.0 }
+
+      if (parsed.title.isBlank() && extractedSnapshot.title.isNotBlank()) {
+        parsed = parsed.copy(title = extractedSnapshot.title, reviewTitle = false)
+      }
+      if (snapPrice != null && snapCurr.isNotBlank()) {
+        parsed = parsed.copy(
+          price = snapPrice,
+          currency = snapCurr,
+          reviewPrice = false,
+          reviewCurrency = false
+        )
+      }
+      if (parsed.releaseDate.isBlank() && extractedSnapshot.releaseDateText.isNotBlank()) {
+        parseReleaseDate(
+          extractedSnapshot.releaseDateText,
+          preferMonthDayOrder = rule?.preferMonthDayOrder == true
+        )?.let { rel ->
+          parsed = parsed.copy(
+            releaseDate = rel.isoDate,
+            releaseDateEstimated = rel.isEstimated,
+            releaseOriginalLabel = rel.originalLabel,
+            reviewDate = rel.requiresReview
+          )
+        }
+      }
+      if (parsed.imageUrl.isNullOrBlank() && extractedSnapshot.imageUrl.isNotBlank()) {
+        resolveImageUrl(extractedSnapshot.imageUrl, effectiveUrl)?.let { img ->
+          parsed = parsed.copy(imageUrl = img)
+        }
+      }
+      if (parsed.storeStatus.isNullOrBlank() && extractedSnapshot.storeStatusText.isNotBlank()) {
+        val status = extractStoreStatus(extractedSnapshot.storeStatusText, allowSimplePreorder = true)
+          ?: extractedSnapshot.storeStatusText.trim().takeIf { it.length <= 48 }
+        if (!status.isNullOrBlank()) {
+          parsed = parsed.copy(storeStatus = status)
+        }
+      }
+    }
 
     if (rule?.forceJpy == true && !parsed.currency.equals("JPY", ignoreCase = true)) {
       parsed = enforceNonJpyFallbackReview(
@@ -841,11 +917,140 @@ object WishlistLinkImporter {
         price = null,
         currency = "JPY",
         reviewPrice = true,
-        reviewCurrency = true
+        reviewCurrency = true,
+        reviewReason = if (extractedSnapshot?.priceText?.contains("¥") == true) {
+          "La página se ve en ${extractedSnapshot.priceText} pero no pude leer el bloque del precio"
+        } else {
+          "No se pudo leer el precio en yenes (JPY)"
+        }
       )
+    } else if (parsed.price == null) {
+      val reason = when {
+        extractedSnapshot?.priceText?.isNotBlank() == true ->
+          "La página se ve en ${extractedSnapshot.priceText} pero no pude leer el bloque del precio"
+        rule?.forceJpy == true -> "Falta leer el precio en JPY"
+        else -> "Falta el precio del producto"
+      }
+      parsed = parsed.copy(reviewReason = parsed.reviewReason ?: reason)
+    } else if (parsed.reviewDate && parsed.reviewReason.isNullOrBlank()) {
+      parsed = parsed.copy(reviewReason = "Falta confirmar la fecha de lanzamiento")
     }
 
-    val finalNorm = normalizeWishlistUrl(effectiveUrl)
+    val edited = existingDraft.userEditedFields
+    val keepManualTitle = "title" in edited && existingDraft.title.isNotBlank()
+    val mergedTitle = if (keepManualTitle) {
+      existingDraft.title
+    } else {
+      parsed.title.ifBlank { existingDraft.title }
+    }
+
+    val keepManualStore = "store" in edited && existingDraft.store.isNotBlank()
+    val mergedStore = if (keepManualStore) {
+      existingDraft.store
+    } else {
+      parsed.store.ifBlank { existingDraft.store }
+    }
+
+    val keepManualCurrency = "currency" in edited && existingDraft.currency.isNotBlank() && rule?.forceJpy != true
+    val mergedCurrency = when {
+      rule?.forceJpy == true -> "JPY"
+      keepManualCurrency -> existingDraft.currency.trim().uppercase(Locale.US)
+      else -> parsed.currency.ifBlank { existingDraft.currency }.trim().uppercase(Locale.US)
+    }
+
+    val manualNumericPrice = existingDraft.parsedPrice?.takeIf { it > 0.0 }
+    val keepManualPrice = "price" in edited &&
+      existingDraft.priceText.isNotBlank() &&
+      manualNumericPrice != null &&
+      !existingDraft.reviewPrice
+    val mergedPrice = if (keepManualPrice) {
+      manualNumericPrice
+    } else {
+      parsed.price
+    }
+    val mergedPriceText = if (keepManualPrice) {
+      existingDraft.priceText
+    } else {
+      mergedPrice?.let { formatExtractedPrice(it, mergedCurrency) } ?: ""
+    }
+
+    val keepManualReleaseDate = "releaseDate" in edited && existingDraft.releaseDate.isNotBlank()
+    val mergedReleaseDate = if (keepManualReleaseDate) {
+      existingDraft.releaseDate
+    } else {
+      parsed.releaseDate.ifBlank { existingDraft.releaseDate }
+    }
+    val mergedReleaseDateEstimated = if (keepManualReleaseDate) {
+      existingDraft.releaseDateEstimated
+    } else {
+      parsed.releaseDateEstimated
+    }
+    val mergedReleaseOriginalLabel = if (keepManualReleaseDate) {
+      existingDraft.releaseOriginalLabel
+    } else {
+      parsed.releaseOriginalLabel
+    }
+
+    val keepManualPreorderDate = "preorderDate" in edited && existingDraft.preorderDate.isNotBlank()
+    val mergedPreorderDate = if (keepManualPreorderDate) {
+      existingDraft.preorderDate
+    } else {
+      existingDraft.preorderDate.trim().ifBlank { FinancialEngine.todayISO() }
+    }
+
+    val keepManualUrl = "url" in edited && existingDraft.finalUrl.isNotBlank()
+    val normalizedTargetUrl = normalizeWishlistUrl(effectiveUrl).ifBlank { effectiveUrl }
+    val mergedUrl = if (keepManualUrl) existingDraft.finalUrl else normalizedTargetUrl
+
+    val keepManualImage = "imageUrl" in edited && !existingDraft.imageUrl.isNullOrBlank()
+    val mergedImageUrl = if (keepManualImage) {
+      existingDraft.imageUrl
+    } else {
+      parsed.imageUrl?.takeIf { it.isNotBlank() } ?: existingDraft.imageUrl
+    }
+
+    val keepManualNotes = "notes" in edited && existingDraft.notes.isNotBlank()
+    val mergedNotes = if (keepManualNotes) {
+      existingDraft.notes
+    } else {
+      val baseNote = if (!existingDraft.directFetchPhaseCode.isNullOrBlank() ||
+        existingDraft.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE
+      ) {
+        appendNote(parsed.notes, "Capturado desde navegador; lectura directa falló")
+      } else {
+        parsed.notes
+      }
+      baseNote
+    }
+
+    val missingFields = mutableListOf<String>()
+    if (mergedTitle.isBlank()) missingFields.add("Título")
+    if (mergedPrice == null || mergedPrice <= 0.0) missingFields.add("Precio")
+    if (mergedCurrency.isBlank() || !WishlistCurrency.isValid(mergedCurrency)) {
+      if ("Moneda" !in missingFields) missingFields.add("Moneda")
+    }
+    val enforceReleaseDateForPreorder = existingDraft.type == "PREORDER" && (
+      extractedSnapshot != null ||
+        existingDraft.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE ||
+        existingDraft.captureRetryAttempted ||
+        extractedSnapshot?.captureRetryAttempted == true
+      )
+    val baseReviewDate = if (keepManualReleaseDate) false else parsed.reviewDate
+    val effectiveReviewDate = baseReviewDate ||
+      (enforceReleaseDateForPreorder && mergedReleaseDate.isBlank())
+    if (enforceReleaseDateForPreorder && mergedReleaseDate.isBlank()) {
+      missingFields.add("Fecha de lanzamiento")
+    }
+
+    val mergedReviewReason = if (parsed.reviewReason.isNullOrBlank() && missingFields.isNotEmpty()) {
+      "Faltó capturar: ${missingFields.joinToString(", ")}. Se conservaron los demás datos."
+    } else if (missingFields.isEmpty() && !keepManualPrice && parsed.price != null) {
+      null
+    } else {
+      parsed.reviewReason
+    }
+
+    val finalNorm = normalizeWishlistUrl(mergedUrl)
     val existingByNormUrl = existingWishlist
       .filter { it.url.isNotBlank() }
       .associateBy { normalizeWishlistUrl(it.url) }
@@ -853,34 +1058,64 @@ object WishlistLinkImporter {
     val isDup = existingMatch != null
     val dupSource = if (existingMatch != null) "Ya existe en tus registros" else null
 
-    val priceStr = parsed.price?.let { formatExtractedPrice(it, parsed.currency) } ?: ""
-    val hasAnyReview = parsed.reviewTitle || parsed.reviewPrice || parsed.reviewCurrency || parsed.reviewDate
-    val status = if (hasAnyReview || parsed.title.isBlank() || parsed.price == null || parsed.currency.isBlank()) {
+    val effectiveReviewTitle = mergedTitle.isBlank()
+    val effectiveReviewPrice = if (keepManualPrice) false else (parsed.reviewPrice || mergedPrice == null)
+    val effectiveReviewCurrency = if (keepManualCurrency) false else (parsed.reviewCurrency || mergedCurrency.isBlank())
+
+    val hasAnyReview = effectiveReviewTitle ||
+      effectiveReviewPrice ||
+      effectiveReviewCurrency ||
+      effectiveReviewDate ||
+      missingFields.isNotEmpty()
+    val status = if (hasAnyReview || mergedTitle.isBlank() || mergedPrice == null || mergedCurrency.isBlank()) {
       ImportDraftStatus.NEEDS_REVIEW
     } else {
       ImportDraftStatus.READY
     }
 
+    val phaseDiagnostic = StoreWebViewPolicy.buildPostCaptureDiagnostic(
+      directFetchPhaseCode = existingDraft.directFetchPhaseCode,
+      price = mergedPrice,
+      currency = mergedCurrency,
+      releaseDate = mergedReleaseDate,
+      isReady = (status == ImportDraftStatus.READY),
+      reviewReason = mergedReviewReason
+    )
+
+    val captureSummary = StoreWebViewPolicy.buildCaptureSummary(
+      title = mergedTitle,
+      price = mergedPrice,
+      currency = mergedCurrency,
+      releaseDate = mergedReleaseDate,
+      imageUrl = mergedImageUrl
+    )
+
     return existingDraft.copy(
-      finalUrl = effectiveUrl,
+      finalUrl = mergedUrl,
       normalizedUrl = finalNorm,
       status = status,
       errorMessage = null,
-      title = parsed.title.ifBlank { existingDraft.title },
-      store = parsed.store.ifBlank { existingDraft.store },
-      priceText = priceStr,
-      currency = parsed.currency,
-      releaseDate = parsed.releaseDate,
-      releaseDateEstimated = parsed.releaseDateEstimated,
-      releaseOriginalLabel = parsed.releaseOriginalLabel,
-      storeStatus = parsed.storeStatus,
+      lastCapturePhaseDiagnostic = phaseDiagnostic,
+      lastCaptureSummary = captureSummary,
+      missingCaptureFields = missingFields,
+      captureRetryAttempted = existingDraft.captureRetryAttempted || (extractedSnapshot?.captureRetryAttempted == true),
+      title = mergedTitle,
+      store = mergedStore,
+      priceText = mergedPriceText,
+      currency = mergedCurrency,
+      preorderDate = mergedPreorderDate,
+      releaseDate = mergedReleaseDate,
+      releaseDateEstimated = mergedReleaseDateEstimated,
+      releaseOriginalLabel = mergedReleaseOriginalLabel,
+      storeStatus = parsed.storeStatus ?: existingDraft.storeStatus,
       isJpyLockedStore = rule?.forceJpy == true,
-      imageUrl = parsed.imageUrl ?: existingDraft.imageUrl,
-      notes = parsed.notes,
-      reviewTitle = parsed.title.isBlank(),
-      reviewPrice = parsed.reviewPrice || parsed.price == null,
-      reviewCurrency = parsed.reviewCurrency || parsed.currency.isBlank(),
-      reviewDate = parsed.reviewDate,
+      imageUrl = mergedImageUrl,
+      notes = mergedNotes,
+      reviewTitle = effectiveReviewTitle,
+      reviewPrice = effectiveReviewPrice,
+      reviewCurrency = effectiveReviewCurrency,
+      reviewDate = effectiveReviewDate,
+      reviewReason = mergedReviewReason,
       isDuplicate = isDup,
       duplicateExistingId = existingMatch?.id,
       duplicateMatchSource = dupSource
@@ -938,6 +1173,14 @@ object WishlistLinkImporter {
     seenPrice: Double?,
     seenCurrency: String
   ): ParsedHtmlProduct {
+    val cleanCurr = seenCurrency.ifBlank { "otra moneda" }
+    val reason = if (seenPrice != null && seenPrice > 0.0 && seenCurrency.isNotBlank() && seenCurrency != "JPY") {
+      "La tienda sigue en $cleanCurr (${formatExtractedPrice(seenPrice, cleanCurr)})"
+    } else if (seenCurrency.isNotBlank() && seenCurrency != "JPY") {
+      "La tienda sigue en $cleanCurr"
+    } else {
+      "La tienda no mostró el precio en yenes (JPY)"
+    }
     val warning = if (seenPrice != null && seenPrice > 0.0 && seenCurrency.isNotBlank() && seenCurrency != "JPY") {
       "Precio visto en $seenCurrency: ${formatExtractedPrice(seenPrice, seenCurrency)}, no es el precio en yenes."
     } else {
@@ -949,7 +1192,8 @@ object WishlistLinkImporter {
       currency = "JPY",
       notes = mergedNotes,
       reviewPrice = true,
-      reviewCurrency = true
+      reviewCurrency = true,
+      reviewReason = reason
     )
   }
 
@@ -969,24 +1213,48 @@ object WishlistLinkImporter {
     }
   }
 
-  fun mapFetchErrorMessage(error: Throwable): String {
+  fun mapFetchErrorWithPhaseCode(error: Throwable): Pair<String, String> {
     return when (error) {
-      is StoreBlockedException -> error.message ?: "La tienda bloqueó la lectura"
-      is SecurityUrlBlockedException -> error.message ?: "Enlace no válido o no permitido"
-      is NonHtmlResponseException -> error.message ?: "La página no contiene información legible"
-      is HttpStatusFailureException -> error.message ?: "No se pudo leer la página"
-      is SocketTimeoutException, is UnknownHostException, is java.net.ConnectException ->
-        "No se pudo conectar con la tienda"
+      is StoreBlockedException -> {
+        val msg = error.message ?: "La tienda bloqueó la lectura"
+        val code = when {
+          msg.contains("403") -> "403"
+          msg.contains("429") -> "429"
+          msg.contains("503") -> "503"
+          else -> "Bloqueo"
+        }
+        msg to code
+      }
+      is SecurityUrlBlockedException ->
+        (error.message ?: "Enlace inválido o no HTTPS") to "Enlace no HTTPS / inválido"
+      is NonHtmlResponseException ->
+        (error.message ?: "La página no contiene información legible") to "Sin datos"
+      is HttpStatusFailureException -> {
+        val msg = error.message ?: "La tienda respondió con error HTTP ${error.code}"
+        msg to "HTTP ${error.code}"
+      }
+      is SocketTimeoutException ->
+        "No se pudo conectar con la tienda" to "Timeout"
+      is UnknownHostException, is java.net.ConnectException ->
+        "No se pudo conectar con la tienda" to "Sin conexión"
       else -> {
         val msg = error.message.orEmpty().lowercase(Locale.US)
         when {
-          msg.contains("timeout") || msg.contains("failed to connect") -> "No se pudo conectar con la tienda"
-          msg.contains("403") || msg.contains("429") || msg.contains("captcha") -> "La tienda bloqueó la lectura"
-          else -> error.message?.takeIf { it.isNotBlank() } ?: "No se pudo leer este enlace"
+          msg.contains("timeout") -> "No se pudo conectar con la tienda" to "Timeout"
+          msg.contains("failed to connect") || msg.contains("unable to resolve host") ->
+            "No se pudo conectar con la tienda" to "Sin conexión"
+          msg.contains("403") -> "La tienda bloqueó la lectura (403)" to "403"
+          msg.contains("429") -> "La tienda bloqueó la lectura (429)" to "429"
+          msg.contains("captcha") || msg.contains("cloudflare") ->
+            "La tienda bloqueó la lectura" to "Bloqueo"
+          else ->
+            (error.message?.takeIf { it.isNotBlank() } ?: "No se pudo leer este enlace") to "Error de lectura"
         }
       }
     }
   }
+
+  fun mapFetchErrorMessage(error: Throwable): String = mapFetchErrorWithPhaseCode(error).first
 
   fun recomputeDuplicateFlags(
     drafts: List<ImportedWishlistDraft>,
@@ -1355,26 +1623,81 @@ object WishlistLinkImporter {
     val docTitle = doc.title().trim()
     val title = listOf(containerTitle, h1Title, ogTitle, docTitle).firstOrNull { it.isNotBlank() }.orEmpty()
 
-    val metaPriceRaw = metaContent(doc, "property", "product:price:amount")
-      ?: metaContent(doc, "property", "og:price:amount")
-      ?: block.container.selectFirst("[itemprop=price], .our_price_display")?.let { el ->
-        el.attr("content").takeIf { it.isNotBlank() } ?: el.text()
-      }
-    val metaCurrencyRaw = metaContent(doc, "property", "product:price:currency")
-      ?: metaContent(doc, "property", "og:price:currency")
-      ?: block.container.selectFirst("[itemprop=priceCurrency]")?.let { el ->
-        el.attr("content").takeIf { it.isNotBlank() } ?: el.text()
+    // 1. Prioridad absoluta al bloque visible del DOM (texto visible antes que atributo content o meta vieja)
+    val ninNinVisibleSelectors = listOf(
+      "#our_price_display",
+      ".product_layout_top_prices .current-price",
+      ".product-prices .current-price",
+      ".current-price [itemprop=price]",
+      "[itemprop=price]",
+      ".our_price_display"
+    )
+    val selectedCurrencyLabel = doc.selectFirst("#setCurrency li.selected, #setCurrency_mobile li.selected")
+      ?.text()?.let { selTxt ->
+        when {
+          selTxt.contains("JPY", ignoreCase = true) || selTxt.contains("¥") || selTxt.contains("yen", ignoreCase = true) -> "JPY"
+          selTxt.contains("USD", ignoreCase = true) || selTxt.contains("US$", ignoreCase = true) -> "USD"
+          selTxt.contains("MXN", ignoreCase = true) || selTxt.contains("MX$", ignoreCase = true) -> "MXN"
+          selTxt.contains("EUR", ignoreCase = true) || selTxt.contains("€") -> "EUR"
+          else -> null
+        }
       }
 
-    var currency = normalizeCurrencyCode(metaCurrencyRaw).orEmpty()
-    var price = metaPriceRaw?.let { parseLocalizedPrice(it, currency.ifBlank { null }) }?.takeIf { it > 0.0 }
+    var domVisiblePair: Pair<Double, String?>? = null
+    for (sel in ninNinVisibleSelectors) {
+      val el = block.container.selectFirst(sel) ?: doc.selectFirst(sel) ?: continue
+      val rawVis = el.text().trim().ifBlank { el.attr("content").trim() }
+      if (rawVis.isBlank()) continue
+      val parsedVis = extractPriceFromVisibleText(rawVis, expectedCurrency = selectedCurrencyLabel)
+      if (parsedVis != null && parsedVis.first > 0.0) {
+        val resolvedCurr = parsedVis.second ?: selectedCurrencyLabel
+        domVisiblePair = parsedVis.first to resolvedCurr
+        break
+      }
+      val numericOnly = parseLocalizedPrice(rawVis, expectedCurrency = selectedCurrencyLabel)?.takeIf { it > 0.0 }
+      if (numericOnly != null && selectedCurrencyLabel != null) {
+        domVisiblePair = numericOnly to selectedCurrencyLabel
+        break
+      }
+    }
+
+    // 2. Meta y JSON-LD siempre como pares (jamás mezclar monto de una fuente con moneda de otra)
+    val metaCurrency = normalizeCurrencyCode(
+      metaContent(doc, "property", "product:price:currency")
+        ?: metaContent(doc, "property", "og:price:currency")
+        ?: block.container.selectFirst("[itemprop=priceCurrency]")?.let { el ->
+          el.attr("content").takeIf { it.isNotBlank() } ?: el.text()
+        }
+    )
+    val metaPrice = (metaContent(doc, "property", "product:price:amount")
+      ?: metaContent(doc, "property", "og:price:amount"))
+      ?.let { parseLocalizedPrice(it, metaCurrency) }
+      ?.takeIf { it > 0.0 }
+
+    val jsonLd = extractFromJsonLd(doc, pageUrl)
+
+    var currency = ""
+    var price: Double? = null
     var reviewPrice = false
     var reviewCurrency = false
 
-    if (price == null || currency.isBlank()) {
-      val jsonLd = extractFromJsonLd(doc, pageUrl)
-      if (currency.isBlank() && jsonLd.currency.isNotBlank()) currency = jsonLd.currency
-      if (price == null && jsonLd.price != null) price = jsonLd.price
+    // Regla ante conflicto: visible DOM manda sobre meta vieja
+    when {
+      domVisiblePair != null && !domVisiblePair.second.isNullOrBlank() -> {
+        price = domVisiblePair.first
+        currency = domVisiblePair.second.orEmpty()
+      }
+      jsonLd.price != null && jsonLd.price > 0.0 && jsonLd.currency.isNotBlank() -> {
+        price = jsonLd.price
+        currency = jsonLd.currency
+      }
+      metaPrice != null && metaCurrValid(metaCurrency) -> {
+        price = metaPrice
+        currency = metaCurrency.orEmpty()
+      }
+      domVisiblePair != null -> {
+        price = domVisiblePair.first
+      }
     }
 
     val ogImage = resolveImageUrl(
@@ -1394,9 +1717,13 @@ object WishlistLinkImporter {
     if ((price == null || currency.isBlank()) && block.cleanedText.isNotBlank()) {
       val fallbackPrice = extractPriceFromVisibleText(block.cleanedText, expectedCurrency = "JPY")
       if (fallbackPrice != null) {
-        if (price == null) price = fallbackPrice.first
-        if (currency.isBlank()) currency = fallbackPrice.second.orEmpty()
-        reviewPrice = price == null
+        if (price == null) {
+          price = fallbackPrice.first
+          currency = fallbackPrice.second.orEmpty()
+        } else if (currency.isBlank() && !fallbackPrice.second.isNullOrBlank()) {
+          currency = fallbackPrice.second.orEmpty()
+        }
+        reviewPrice = false
         if (currency.isBlank()) reviewCurrency = true
       }
     }
@@ -1434,10 +1761,13 @@ object WishlistLinkImporter {
     )
   }
 
+  private fun metaCurrValid(curr: String?): Boolean = !curr.isNullOrBlank()
+
   private fun extractNinNinReleaseDate(doc: Document, cleanedBlockText: String): ParsedReleaseDate? {
     val priorityContainers = listOf(
       ".preorder_date_box .status-box-date",
       ".preorder_date_box",
+      ".product_layout_top_prices",
       "#availability",
       ".availability",
       "#availability_value",
@@ -1447,6 +1777,7 @@ object WishlistLinkImporter {
       ".product-information",
       "#product_reference",
       ".pb-center-column",
+      "#center_column",
       "main"
     )
     val candidateTexts = mutableListOf<String>()
@@ -1459,19 +1790,19 @@ object WishlistLinkImporter {
     val cleanedNoTrap = stripTrapDatePhrases(cleanedBlockText)
     if (cleanedNoTrap.isNotBlank()) candidateTexts.add(cleanedNoTrap)
 
-    // Prioridad 1 en Nin-Nin: fecha directa en .preorder_date_box .status-box-date o etiqueta PRE-ORDER
+    // Prioridad 1 en Nin-Nin: fecha directa en .preorder_date_box .status-box-date o etiqueta PRE-ORDER (DD/MM/AAAA o AAAA/MM/DD)
     doc.selectFirst(".preorder_date_box .status-box-date")?.text()?.trim()?.let { statusDate ->
-      parseReleaseDate(statusDate)?.let { return it }
+      parseReleaseDate(statusDate, preferMonthDayOrder = false)?.let { return it }
     }
     val preOrderRegex = Regex(
-      """PRE[\s-]*ORDER\s*[:\-]?\s*([0-9]{4}\s*[/\-]\s*[0-9]{1,2}(?:\s*[/\-]\s*[0-9]{1,2})?)""",
+      """PRE[\s-]*ORDER\s*[:\-]?\s*([0-9]{1,4}\s*[/\-]\s*[0-9]{1,2}(?:\s*[/\-]\s*[0-9]{2,4})?)""",
       RegexOption.IGNORE_CASE
     )
     for (text in candidateTexts) {
       val match = preOrderRegex.find(text)
       if (match != null) {
         val snippet = match.groupValues.getOrNull(1).orEmpty().trim()
-        parseReleaseDate(snippet)?.let { return it }
+        parseReleaseDate(snippet, preferMonthDayOrder = false)?.let { return it }
       }
     }
 
@@ -1484,11 +1815,11 @@ object WishlistLinkImporter {
       val match = releaseDateRegex.find(text)
       if (match != null) {
         val snippet = match.groupValues.getOrNull(1).orEmpty().trim()
-        parseReleaseDate(snippet)?.let { return it }
+        parseReleaseDate(snippet, preferMonthDayOrder = false)?.let { return it }
       }
     }
 
-    return extractReleaseDateFromVisibleText(cleanedNoTrap)
+    return extractReleaseDateFromVisibleText(cleanedNoTrap, preferMonthDayOrder = false)
   }
 
   private fun cleanStoreDocumentTitle(rawTitle: String, rule: StoreRule?): String {
@@ -1525,7 +1856,7 @@ object WishlistLinkImporter {
     return when (rule.domain) {
       "1999.co.jp" -> {
         val el = container.selectFirst(".c-product-detail__info-price-element")
-        val raw = el?.attr("content")?.ifBlank { el.text() } ?: el?.text()
+        val raw = el?.text()?.trim()?.ifBlank { el.attr("content") }
         raw?.let {
           extractPriceFromVisibleText(it, expectedCurrency = "JPY")
             ?: parseLocalizedPrice(it, expectedCurrency = "JPY")?.let { p -> p to "JPY" }
@@ -1533,7 +1864,7 @@ object WishlistLinkImporter {
       }
       "amiami.com" -> {
         val el = container.selectFirst(".item-detail__price_selling-price")
-        val raw = el?.let { stripNonProductPriceNoise(it.attr("content").ifBlank { it.text() }) }
+        val raw = el?.let { stripNonProductPriceNoise(it.text().trim().ifBlank { it.attr("content") }) }
         raw?.let {
           extractPriceFromVisibleText(it, expectedCurrency = "JPY")
             ?: parseLocalizedPrice(it, expectedCurrency = "JPY")?.let { p -> p to "JPY" }
@@ -1541,47 +1872,52 @@ object WishlistLinkImporter {
       }
       "hlj.com" -> {
         val el = container.selectFirst("#buynow_item_price, .product-info p.price, p.price, .price-box [itemprop=price], [itemprop=price]")
-        val raw = el?.let { stripNonProductPriceNoise(it.attr("content").ifBlank { it.text() }) }
+        val raw = el?.let { stripNonProductPriceNoise(it.text().trim().ifBlank { it.attr("content") }) }
         val currencyMeta = metaContent(doc, "property", "product:price:currency")
           ?: container.selectFirst("[itemprop=priceCurrency]")?.let { c ->
-            c.attr("content").ifBlank { c.text() }
+            c.text().trim().ifBlank { c.attr("content") }
           }
         val currCode = normalizeCurrencyCode(currencyMeta)
         if (!raw.isNullOrBlank()) {
-          val fromText = extractPriceFromVisibleText(raw, expectedCurrency = currCode ?: defaultExpected)
-          if (fromText != null) {
-            fromText.first to (fromText.second ?: currCode)
+          val fromText = extractPriceFromVisibleText(raw, expectedCurrency = null)
+          if (fromText != null && fromText.second != null) {
+            fromText.first to fromText.second
           } else {
             parseLocalizedPrice(raw, expectedCurrency = currCode ?: defaultExpected)?.let { p -> p to currCode }
           }
         } else null
       }
       "hobby-genki.com" -> {
+        val el = container.selectFirst(".current-price [itemprop=price], .current-price, [itemprop=price]")
+        val raw = el?.text()?.trim()?.ifBlank { el.attr("content") }
+        val domFound = raw?.let {
+          extractPriceFromVisibleText(it, expectedCurrency = null)
+            ?: parseLocalizedPrice(it, expectedCurrency = defaultExpected)?.let { p ->
+              val c = if (it.contains("¥") || it.contains("￥")) "JPY" else null
+              p to c
+            }
+        }
+        if (domFound != null && !domFound.second.isNullOrBlank()) return domFound
         val metaAmt = metaContent(doc, "property", "product:price:amount")
         val metaCurr = normalizeCurrencyCode(metaContent(doc, "property", "product:price:currency"))
-        val pMeta = metaAmt?.let { parseLocalizedPrice(it, metaCurr ?: "JPY") }?.takeIf { it > 0.0 }
-        if (pMeta != null) return pMeta to metaCurr
-        val el = container.selectFirst(".current-price [itemprop=price], .current-price, [itemprop=price]")
-        val raw = el?.attr("content")?.ifBlank { el.text() }
-        raw?.let {
-          extractPriceFromVisibleText(it, expectedCurrency = defaultExpected)
-            ?: parseLocalizedPrice(it, expectedCurrency = defaultExpected)?.let { p -> p to null }
-        }
+        val pMeta = metaAmt?.let { parseLocalizedPrice(it, metaCurr) }?.takeIf { it > 0.0 }
+        if (pMeta != null && metaCurr != null) pMeta to metaCurr else domFound
       }
       "yoyakunow.com" -> {
         val el = container.selectFirst(".product-price .current-price, [itemprop=price]")
-        val raw = el?.attr("content")?.ifBlank { el.text() }
-        val metaAmt = metaContent(doc, "property", "product:price:amount")
-        val metaCurr = normalizeCurrencyCode(metaContent(doc, "property", "product:price:currency"))
+        val raw = el?.text()?.trim()?.ifBlank { el.attr("content") }
         val fromEl = raw?.let {
-          extractPriceFromVisibleText(it, expectedCurrency = metaCurr ?: "JPY")
-            ?: parseLocalizedPrice(it, expectedCurrency = metaCurr ?: "JPY")?.let { p ->
-              p to (metaCurr ?: if (it.contains("¥") || it.contains("￥")) "JPY" else null)
+          extractPriceFromVisibleText(it, expectedCurrency = null)
+            ?: parseLocalizedPrice(it, expectedCurrency = defaultExpected)?.let { p ->
+              val c = if (it.contains("¥") || it.contains("￥")) "JPY" else null
+              p to c
             }
         }
-        if (fromEl != null) return fromEl
-        val pMeta = metaAmt?.let { parseLocalizedPrice(it, metaCurr ?: "JPY") }?.takeIf { it > 0.0 }
-        if (pMeta != null) pMeta to metaCurr else null
+        if (fromEl != null && !fromEl.second.isNullOrBlank()) return fromEl
+        val metaAmt = metaContent(doc, "property", "product:price:amount")
+        val metaCurr = normalizeCurrencyCode(metaContent(doc, "property", "product:price:currency"))
+        val pMeta = metaAmt?.let { parseLocalizedPrice(it, metaCurr) }?.takeIf { it > 0.0 }
+        if (pMeta != null && metaCurr != null) pMeta to metaCurr else fromEl
       }
       else -> null
     }

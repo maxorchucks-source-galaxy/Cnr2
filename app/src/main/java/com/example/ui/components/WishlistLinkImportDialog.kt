@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -13,17 +15,18 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +35,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Link
@@ -49,10 +53,14 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,8 +73,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,10 +86,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import com.example.domain.DirectFetchFallbackMode
 import com.example.domain.DuplicateResolution
 import com.example.domain.ImportDraftStatus
 import com.example.domain.ImportedWishlistDraft
+import com.example.domain.JpySwitchActionResult
+import com.example.domain.StoreWebViewMode
 import com.example.domain.StoreWebViewPolicy
+import com.example.domain.WebViewExtractedSnapshot
+import com.example.domain.WebViewPageProbeResult
 import com.example.domain.WishlistCurrency
 import com.example.domain.WishlistLinkImporter
 import com.example.domain.WishlistStoreAutocomplete
@@ -162,8 +180,32 @@ fun WishlistLinkImportDialog(
   onOpenDraftWebView: (String) -> Unit = {},
   onCloseDraftWebView: () -> Unit = {},
   onUseWebViewPageHtml: (draftId: String, pageUrl: String, html: String, cookieHeader: String?) -> Unit = { _, _, _, _ -> },
+  onUseWebViewPageData: (
+    draftId: String,
+    pageUrl: String,
+    html: String,
+    cookieHeader: String?,
+    extractedSnapshot: WebViewExtractedSnapshot?
+  ) -> Unit = { draftId, pageUrl, html, cookieHeader, _ ->
+    onUseWebViewPageHtml(draftId, pageUrl, html, cookieHeader)
+  },
   getStoreCurrencyCookiesForUrl: (String) -> List<Cookie> = { emptyList() },
-  webViewTestHtmlProvider: ((ImportedWishlistDraft) -> Triple<String, String, String?>)? = null
+  onForgetStoreCurrency: (pageUrl: String) -> Unit = {},
+  resolveStoreWebViewMode: (pageUrl: String, draftCurrency: String?) -> StoreWebViewMode = { url, curr ->
+    StoreWebViewPolicy.resolveDefaultViewMode(url, curr, null)
+  },
+  onSaveStoreWebViewMode: (pageUrl: String, mode: StoreWebViewMode) -> Unit = { _, _ -> },
+  onFallbackModeChanged: (DirectFetchFallbackMode) -> Unit = {},
+  onAutoCaptureChanged: (Boolean) -> Unit = {},
+  onStartBrowserQueue: () -> Unit = {},
+  onOpenNextQueuedDraft: () -> Unit = {},
+  onSkipQueuedDraft: (String?) -> Unit = {},
+  onCancelBrowserQueue: () -> Unit = {},
+  onSyncCurrencyCookies: (pageUrl: String, cookieHeader: String?) -> Unit = { _, _ -> },
+  webViewTestHtmlProvider: ((ImportedWishlistDraft) -> Triple<String, String, String?>)? = null,
+  webViewTestJpySwitchExecutor: ((ImportedWishlistDraft, StoreWebViewMode) -> JpySwitchActionResult)? = null,
+  webViewTestPageProbeOverride: ((ImportedWishlistDraft) -> WebViewPageProbeResult)? = null,
+  webViewTestSnapshotProvider: ((ImportedWishlistDraft) -> Pair<WebViewExtractedSnapshot?, String>)? = null
 ) {
   val dismissAllowed = !state.isFetching
   val validSaveCount = remember(state.drafts) { state.drafts.count { it.isValidToSave } }
@@ -180,83 +222,169 @@ fun WishlistLinkImportDialog(
       dismissOnClickOutside = false
     )
   ) {
+    val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+    SideEffect {
+      dialogWindow?.let { win ->
+        WindowCompat.setDecorFitsSystemWindows(win, false)
+        win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        @Suppress("DEPRECATION")
+        win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+      }
+    }
+
     Box(
       modifier = Modifier
         .fillMaxSize()
-        .systemBarsPadding()
-        .imePadding()
-        .padding(horizontal = 12.dp, vertical = 16.dp),
+        .windowInsetsPadding(WindowInsets.safeDrawing)
+        .padding(horizontal = 10.dp, vertical = 12.dp),
       contentAlignment = Alignment.Center
     ) {
       Surface(
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 720.dp)
-          .fillMaxHeight(0.94f),
+          .fillMaxHeight(0.96f),
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         tonalElevation = 6.dp
       ) {
-        Column(
+        Scaffold(
           modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 14.dp)
-        ) {
-          // Header
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = if (state.hasParsedBatch) {
-                  "Revisar enlaces (${state.drafts.size})"
-                } else {
-                  "Importar desde enlace"
-                },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.ExtraBold
-              )
-              Text(
-                text = if (state.hasParsedBatch) {
-                  "Edita cualquier dato antes de confirmar. Nada se guarda solo."
-                } else {
-                  "Pega hasta 20 enlaces de tiendas. Todo pasará a vista previa editable."
-                },
-                fontSize = 11.5.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-              )
-            }
-            IconButton(
-              onClick = { if (dismissAllowed) onDismiss() },
-              enabled = dismissAllowed,
-              modifier = Modifier
-                .size(48.dp)
-                .testTag("close_link_importer_button")
-            ) {
-              Icon(Icons.Default.Close, contentDescription = "Cerrar importador")
-            }
-          }
-
-          HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-
-          // Main Content
-          if (!state.hasParsedBatch) {
-            val detectedUrls = remember(state.rawUrlsText) {
-              WishlistLinkImporter.extractUrlsFromText(
-                state.rawUrlsText,
-                maxUrls = WishlistLinkImporter.MAX_BATCH_URLS + 1
-              )
-            }
+            .testTag("link_import_dialog_scaffold"),
+          containerColor = MaterialTheme.colorScheme.surface,
+          contentWindowInsets = WindowInsets(0, 0, 0, 0),
+          topBar = {
             Column(
               modifier = Modifier
-                .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-              verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(start = 16.dp, end = 12.dp, top = 12.dp)
             ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = if (state.hasParsedBatch) {
+                      "Revisar enlaces (${state.drafts.size})"
+                    } else {
+                      "Importar desde enlace"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.ExtraBold
+                  )
+                  Text(
+                    text = if (state.hasParsedBatch) {
+                      "Edita cualquier dato antes de confirmar. Nada se guarda solo."
+                    } else {
+                      "Pega hasta 20 enlaces de tiendas. Todo pasará a vista previa editable."
+                    },
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                  )
+                }
+                IconButton(
+                  onClick = { if (dismissAllowed) onDismiss() },
+                  enabled = dismissAllowed,
+                  modifier = Modifier
+                    .size(48.dp)
+                    .testTag("close_link_importer_button")
+                ) {
+                  Icon(Icons.Default.Close, contentDescription = "Cerrar importador")
+                }
+              }
+              HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
+            }
+          },
+          bottomBar = {
+            Surface(
+              tonalElevation = 3.dp,
+              shadowElevation = 6.dp,
+              color = MaterialTheme.colorScheme.surface,
+              modifier = Modifier.testTag("link_import_bottom_bar")
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 16.dp, vertical = 10.dp)
+              ) {
+                HorizontalDivider(modifier = Modifier.padding(bottom = 10.dp))
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  TextButton(
+                    onClick = onDismiss,
+                    enabled = dismissAllowed,
+                    modifier = Modifier
+                      .heightIn(min = 52.dp)
+                      .testTag("link_import_footer_close_button")
+                  ) {
+                    Text(
+                      text = if (state.hasParsedBatch) "Cerrar" else "Cancelar",
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                  }
+                  Spacer(modifier = Modifier.weight(1f))
+                  if (!state.hasParsedBatch) {
+                    Button(
+                      onClick = onStartFetch,
+                      enabled = !state.isFetching && state.rawUrlsText.isNotBlank(),
+                      colors = ButtonDefaults.buttonColors(
+                        containerColor = BluePrimaryDark,
+                        contentColor = Color.White
+                      ),
+                      modifier = Modifier
+                        .heightIn(min = 52.dp)
+                        .testTag("start_link_fetch_button")
+                    ) {
+                      Text("Leer enlaces", fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                  } else {
+                    Button(
+                      onClick = onConfirmSave,
+                      enabled = validSaveCount > 0,
+                      colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldAccent,
+                        contentColor = Color.White
+                      ),
+                      modifier = Modifier
+                        .heightIn(min = 52.dp)
+                        .testTag("confirm_save_import_batch_button")
+                    ) {
+                      Text("Guardar $validSaveCount", fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ) { innerPadding ->
+          Column(
+            modifier = Modifier
+              .fillMaxSize()
+              .padding(innerPadding)
+              .padding(horizontal = 16.dp, vertical = 10.dp)
+          ) {
+            if (!state.hasParsedBatch) {
+              val detectedUrls = remember(state.rawUrlsText) {
+                WishlistLinkImporter.extractUrlsFromText(
+                  state.rawUrlsText,
+                  maxUrls = WishlistLinkImporter.MAX_BATCH_URLS + 1
+                )
+              }
+              Column(
+                modifier = Modifier
+                  .fillMaxSize()
+                  .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
               OutlinedTextField(
                 value = state.rawUrlsText,
                 onValueChange = onInputChanged,
@@ -325,6 +453,82 @@ fun WishlistLinkImportDialog(
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
               )
+
+              Text(
+                text = "Si no puede leer la tienda:",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+              )
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+              ) {
+                FilterChip(
+                  selected = state.fallbackMode == DirectFetchFallbackMode.ASK_ME,
+                  onClick = { if (!state.isFetching) onFallbackModeChanged(DirectFetchFallbackMode.ASK_ME) },
+                  label = { Text("Preguntarme", fontSize = 12.sp) },
+                  modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("fallback_mode_ask_me")
+                )
+                FilterChip(
+                  selected = state.fallbackMode == DirectFetchFallbackMode.AUTO_BROWSER,
+                  onClick = { if (!state.isFetching) onFallbackModeChanged(DirectFetchFallbackMode.AUTO_BROWSER) },
+                  label = { Text("Abrir navegador automáticamente", fontSize = 12.sp) },
+                  modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("fallback_mode_auto_browser")
+                )
+                FilterChip(
+                  selected = state.fallbackMode == DirectFetchFallbackMode.DIRECT_ONLY,
+                  onClick = { if (!state.isFetching) onFallbackModeChanged(DirectFetchFallbackMode.DIRECT_ONLY) },
+                  label = { Text("Solo lectura directa", fontSize = 12.sp) },
+                  modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("fallback_mode_direct_only")
+                )
+              }
+
+              Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .minimumInteractiveComponentSize()
+                  .clickable(enabled = !state.isFetching) {
+                    onAutoCaptureChanged(!state.autoCaptureOnDetect)
+                  }
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = "Capturar automáticamente al detectar",
+                      fontSize = 12.5.sp,
+                      fontWeight = FontWeight.Bold,
+                      color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                      text = "Al detectar título, precio y moneda estables, captura solo y vuelve al formulario.",
+                      fontSize = 11.sp,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                  }
+                  Switch(
+                    checked = state.autoCaptureOnDetect,
+                    onCheckedChange = { if (!state.isFetching) onAutoCaptureChanged(it) },
+                    enabled = !state.isFetching,
+                    modifier = Modifier.testTag("auto_capture_on_detect_switch")
+                  )
+                }
+              }
 
               state.inputValidationError?.let { errMsg ->
                 Surface(
@@ -396,11 +600,19 @@ fun WishlistLinkImportDialog(
           } else {
             // Step B: Editable batch preview
             val readyCount = state.drafts.count { it.status == ImportDraftStatus.READY && !it.isDuplicate }
+            val captureCount = state.drafts.count { it.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE }
             val reviewCount = state.drafts.count {
-              it.status == ImportDraftStatus.NEEDS_REVIEW || (!it.hasSupportedCurrency && it.status != ImportDraftStatus.FAILED)
+              it.status == ImportDraftStatus.NEEDS_REVIEW || (
+                !it.hasSupportedCurrency &&
+                  it.status != ImportDraftStatus.FAILED &&
+                  it.status != ImportDraftStatus.NEEDS_BROWSER_CAPTURE
+                )
             }
             val dupCount = state.drafts.count { it.isDuplicate }
             val failedCount = state.drafts.count { it.status == ImportDraftStatus.FAILED }
+            val nextQueuedDraft = state.nextQueuedDraftPromptId?.let { nextId ->
+              state.drafts.firstOrNull { it.draftId == nextId }
+            }
 
             Column(
               modifier = Modifier
@@ -413,9 +625,82 @@ fun WishlistLinkImportDialog(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
               ) {
                 BatchSummaryBadge("Listos: $readyCount", EmeraldAccent)
+                if (captureCount > 0) BatchSummaryBadge("Por capturar: $captureCount", BluePrimaryDark)
                 if (reviewCount > 0) BatchSummaryBadge("Por revisar: $reviewCount", AmberAccent)
                 if (dupCount > 0) BatchSummaryBadge("Duplicados: $dupCount", BluePrimaryDark)
                 if (failedCount > 0) BatchSummaryBadge("Fallidos: $failedCount", RoseAccent)
+              }
+
+              if (nextQueuedDraft != null) {
+                Surface(
+                  shape = RoundedCornerShape(12.dp),
+                  color = BluePrimaryDark.copy(alpha = 0.12f),
+                  border = BorderStroke(1.dp, BluePrimaryDark.copy(alpha = 0.45f)),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("browser_capture_queue_banner")
+                ) {
+                  Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                    Text(
+                      text = "Siguiente enlace en cola (${state.pendingBrowserQueueDraftIds.size} por capturar)",
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.ExtraBold,
+                      color = BluePrimaryDark
+                    )
+                    Text(
+                      text = nextQueuedDraft.finalUrl.ifBlank { nextQueuedDraft.originalUrl },
+                      fontSize = 11.sp,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                      verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                      Button(
+                        onClick = onOpenNextQueuedDraft,
+                        colors = ButtonDefaults.buttonColors(containerColor = BluePrimaryDark, contentColor = Color.White),
+                        modifier = Modifier
+                          .heightIn(min = 48.dp)
+                          .testTag("queue_open_next_button")
+                      ) {
+                        Text("Capturar siguiente", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                      }
+                      OutlinedButton(
+                        onClick = { onSkipQueuedDraft(nextQueuedDraft.draftId) },
+                        modifier = Modifier
+                          .heightIn(min = 48.dp)
+                          .testTag("queue_skip_next_button")
+                      ) {
+                        Text("Saltar", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                      }
+                      TextButton(
+                        onClick = onCancelBrowserQueue,
+                        modifier = Modifier
+                          .heightIn(min = 48.dp)
+                          .testTag("queue_cancel_button")
+                      ) {
+                        Text("Cancelar cola", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = RoseAccent)
+                      }
+                    }
+                  }
+                }
+              } else if (captureCount > 1) {
+                OutlinedButton(
+                  onClick = onStartBrowserQueue,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("start_browser_queue_button")
+                ) {
+                  Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Capturar pendientes en cola ($captureCount)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
               }
 
               if (state.drafts.isEmpty()) {
@@ -435,7 +720,8 @@ fun WishlistLinkImportDialog(
                 LazyColumn(
                   modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f)
+                    .testTag("link_import_drafts_list"),
                   verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                   itemsIndexed(state.drafts, key = { _, d -> d.draftId }) { idx, draft ->
@@ -453,46 +739,6 @@ fun WishlistLinkImportDialog(
               }
             }
           }
-
-          HorizontalDivider(modifier = Modifier.padding(top = 10.dp, bottom = 10.dp))
-
-          // Footer Actions
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            TextButton(
-              onClick = onDismiss,
-              enabled = dismissAllowed,
-              modifier = Modifier.heightIn(min = 48.dp)
-            ) {
-              Text(if (state.hasParsedBatch) "Cerrar" else "Cancelar")
-            }
-
-            if (!state.hasParsedBatch) {
-              Button(
-                onClick = onStartFetch,
-                enabled = !state.isFetching && state.rawUrlsText.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = BluePrimaryDark, contentColor = Color.White),
-                modifier = Modifier
-                  .heightIn(min = 48.dp)
-                  .testTag("start_link_fetch_button")
-              ) {
-                Text("Leer enlaces", fontWeight = FontWeight.Bold)
-              }
-            } else {
-              Button(
-                onClick = onConfirmSave,
-                enabled = validSaveCount > 0,
-                colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
-                modifier = Modifier
-                  .heightIn(min = 48.dp)
-                  .testTag("confirm_save_import_batch_button")
-              ) {
-                Text("Guardar $validSaveCount", fontWeight = FontWeight.ExtraBold)
-              }
-            }
           }
         }
       }
@@ -501,16 +747,43 @@ fun WishlistLinkImportDialog(
 
   if (activeWebViewDraft != null) {
     val targetUrl = activeWebViewDraft.finalUrl.ifBlank { activeWebViewDraft.originalUrl }
+    val resolvedInitialMode = remember(activeWebViewDraft.draftId, targetUrl, activeWebViewDraft.currency) {
+      resolveStoreWebViewMode(targetUrl, activeWebViewDraft.currency)
+    }
+    val queueIdx = state.pendingBrowserQueueDraftIds.indexOf(activeWebViewDraft.draftId)
+    val inQueue = queueIdx >= 0 && state.pendingBrowserQueueDraftIds.size > 1
     WishlistStoreWebViewDialog(
       initialUrl = targetUrl,
       draftTitle = activeWebViewDraft.title.ifBlank { activeWebViewDraft.store },
+      draftId = activeWebViewDraft.draftId,
+      draftCurrency = activeWebViewDraft.currency,
+      draftType = activeWebViewDraft.type,
+      directFetchPhaseCode = activeWebViewDraft.directFetchPhaseCode,
+      autoCaptureOnDetect = state.autoCaptureOnDetect,
+      queuePosition = if (inQueue) queueIdx + 1 else 0,
+      queueTotal = if (inQueue) state.pendingBrowserQueueDraftIds.size else 0,
+      onSkipQueueItem = if (inQueue) { { onSkipQueuedDraft(activeWebViewDraft.draftId) } } else null,
+      onCancelQueue = if (inQueue) onCancelBrowserQueue else null,
+      onSyncCurrencyCookies = onSyncCurrencyCookies,
+      initialViewMode = resolvedInitialMode,
+      onViewModeChanged = onSaveStoreWebViewMode,
+      onForgetStoreCurrency = onForgetStoreCurrency,
       initialCurrencyCookies = remember(targetUrl) { getStoreCurrencyCookiesForUrl(targetUrl) },
       testHtmlProvider = webViewTestHtmlProvider?.let { provider ->
         { provider(activeWebViewDraft) }
       },
+      testJpySwitchExecutor = webViewTestJpySwitchExecutor?.let { exec ->
+        { mode -> exec(activeWebViewDraft, mode) }
+      },
+      testPageProbeOverride = webViewTestPageProbeOverride?.let { probe ->
+        { probe(activeWebViewDraft) }
+      },
+      testSnapshotProvider = webViewTestSnapshotProvider?.let { sp ->
+        { sp(activeWebViewDraft) }
+      },
       onDismiss = onCloseDraftWebView,
-      onUsePageHtml = { finalUrl, html, cookieHeader ->
-        onUseWebViewPageHtml(activeWebViewDraft.draftId, finalUrl, html, cookieHeader)
+      onUsePageData = { finalUrl, html, cookieHeader, snapshot ->
+        onUseWebViewPageData(activeWebViewDraft.draftId, finalUrl, html, cookieHeader, snapshot)
       }
     )
   }
@@ -544,18 +817,21 @@ private fun ImportedWishlistDraftCard(
   onRemove: () -> Unit,
   onOpenStoreWebView: () -> Unit = {}
 ) {
+  val clipboardManager = LocalClipboardManager.current
   var showStoreSuggestions by remember { mutableStateOf(false) }
   val storeSuggestions = remember(draft.store, existingStores) {
     WishlistStoreAutocomplete.filterSuggestions(draft.store, existingStores)
   }
 
   val isFailed = draft.status == ImportDraftStatus.FAILED
-  val needsAttention = draft.hasReviewAlert || (!draft.hasSupportedCurrency && !isFailed)
+  val isNeedsBrowserCapture = draft.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE
+  val needsAttention = !isFailed && !isNeedsBrowserCapture && (draft.hasReviewAlert || !draft.hasSupportedCurrency)
   val canOpenStoreWebView = remember(draft.finalUrl, draft.originalUrl) {
     StoreWebViewPolicy.normalizeInitialWebViewUrl(draft.finalUrl.ifBlank { draft.originalUrl }) != null
   }
   val cardBorderColor = when {
     isFailed -> RoseAccent.copy(alpha = 0.55f)
+    isNeedsBrowserCapture -> BluePrimaryDark.copy(alpha = 0.6f)
     needsAttention -> AmberAccent.copy(alpha = 0.65f)
     draft.isDuplicate -> BluePrimaryDark.copy(alpha = 0.5f)
     else -> MaterialTheme.colorScheme.outlineVariant
@@ -592,12 +868,14 @@ private fun ImportedWishlistDraftCard(
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
           val (statusLabel, statusColor) = when {
             isFailed -> "No se pudo leer" to RoseAccent
+            isNeedsBrowserCapture -> "Capturar desde navegador" to BluePrimaryDark
             needsAttention -> "Revisa este dato" to AmberAccent
             else -> "Leído" to EmeraldAccent
           }
           Surface(
             shape = RoundedCornerShape(50),
-            color = statusColor.copy(alpha = 0.16f)
+            color = statusColor.copy(alpha = 0.16f),
+            modifier = Modifier.testTag("import_draft_status_badge_$index")
           ) {
             Text(
               text = statusLabel,
@@ -627,6 +905,65 @@ private fun ImportedWishlistDraftCard(
           Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(modifier = Modifier.width(4.dp))
           Text("Quitar", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        }
+      }
+
+      // Brief capture summary (e.g. "Capturado: Strong Body 1/12 · ¥7,608 JPY · 2027/06/30 · imagen ✓")
+      val captureSummaryText = draft.lastCaptureSummary
+      if (!captureSummaryText.isNullOrBlank()) {
+        Surface(
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("import_draft_capture_summary_$index"),
+          shape = RoundedCornerShape(8.dp),
+          color = EmeraldAccent.copy(alpha = 0.13f),
+          border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.45f))
+        ) {
+          Text(
+            text = captureSummaryText,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = EmeraldAccent,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+          )
+        }
+      }
+
+      // Phase diagnostic strip (copiable, free of cookies/tokens/query params)
+      val diagText = draft.lastCapturePhaseDiagnostic
+      if (!diagText.isNullOrBlank()) {
+        Surface(
+          modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .clickable {
+              clipboardManager.setText(AnnotatedString(diagText))
+            }
+            .testTag("import_draft_phase_diagnostic_$index"),
+          shape = RoundedCornerShape(8.dp),
+          color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Text(
+              text = diagText,
+              fontSize = 10.5.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.weight(1f)
+            )
+            Icon(
+              imageVector = Icons.Default.ContentCopy,
+              contentDescription = "Copiar diagnóstico",
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(13.dp)
+            )
+          }
         }
       }
 
@@ -740,23 +1077,51 @@ private fun ImportedWishlistDraftCard(
             modifier = Modifier.padding(10.dp)
           )
         }
-        if (canOpenStoreWebView) {
-          OutlinedButton(
-            onClick = onOpenStoreWebView,
-            modifier = Modifier
-              .fillMaxWidth()
-              .heightIn(min = 48.dp)
-              .testTag("import_draft_open_store_webview_$index")
-          ) {
-            Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Abrir tienda", fontWeight = FontWeight.Bold)
-          }
-        }
         return@Column
       }
 
-      if ((draft.status == ImportDraftStatus.NEEDS_REVIEW || needsAttention) && canOpenStoreWebView) {
+      if (isNeedsBrowserCapture && canOpenStoreWebView) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = BluePrimaryDark.copy(alpha = 0.10f),
+          border = BorderStroke(1.dp, BluePrimaryDark.copy(alpha = 0.4f)),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("import_draft_browser_capture_box_$index")
+        ) {
+          Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Text(
+              text = draft.errorMessage ?: "La tienda no respondió a la lectura directa.",
+              fontSize = 11.5.sp,
+              fontWeight = FontWeight.Bold,
+              color = BluePrimaryDark
+            )
+            Text(
+              text = "Abre la tienda en el navegador integrado, verifica moneda/datos y toca \"Capturar datos de esta página\".",
+              fontSize = 11.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Button(
+              onClick = onOpenStoreWebView,
+              colors = ButtonDefaults.buttonColors(
+                containerColor = BluePrimaryDark,
+                contentColor = Color.White
+              ),
+              modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("import_draft_open_store_webview_$index")
+            ) {
+              Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Abrir tienda y capturar", fontWeight = FontWeight.ExtraBold)
+            }
+          }
+        }
+      } else if ((draft.status == ImportDraftStatus.NEEDS_REVIEW || needsAttention) && canOpenStoreWebView) {
         Surface(
           shape = RoundedCornerShape(12.dp),
           color = AmberAccent.copy(alpha = 0.10f),
@@ -767,8 +1132,17 @@ private fun ImportedWishlistDraftCard(
             modifier = Modifier.padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
+            if (!draft.reviewReason.isNullOrBlank()) {
+              Text(
+                text = draft.reviewReason,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = AmberAccent,
+                modifier = Modifier.testTag("import_draft_review_reason_$index")
+              )
+            }
             Text(
-              text = "Si la tienda mostró otra moneda o bloqueó la lectura, ábrela aquí para fijar moneda o variante y luego toca \"Usar esta página\".",
+              text = "Si la tienda mostró otra moneda o bloqueó la lectura, ábrela aquí para fijar moneda o variante y luego toca \"Capturar datos de esta página\".",
               fontSize = 11.sp,
               color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -785,6 +1159,14 @@ private fun ImportedWishlistDraftCard(
             }
           }
         }
+      } else if (!draft.reviewReason.isNullOrBlank() && needsAttention) {
+        Text(
+          text = draft.reviewReason,
+          fontSize = 11.5.sp,
+          fontWeight = FontWeight.Bold,
+          color = AmberAccent,
+          modifier = Modifier.testTag("import_draft_review_reason_$index")
+        )
       }
 
       // Type chips per card
@@ -805,7 +1187,10 @@ private fun ImportedWishlistDraftCard(
       OutlinedTextField(
         value = draft.title,
         onValueChange = { newVal ->
-          onUpdate { it.copy(title = newVal, reviewTitle = newVal.isBlank()) }
+          onUpdate {
+            val nextEdited = if (newVal.isNotBlank()) it.userEditedFields + "title" else it.userEditedFields - "title"
+            it.copy(title = newVal, reviewTitle = newVal.isBlank(), userEditedFields = nextEdited)
+          }
         },
         label = { Text("Artículo / Producto") },
         isError = draft.reviewTitle || draft.title.isBlank(),
@@ -820,7 +1205,10 @@ private fun ImportedWishlistDraftCard(
           value = draft.store,
           onValueChange = { raw ->
             showStoreSuggestions = raw.isNotBlank()
-            onUpdate { it.copy(store = raw) }
+            onUpdate {
+              val nextEdited = if (raw.isNotBlank()) it.userEditedFields + "store" else it.userEditedFields - "store"
+              it.copy(store = raw, userEditedFields = nextEdited)
+            }
           },
           label = { Text("Tienda / Vendedor") },
           singleLine = true,
@@ -843,7 +1231,9 @@ private fun ImportedWishlistDraftCard(
                     .heightIn(min = 48.dp)
                     .clickable {
                       showStoreSuggestions = false
-                      onUpdate { it.copy(store = suggestion) }
+                      onUpdate {
+                        it.copy(store = suggestion, userEditedFields = it.userEditedFields + "store")
+                      }
                     }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                   verticalAlignment = Alignment.CenterVertically
@@ -867,11 +1257,13 @@ private fun ImportedWishlistDraftCard(
               expectedCurrency = targetCurrency.ifBlank { null }
             )
             val validPositive = parsed != null && parsed > 0.0
+            val nextEdited = if (raw.isNotBlank()) current.userEditedFields + "price" else current.userEditedFields - "price"
             current.copy(
               currency = if (current.isJpyLockedStore) "JPY" else current.currency,
               priceText = raw,
               reviewPrice = !validPositive,
-              reviewCurrency = if (current.isJpyLockedStore) !validPositive else current.reviewCurrency
+              reviewCurrency = if (current.isJpyLockedStore) !validPositive else current.reviewCurrency,
+              userEditedFields = nextEdited
             )
           }
         },
@@ -927,7 +1319,13 @@ private fun ImportedWishlistDraftCard(
               FilterChip(
                 selected = draft.currency.equals(curr, ignoreCase = true),
                 onClick = {
-                  onUpdate { it.copy(currency = curr, reviewCurrency = false) }
+                  onUpdate {
+                    it.copy(
+                      currency = curr,
+                      reviewCurrency = false,
+                      userEditedFields = it.userEditedFields + "currency"
+                    )
+                  }
                 },
                 label = { Text(curr, fontWeight = FontWeight.Bold, fontSize = 11.5.sp) },
                 modifier = Modifier.testTag("import_draft_currency_${curr}_$index")
@@ -991,11 +1389,13 @@ private fun ImportedWishlistDraftCard(
         label = "Fecha de lanzamiento (YYYY-MM-DD, opcional)",
         onDateSelectedIso = { newIso ->
           onUpdate {
+            val nextEdited = if (newIso.isNotBlank()) it.userEditedFields + "releaseDate" else it.userEditedFields - "releaseDate"
             it.copy(
               releaseDate = newIso,
               releaseDateEstimated = false,
               releaseOriginalLabel = null,
-              reviewDate = false
+              reviewDate = false,
+              userEditedFields = nextEdited
             )
           }
         },
@@ -1007,7 +1407,10 @@ private fun ImportedWishlistDraftCard(
         value = draft.preorderDate,
         label = "Fecha de pre-orden (tu registro)",
         onDateSelectedIso = { newIso ->
-          onUpdate { it.copy(preorderDate = newIso) }
+          onUpdate {
+            val nextEdited = if (newIso.isNotBlank()) it.userEditedFields + "preorderDate" else it.userEditedFields - "preorderDate"
+            it.copy(preorderDate = newIso, userEditedFields = nextEdited)
+          }
         },
         fieldTestTag = "import_draft_preorder_date_$index",
         allowClear = true
@@ -1020,7 +1423,12 @@ private fun ImportedWishlistDraftCard(
 
       OutlinedTextField(
         value = draft.finalUrl,
-        onValueChange = { raw -> onUpdate { it.copy(finalUrl = raw) } },
+        onValueChange = { raw ->
+          onUpdate {
+            val nextEdited = if (raw.isNotBlank()) it.userEditedFields + "url" else it.userEditedFields - "url"
+            it.copy(finalUrl = raw, userEditedFields = nextEdited)
+          }
+        },
         label = { Text("Enlace del producto") },
         singleLine = true,
         modifier = Modifier
@@ -1030,7 +1438,12 @@ private fun ImportedWishlistDraftCard(
 
       OutlinedTextField(
         value = draft.imageUrl.orEmpty(),
-        onValueChange = { raw -> onUpdate { it.copy(imageUrl = raw.ifBlank { null }) } },
+        onValueChange = { raw ->
+          onUpdate {
+            val nextEdited = if (raw.isNotBlank()) it.userEditedFields + "imageUrl" else it.userEditedFields - "imageUrl"
+            it.copy(imageUrl = raw.ifBlank { null }, userEditedFields = nextEdited)
+          }
+        },
         label = { Text("URL de imagen (opcional)") },
         singleLine = true,
         modifier = Modifier
@@ -1040,7 +1453,12 @@ private fun ImportedWishlistDraftCard(
 
       OutlinedTextField(
         value = draft.notes,
-        onValueChange = { raw -> onUpdate { it.copy(notes = raw) } },
+        onValueChange = { raw ->
+          onUpdate {
+            val nextEdited = if (raw.isNotBlank()) it.userEditedFields + "notes" else it.userEditedFields - "notes"
+            it.copy(notes = raw, userEditedFields = nextEdited)
+          }
+        },
         label = { Text("Notas") },
         modifier = Modifier
           .fillMaxWidth()

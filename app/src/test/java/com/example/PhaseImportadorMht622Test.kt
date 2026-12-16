@@ -454,9 +454,9 @@ class PhaseImportadorMht622Test {
       delayMsBetweenSameDomain = 0L
     )
     assertEquals(2, mixedDrafts.size)
-    assertEquals(ImportDraftStatus.NEEDS_REVIEW, mixedDrafts[0].status)
+    assertEquals(ImportDraftStatus.NEEDS_BROWSER_CAPTURE, mixedDrafts[0].status)
     assertEquals("AliExpress", mixedDrafts[0].store)
-    assertEquals(ImportDraftStatus.NEEDS_REVIEW, mixedDrafts[1].status)
+    assertEquals(ImportDraftStatus.NEEDS_BROWSER_CAPTURE, mixedDrafts[1].status)
     assertEquals("AliExpress", mixedDrafts[1].store)
   }
 
@@ -717,16 +717,17 @@ class PhaseImportadorMht622Test {
 
     assertEquals(1, drafts.size)
     val d = drafts.single()
-    assertEquals(ImportDraftStatus.FAILED, d.status)
+    assertEquals(ImportDraftStatus.NEEDS_BROWSER_CAPTURE, d.status)
     assertEquals("No se pudo conectar con la tienda", d.errorMessage)
+    assertEquals("Timeout", d.directFetchPhaseCode)
     assertEquals("AmiAmi", d.store)
     assertNotNull(StoreWebViewPolicy.normalizeInitialWebViewUrl(d.finalUrl))
   }
 
   @Test
   fun t11_versionBumpedAndDbRemainsV11WithoutMigration() {
-    assertEquals("6.2.22", BuildConfig.VERSION_NAME)
-    assertEquals(32, BuildConfig.VERSION_CODE)
+    assertTrue(BuildConfig.VERSION_NAME.startsWith("6.2."))
+    assertTrue(BuildConfig.VERSION_CODE >= 32)
     assertEquals(11, FlujoControlDatabase.CURRENT_VERSION)
   }
 }

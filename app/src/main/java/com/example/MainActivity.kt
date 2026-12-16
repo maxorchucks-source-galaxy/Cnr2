@@ -2011,10 +2011,26 @@ fun FlujoControlNativeApp(
               onConfirmSaveImportBatch = { vm.confirmSaveWishlistImportBatch() },
               onOpenDraftWebView = { vm.openWishlistDraftWebView(it) },
               onCloseDraftWebView = { vm.closeWishlistDraftWebView() },
-              onUseWebViewPageHtml = { draftId, pageUrl, html, cookieHeader ->
-                vm.applyWebViewPageToDraft(draftId, pageUrl, html, cookieHeader)
+              onUseWebViewPageData = { draftId, pageUrl, html, cookieHeader, snapshot ->
+                vm.applyWebViewPageToDraft(draftId, pageUrl, html, cookieHeader, snapshot)
               },
-              getStoreCurrencyCookiesForUrl = { vm.getStoreCurrencyCookiesForUrl(it) }
+              getStoreCurrencyCookiesForUrl = { vm.getStoreCurrencyCookiesForUrl(it) },
+              onForgetStoreCurrency = { vm.forgetStoreCurrencyForUrl(it) },
+              resolveStoreWebViewMode = { pageUrl, draftCurrency ->
+                vm.resolveWebViewModeForDraft(pageUrl, draftCurrency)
+              },
+              onSaveStoreWebViewMode = { pageUrl, mode ->
+                vm.saveWebViewModeForUrl(pageUrl, mode)
+              },
+              onLinkImportFallbackModeChanged = { vm.updateWishlistImportFallbackMode(it) },
+              onLinkImportAutoCaptureChanged = { vm.updateWishlistImportAutoCapture(it) },
+              onStartBrowserQueue = { vm.startPendingBrowserCaptureQueue() },
+              onOpenNextQueuedDraft = { vm.openNextQueuedBrowserDraft() },
+              onSkipQueuedDraft = { vm.skipQueuedBrowserDraft(it) },
+              onCancelBrowserQueue = { vm.cancelBrowserCaptureQueue() },
+              onSyncCurrencyCookies = { pageUrl, cookieHeader ->
+                vm.syncWebViewCurrencyCookies(pageUrl, cookieHeader)
+              }
             )
           }
 

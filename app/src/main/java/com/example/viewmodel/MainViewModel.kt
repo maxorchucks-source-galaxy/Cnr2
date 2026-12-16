@@ -41,6 +41,7 @@ import com.example.domain.BackupBundleV3
 import com.example.domain.BackupValidationException
 import com.example.domain.Cents
 import com.example.domain.CopilotAttachmentHelper
+import com.example.domain.DirectFetchFallbackMode
 import com.example.domain.DuplicateResolution
 import com.example.domain.ExchangeRateRepository
 import com.example.domain.FetchHtmlResult
@@ -49,13 +50,19 @@ import com.example.domain.FinancialEnums
 import com.example.domain.FinancialMetrics
 import com.example.domain.HtmlReportGenerator
 import com.example.domain.ImportDraftStatus
+import com.example.domain.ImportFallbackModePrefs
 import com.example.domain.ImportedWishlistDraft
 import com.example.domain.PersistentDomainCurrencyCookieJar
 import com.example.domain.SharedPrefsDomainCurrencyCookieStorage
+import com.example.domain.SharedPrefsImportFallbackModePrefs
 import com.example.domain.SharedPrefsStoreCurrencyPrefs
+import com.example.domain.SharedPrefsStoreWebViewViewModePrefs
 import com.example.domain.StoreCurrencyPrefs
 import com.example.domain.StoreParserRules
+import com.example.domain.StoreWebViewMode
 import com.example.domain.StoreWebViewPolicy
+import com.example.domain.StoreWebViewViewModePrefs
+import com.example.domain.WebViewExtractedSnapshot
 import com.example.domain.WishlistBatchSaveSummary
 import com.example.domain.WishlistExcelExporter
 import com.example.domain.WishlistLinkImporter
@@ -212,6 +219,8 @@ data class WishlistLinkImportUiState(
   val rawUrlsText: String = "",
   val targetType: String = "PREORDER",
   val defaultPreorderDate: String = FinancialEngine.todayISO(),
+  val fallbackMode: DirectFetchFallbackMode = DirectFetchFallbackMode.ASK_ME,
+  val autoCaptureOnDetect: Boolean = true,
   val isFetching: Boolean = false,
   val progressCurrent: Int = 0,
   val progressTotal: Int = 0,
@@ -219,7 +228,9 @@ data class WishlistLinkImportUiState(
   val drafts: List<ImportedWishlistDraft> = emptyList(),
   val hasParsedBatch: Boolean = false,
   val inputValidationError: String? = null,
-  val activeWebViewDraftId: String? = null
+  val activeWebViewDraftId: String? = null,
+  val pendingBrowserQueueDraftIds: List<String> = emptyList(),
+  val nextQueuedDraftPromptId: String? = null
 )
 
 @Immutable
@@ -307,6 +318,18 @@ class MainViewModel(
 
   internal fun activeStoreCurrencyCookieJar(): PersistentDomainCurrencyCookieJar =
     storeCurrencyCookieJarForTests ?: defaultStoreCurrencyCookieJar
+
+  internal var storeWebViewModePrefsForTests: StoreWebViewViewModePrefs? = null
+  private val defaultStoreWebViewModePrefs by lazy { SharedPrefsStoreWebViewViewModePrefs(appContext) }
+
+  internal fun activeStoreWebViewModePrefs(): StoreWebViewViewModePrefs =
+    storeWebViewModePrefsForTests ?: defaultStoreWebViewModePrefs
+
+  internal var importFallbackModePrefsForTests: ImportFallbackModePrefs? = null
+  private val defaultImportFallbackModePrefs by lazy { SharedPrefsImportFallbackModePrefs(appContext) }
+
+  internal fun activeImportFallbackModePrefs(): ImportFallbackModePrefs =
+    importFallbackModePrefsForTests ?: defaultImportFallbackModePrefs
 
   private val _wishlistLinkImportState = MutableStateFlow(WishlistLinkImportUiState())
   val wishlistLinkImportState: StateFlow<WishlistLinkImportUiState> = _wishlistLinkImportState.asStateFlow()
@@ -2578,13 +2601,17 @@ class MainViewModel(
       !prefillUrl.isNullOrBlank() -> prefillUrl.trim()
       else -> ""
     }
+    val savedFallbackMode = activeImportFallbackModePrefs().getFallbackMode()
+    val savedAutoCapture = activeImportFallbackModePrefs().isAutoCaptureOnDetectEnabled()
     wishlistFetchJob?.cancel()
     wishlistFetchJob = null
     _wishlistLinkImportState.value = WishlistLinkImportUiState(
       isOpen = true,
       rawUrlsText = initialText,
       targetType = cleanType,
-      defaultPreorderDate = today
+      defaultPreorderDate = today,
+      fallbackMode = savedFallbackMode,
+      autoCaptureOnDetect = savedAutoCapture
     )
   }
 
@@ -2630,6 +2657,16 @@ class MainViewModel(
     }
   }
 
+  fun updateWishlistImportFallbackMode(mode: DirectFetchFallbackMode) {
+    activeImportFallbackModePrefs().saveFallbackMode(mode)
+    _wishlistLinkImportState.update { it.copy(fallbackMode = mode) }
+  }
+
+  fun updateWishlistImportAutoCapture(enabled: Boolean) {
+    activeImportFallbackModePrefs().saveAutoCaptureOnDetectEnabled(enabled)
+    _wishlistLinkImportState.update { it.copy(autoCaptureOnDetect = enabled) }
+  }
+
   fun cancelWishlistLinkFetch() {
     wishlistFetchJob?.cancel()
     wishlistFetchJob = null
@@ -2637,6 +2674,12 @@ class MainViewModel(
       it.copy(isFetching = false, currentProcessingUrl = "")
     }
     showToast("Lectura de enlaces cancelada")
+  }
+
+  fun syncWebViewCurrencyCookies(pageUrl: String, cookieHeader: String?) {
+    if (cookieHeader.isNullOrBlank()) return
+    if (StoreWebViewPolicy.normalizeInitialWebViewUrl(pageUrl) == null) return
+    activeStoreCurrencyCookieJar().saveCurrencyCookiesFromWebViewHeader(pageUrl, cookieHeader)
   }
 
   fun startWishlistLinkFetch() {
@@ -2665,7 +2708,10 @@ class MainViewModel(
           currentProcessingUrl = allUrls.first(),
           drafts = emptyList(),
           hasParsedBatch = false,
-          inputValidationError = null
+          inputValidationError = null,
+          activeWebViewDraftId = null,
+          pendingBrowserQueueDraftIds = emptyList(),
+          nextQueuedDraftPromptId = null
         )
       }
 
@@ -2676,6 +2722,24 @@ class MainViewModel(
         val delayMs = wishlistDelayMsBetweenSameDomainForTests ?: WishlistLinkImporter.SAME_DOMAIN_DELAY_MS
         val storePrefs = storeCurrencyPrefsForTests ?: defaultStoreCurrencyPrefs
         val currencyCookieJar = activeStoreCurrencyCookieJar()
+
+        // Sincronizar de forma segura únicamente cookies permitidas de moneda desde el navegador integrado
+        if (wishlistHtmlFetcherForTests == null) {
+          runCatching {
+            val cm = android.webkit.CookieManager.getInstance()
+            allUrls.forEach { targetUrl ->
+              if (StoreWebViewPolicy.normalizeInitialWebViewUrl(targetUrl) != null) {
+                val rawHeader = cm.getCookie(targetUrl)
+                if (!rawHeader.isNullOrBlank()) {
+                  currencyCookieJar.saveCurrencyCookiesFromWebViewHeader(targetUrl, rawHeader)
+                }
+              }
+            }
+          }
+        }
+
+        val currentFallbackMode = _wishlistLinkImportState.value.fallbackMode
+        val allowBrowserCapture = currentFallbackMode != DirectFetchFallbackMode.DIRECT_ONLY
 
         val parsedDrafts = WishlistLinkImporter.fetchAndParseBatch(
           urls = allUrls,
@@ -2691,15 +2755,32 @@ class MainViewModel(
             }
           },
           storeCurrencyPrefs = storePrefs,
-          cookieJar = currencyCookieJar
+          cookieJar = currencyCookieJar,
+          allowBrowserCaptureFallback = allowBrowserCapture
         )
+
+        val queueIds = parsedDrafts
+          .filter { d ->
+            d.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE &&
+              StoreWebViewPolicy.normalizeInitialWebViewUrl(d.finalUrl.ifBlank { d.originalUrl }) != null
+          }
+          .map { it.draftId }
+
+        val autoOpenDraftId = if (currentFallbackMode == DirectFetchFallbackMode.AUTO_BROWSER) {
+          queueIds.firstOrNull()
+        } else {
+          null
+        }
 
         _wishlistLinkImportState.update {
           it.copy(
             isFetching = false,
             currentProcessingUrl = "",
             drafts = parsedDrafts,
-            hasParsedBatch = true
+            hasParsedBatch = true,
+            pendingBrowserQueueDraftIds = queueIds,
+            activeWebViewDraftId = autoOpenDraftId,
+            nextQueuedDraftPromptId = null
           )
         }
       } catch (_: CancellationException) {
@@ -2738,9 +2819,14 @@ class MainViewModel(
     _wishlistLinkImportState.update { st ->
       val remaining = st.drafts.filterNot { it.draftId == draftId }
       val deduplicated = WishlistLinkImporter.recomputeDuplicateFlags(remaining, existingWishlist)
+      val remainingQueue = st.pendingBrowserQueueDraftIds.filterNot { it == draftId }
       st.copy(
         drafts = deduplicated,
-        activeWebViewDraftId = st.activeWebViewDraftId?.takeIf { activeId -> activeId != draftId }
+        activeWebViewDraftId = st.activeWebViewDraftId?.takeIf { activeId -> activeId != draftId },
+        pendingBrowserQueueDraftIds = remainingQueue,
+        nextQueuedDraftPromptId = st.nextQueuedDraftPromptId
+          ?.takeIf { it != draftId && remainingQueue.contains(it) }
+          ?: remainingQueue.firstOrNull()?.takeIf { st.nextQueuedDraftPromptId == draftId }
       )
     }
   }
@@ -2749,8 +2835,36 @@ class MainViewModel(
     return activeStoreCurrencyCookieJar().snapshotCurrencyCookiesForUrl(rawUrl)
   }
 
+  fun resolveWebViewModeForDraft(pageUrl: String, draftCurrency: String?): StoreWebViewMode {
+    val host = runCatching { java.net.URI(pageUrl.trim()).host }.getOrNull()
+    val saved = host?.let { activeStoreWebViewModePrefs().getViewMode(it) }
+    return StoreWebViewPolicy.resolveDefaultViewMode(
+      pageUrl = pageUrl,
+      draftCurrency = draftCurrency,
+      savedMode = saved
+    )
+  }
+
+  fun saveWebViewModeForUrl(pageUrl: String, mode: StoreWebViewMode) {
+    val host = runCatching { java.net.URI(pageUrl.trim()).host }.getOrNull().orEmpty()
+    if (host.isNotBlank()) {
+      activeStoreWebViewModePrefs().saveViewMode(host, mode)
+    }
+  }
+
+  fun forgetStoreCurrencyForUrl(pageUrl: String) {
+    activeStoreCurrencyCookieJar().clearCurrencyCookiesForUrl(pageUrl)
+    val hostKey = runCatching {
+      java.net.URI(pageUrl.trim()).host?.lowercase(Locale.US)?.removePrefix("www.").orEmpty()
+    }.getOrDefault("")
+    if (hostKey.isNotBlank()) {
+      (storeCurrencyPrefsForTests ?: defaultStoreCurrencyPrefs).clearPreferredJpyRule(hostKey)
+    }
+  }
+
   fun openWishlistDraftWebView(draftId: String) {
-    val draft = _wishlistLinkImportState.value.drafts.firstOrNull { it.draftId == draftId } ?: return
+    val st = _wishlistLinkImportState.value
+    val draft = st.drafts.firstOrNull { it.draftId == draftId } ?: return
     val normalized = StoreWebViewPolicy.normalizeInitialWebViewUrl(
       draft.finalUrl.ifBlank { draft.originalUrl }
     )
@@ -2758,18 +2872,106 @@ class MainViewModel(
       showToast("Este enlace no permite abrirse en la vista segura de tienda.")
       return
     }
-    _wishlistLinkImportState.update { it.copy(activeWebViewDraftId = draftId) }
+    _wishlistLinkImportState.update {
+      it.copy(
+        activeWebViewDraftId = draftId,
+        nextQueuedDraftPromptId = null
+      )
+    }
+  }
+
+  fun startPendingBrowserCaptureQueue() {
+    _wishlistLinkImportState.update { st ->
+      val pendingIds = st.drafts
+        .filter { d ->
+          d.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE &&
+            StoreWebViewPolicy.normalizeInitialWebViewUrl(d.finalUrl.ifBlank { d.originalUrl }) != null
+        }
+        .map { it.draftId }
+      val firstId = pendingIds.firstOrNull()
+      st.copy(
+        pendingBrowserQueueDraftIds = pendingIds,
+        activeWebViewDraftId = firstId,
+        nextQueuedDraftPromptId = null
+      )
+    }
+  }
+
+  fun openNextQueuedBrowserDraft() {
+    val st = _wishlistLinkImportState.value
+    val targetId = st.nextQueuedDraftPromptId
+      ?.takeIf { id -> st.drafts.any { it.draftId == id && StoreWebViewPolicy.normalizeInitialWebViewUrl(it.finalUrl.ifBlank { it.originalUrl }) != null } }
+      ?: st.pendingBrowserQueueDraftIds.firstOrNull { id ->
+        st.drafts.any { d ->
+          d.draftId == id &&
+            d.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE &&
+            StoreWebViewPolicy.normalizeInitialWebViewUrl(d.finalUrl.ifBlank { d.originalUrl }) != null
+        }
+      }
+      ?: return
+    openWishlistDraftWebView(targetId)
+  }
+
+  fun skipQueuedBrowserDraft(draftIdToSkip: String? = null) {
+    _wishlistLinkImportState.update { st ->
+      val targetSkipId = draftIdToSkip
+        ?: st.activeWebViewDraftId
+        ?: st.nextQueuedDraftPromptId
+        ?: st.pendingBrowserQueueDraftIds.firstOrNull()
+      val remaining = st.pendingBrowserQueueDraftIds.filter { qId ->
+        qId != targetSkipId && st.drafts.any { d ->
+          d.draftId == qId && d.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE
+        }
+      }
+      val wasOpenForSkipped = st.activeWebViewDraftId != null && st.activeWebViewDraftId == targetSkipId
+      if (wasOpenForSkipped) {
+        st.copy(
+          pendingBrowserQueueDraftIds = remaining,
+          activeWebViewDraftId = remaining.firstOrNull(),
+          nextQueuedDraftPromptId = null
+        )
+      } else {
+        st.copy(
+          pendingBrowserQueueDraftIds = remaining,
+          nextQueuedDraftPromptId = remaining.firstOrNull()
+        )
+      }
+    }
+  }
+
+  fun cancelBrowserCaptureQueue() {
+    _wishlistLinkImportState.update { st ->
+      st.copy(
+        activeWebViewDraftId = null,
+        pendingBrowserQueueDraftIds = emptyList(),
+        nextQueuedDraftPromptId = null
+      )
+    }
   }
 
   fun closeWishlistDraftWebView() {
-    _wishlistLinkImportState.update { it.copy(activeWebViewDraftId = null) }
+    _wishlistLinkImportState.update { st ->
+      val closedId = st.activeWebViewDraftId
+      val remainingQueue = st.pendingBrowserQueueDraftIds.filter { qId ->
+        st.drafts.any { d ->
+          d.draftId == qId && d.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE
+        }
+      }
+      val nextPrompt = remainingQueue.firstOrNull { it != closedId }
+      st.copy(
+        activeWebViewDraftId = null,
+        pendingBrowserQueueDraftIds = remainingQueue,
+        nextQueuedDraftPromptId = nextPrompt
+      )
+    }
   }
 
   fun applyWebViewPageToDraft(
     draftId: String,
     pageUrl: String,
     rawHtml: String,
-    cookieHeader: String?
+    cookieHeader: String?,
+    extractedSnapshot: WebViewExtractedSnapshot? = null
   ) {
     val snapshot = _wishlistLinkImportState.value
     val targetDraft = snapshot.drafts.firstOrNull { it.draftId == draftId } ?: return
@@ -2783,7 +2985,8 @@ class MainViewModel(
       pageUrl = pageUrl,
       html = rawHtml,
       existingWishlist = existingWishlist,
-      existingStores = existingStores
+      existingStores = existingStores,
+      extractedSnapshot = extractedSnapshot
     )
 
     if (updatedDraft.isJpyLockedStore &&
@@ -2804,9 +3007,16 @@ class MainViewModel(
     _wishlistLinkImportState.update { st ->
       val mapped = st.drafts.map { d -> if (d.draftId == draftId) updatedDraft else d }
       val deduped = WishlistLinkImporter.recomputeDuplicateFlags(mapped, existingWishlist)
+      val remainingQueue = st.pendingBrowserQueueDraftIds.filter { qId ->
+        qId != draftId && deduped.any { d ->
+          d.draftId == qId && d.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE
+        }
+      }
       st.copy(
         drafts = deduped,
-        activeWebViewDraftId = null
+        activeWebViewDraftId = null,
+        pendingBrowserQueueDraftIds = remainingQueue,
+        nextQueuedDraftPromptId = remainingQueue.firstOrNull()
       )
     }
   }
