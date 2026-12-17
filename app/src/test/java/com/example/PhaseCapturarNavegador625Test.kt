@@ -112,6 +112,7 @@ class PhaseCapturarNavegador625Test {
 
   @Test
   fun t01_directFetchTimeoutAnd403_becomeNeedsBrowserCaptureWithPorCapturarAndPrimaryButton() {
+    SharedPrefsImportFallbackModePrefs(context).saveFallbackMode(DirectFetchFallbackMode.ASK_ME)
     val dao = db.dao()
     val vm = MainViewModel(dao, context.applicationContext as Application)
     vm.wishlistDelayMsBetweenSameDomainForTests = 0L
@@ -173,6 +174,7 @@ class PhaseCapturarNavegador625Test {
 
   @Test
   fun t02_strongBodyBrowserCapture_fillsReady7608Jpy20270630_noAutoSaveAndDiagnosticChain() {
+    SharedPrefsImportFallbackModePrefs(context).saveFallbackMode(DirectFetchFallbackMode.ASK_ME)
     val dao = db.dao()
     val vm = MainViewModel(dao, context.applicationContext as Application)
     vm.wishlistDelayMsBetweenSameDomainForTests = 0L
@@ -274,6 +276,7 @@ class PhaseCapturarNavegador625Test {
 
   @Test
   fun t03_incompleteCaptureMissingDate_retriesOnceAutomatically_thenMarksNeedsReviewPreservingPartialData() {
+    SharedPrefsImportFallbackModePrefs(context).saveFallbackMode(DirectFetchFallbackMode.ASK_ME)
     val dao = db.dao()
     val vm = MainViewModel(dao, context.applicationContext as Application)
     vm.wishlistDelayMsBetweenSameDomainForTests = 0L

@@ -2640,12 +2640,12 @@ fun SettingsScreen(
             Icon(Icons.Default.BugReport, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "Registro de errores y eventos",
+                text = "Registro de errores y eventos (Logdebug)",
                 fontWeight = FontWeight.ExtraBold,
                 fontSize = 15.sp
               )
               Text(
-                text = "Registra errores de BD, exportación/importación, recordatorios, migraciones y eventos críticos en archivo interno rotado (máx. 2 × 2 MB) sin claves.",
+                text = "Registra datos técnicos de dispositivo, red/VPN/DNS, fases del importador y navegador, navegación y errores (máx. 2 × 2 MB). Nunca guarda contraseñas, cookies, tokens, nombres de cuenta ni montos.",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
               )
@@ -2664,7 +2664,7 @@ fun SettingsScreen(
                 fontSize = 13.sp
               )
               Text(
-                text = "Incluye trazas finas de movimientos y sincronización de avisos.",
+                text = "Añade trazas de progreso del navegador, navegación de pantallas y sincronización. INFO, WARN y ERROR siempre se registran.",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
               )

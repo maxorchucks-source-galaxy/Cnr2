@@ -9,6 +9,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -16,17 +17,17 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -75,6 +76,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -232,146 +234,188 @@ fun WishlistLinkImportDialog(
       }
     }
 
-    Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .windowInsetsPadding(WindowInsets.safeDrawing)
-        .padding(horizontal = 10.dp, vertical = 12.dp),
-      contentAlignment = Alignment.Center
-    ) {
-      Surface(
+    val safePadding = rememberDialogSafePadding()
+    val layoutDirection = LocalLayoutDirection.current
+    val safeStart = safePadding.calculateStartPadding(layoutDirection)
+    val safeEnd = safePadding.calculateEndPadding(layoutDirection)
+    val safeTop = safePadding.calculateTopPadding()
+    val safeBottom = safePadding.calculateBottomPadding()
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+      val isCompactPhone = maxWidth < 840.dp
+
+      Box(
         modifier = Modifier
-          .fillMaxWidth()
-          .widthIn(max = 720.dp)
-          .fillMaxHeight(0.96f),
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        tonalElevation = 6.dp
-      ) {
-        Scaffold(
-          modifier = Modifier
-            .fillMaxSize()
-            .testTag("link_import_dialog_scaffold"),
-          containerColor = MaterialTheme.colorScheme.surface,
-          contentWindowInsets = WindowInsets(0, 0, 0, 0),
-          topBar = {
-            Column(
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 12.dp, top = 12.dp)
-            ) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-              ) {
-                Column(modifier = Modifier.weight(1f)) {
-                  Text(
-                    text = if (state.hasParsedBatch) {
-                      "Revisar enlaces (${state.drafts.size})"
-                    } else {
-                      "Importar desde enlace"
-                    },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.ExtraBold
-                  )
-                  Text(
-                    text = if (state.hasParsedBatch) {
-                      "Edita cualquier dato antes de confirmar. Nada se guarda solo."
-                    } else {
-                      "Pega hasta 20 enlaces de tiendas. Todo pasará a vista previa editable."
-                    },
-                    fontSize = 11.5.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                  )
-                }
-                IconButton(
-                  onClick = { if (dismissAllowed) onDismiss() },
-                  enabled = dismissAllowed,
-                  modifier = Modifier
-                    .size(48.dp)
-                    .testTag("close_link_importer_button")
-                ) {
-                  Icon(Icons.Default.Close, contentDescription = "Cerrar importador")
-                }
-              }
-              HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
+          .fillMaxSize()
+          .then(
+            if (isCompactPhone) {
+              Modifier
+            } else {
+              Modifier
+                .padding(safePadding)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
             }
+          ),
+        contentAlignment = Alignment.Center
+      ) {
+        Surface(
+          modifier = if (isCompactPhone) {
+            Modifier.fillMaxSize()
+          } else {
+            Modifier
+              .fillMaxWidth()
+              .widthIn(max = 720.dp)
+              .fillMaxHeight(0.94f)
           },
-          bottomBar = {
-            Surface(
-              tonalElevation = 3.dp,
-              shadowElevation = 6.dp,
-              color = MaterialTheme.colorScheme.surface,
-              modifier = Modifier.testTag("link_import_bottom_bar")
-            ) {
+          shape = if (isCompactPhone) RoundedCornerShape(0.dp) else RoundedCornerShape(24.dp),
+          color = MaterialTheme.colorScheme.surface,
+          border = if (isCompactPhone) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          tonalElevation = if (isCompactPhone) 0.dp else 6.dp
+        ) {
+          Scaffold(
+            modifier = Modifier
+              .fillMaxSize()
+              .testTag("link_import_dialog_scaffold"),
+            containerColor = MaterialTheme.colorScheme.surface,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            topBar = {
               Column(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .padding(horizontal = 16.dp, vertical = 10.dp)
+                  .then(
+                    if (isCompactPhone) {
+                      Modifier.padding(start = safeStart, end = safeEnd, top = safeTop)
+                    } else {
+                      Modifier
+                    }
+                  )
+                  .padding(start = 16.dp, end = 12.dp, top = 10.dp)
               ) {
-                HorizontalDivider(modifier = Modifier.padding(bottom = 10.dp))
                 Row(
                   modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
                   verticalAlignment = Alignment.CenterVertically
                 ) {
-                  TextButton(
-                    onClick = onDismiss,
-                    enabled = dismissAllowed,
-                    modifier = Modifier
-                      .heightIn(min = 52.dp)
-                      .testTag("link_import_footer_close_button")
-                  ) {
+                  Column(modifier = Modifier.weight(1f)) {
                     Text(
-                      text = if (state.hasParsedBatch) "Cerrar" else "Cancelar",
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis
+                      text = if (state.hasParsedBatch) {
+                        "Revisar enlaces (${state.drafts.size})"
+                      } else {
+                        "Importar desde enlace"
+                      },
+                      style = MaterialTheme.typography.titleMedium,
+                      fontWeight = FontWeight.ExtraBold
+                    )
+                    Text(
+                      text = if (state.hasParsedBatch) {
+                        "Edita cualquier dato antes de confirmar. Nada se guarda solo."
+                      } else {
+                        "Pega hasta 20 enlaces de tiendas. Todo pasará a vista previa editable."
+                      },
+                      fontSize = 11.5.sp,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                   }
-                  Spacer(modifier = Modifier.weight(1f))
-                  if (!state.hasParsedBatch) {
-                    Button(
-                      onClick = onStartFetch,
-                      enabled = !state.isFetching && state.rawUrlsText.isNotBlank(),
-                      colors = ButtonDefaults.buttonColors(
-                        containerColor = BluePrimaryDark,
-                        contentColor = Color.White
-                      ),
+                  IconButton(
+                    onClick = { if (dismissAllowed) onDismiss() },
+                    enabled = dismissAllowed,
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("close_link_importer_button")
+                  ) {
+                    Icon(Icons.Default.Close, contentDescription = "Cerrar importador")
+                  }
+                }
+                HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
+              }
+            },
+            bottomBar = {
+              Surface(
+                tonalElevation = 3.dp,
+                shadowElevation = 6.dp,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.testTag("link_import_bottom_bar")
+              ) {
+                Column(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                      if (isCompactPhone) {
+                        Modifier.padding(start = safeStart, end = safeEnd, bottom = safeBottom)
+                      } else {
+                        Modifier
+                      }
+                    )
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                  HorizontalDivider(modifier = Modifier.padding(bottom = 10.dp))
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    TextButton(
+                      onClick = onDismiss,
+                      enabled = dismissAllowed,
                       modifier = Modifier
                         .heightIn(min = 52.dp)
-                        .testTag("start_link_fetch_button")
+                        .testTag("link_import_footer_close_button")
                     ) {
-                      Text("Leer enlaces", fontWeight = FontWeight.Bold, maxLines = 1)
+                      Text(
+                        text = if (state.hasParsedBatch) "Cerrar" else "Cancelar",
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                      )
                     }
-                  } else {
-                    Button(
-                      onClick = onConfirmSave,
-                      enabled = validSaveCount > 0,
-                      colors = ButtonDefaults.buttonColors(
-                        containerColor = EmeraldAccent,
-                        contentColor = Color.White
-                      ),
-                      modifier = Modifier
-                        .heightIn(min = 52.dp)
-                        .testTag("confirm_save_import_batch_button")
-                    ) {
-                      Text("Guardar $validSaveCount", fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (!state.hasParsedBatch) {
+                      Button(
+                        onClick = onStartFetch,
+                        enabled = !state.isFetching && state.rawUrlsText.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                          containerColor = BluePrimaryDark,
+                          contentColor = Color.White
+                        ),
+                        modifier = Modifier
+                          .heightIn(min = 52.dp)
+                          .testTag("start_link_fetch_button")
+                      ) {
+                        Text("Leer enlaces", fontWeight = FontWeight.Bold, maxLines = 1)
+                      }
+                    } else {
+                      Button(
+                        onClick = onConfirmSave,
+                        enabled = validSaveCount > 0,
+                        colors = ButtonDefaults.buttonColors(
+                          containerColor = EmeraldAccent,
+                          contentColor = Color.White
+                        ),
+                        modifier = Modifier
+                          .heightIn(min = 52.dp)
+                          .testTag("confirm_save_import_batch_button")
+                      ) {
+                        Text("Guardar $validSaveCount", fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                      }
                     }
                   }
                 }
               }
             }
-          }
-        ) { innerPadding ->
-          Column(
-            modifier = Modifier
-              .fillMaxSize()
-              .padding(innerPadding)
-              .padding(horizontal = 16.dp, vertical = 10.dp)
-          ) {
+          ) { innerPadding ->
+            Column(
+              modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .then(
+                  if (isCompactPhone) {
+                    Modifier.padding(start = safeStart, end = safeEnd)
+                  } else {
+                    Modifier
+                  }
+                )
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
             if (!state.hasParsedBatch) {
               val detectedUrls = remember(state.rawUrlsText) {
                 WishlistLinkImporter.extractUrlsFromText(
@@ -741,6 +785,7 @@ fun WishlistLinkImportDialog(
           }
           }
         }
+      }
       }
     }
   }

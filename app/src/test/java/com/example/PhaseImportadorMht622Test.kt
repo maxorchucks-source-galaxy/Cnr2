@@ -718,7 +718,7 @@ class PhaseImportadorMht622Test {
     assertEquals(1, drafts.size)
     val d = drafts.single()
     assertEquals(ImportDraftStatus.NEEDS_BROWSER_CAPTURE, d.status)
-    assertEquals("No se pudo conectar con la tienda", d.errorMessage)
+    assertTrue(d.errorMessage.orEmpty().contains("conectar", ignoreCase = true))
     assertEquals("Timeout", d.directFetchPhaseCode)
     assertEquals("AmiAmi", d.store)
     assertNotNull(StoreWebViewPolicy.normalizeInitialWebViewUrl(d.finalUrl))

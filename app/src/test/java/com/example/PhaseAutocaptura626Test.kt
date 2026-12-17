@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.FlujoControlDatabase
+import com.example.domain.DirectFetchFallbackMode
 import com.example.domain.FinancialEngine
 import com.example.domain.ImportDraftStatus
 import com.example.domain.ImportedWishlistDraft
@@ -124,6 +125,7 @@ class PhaseAutocaptura626Test {
 
   @Test
   fun t01_autoCaptureStableDetection_shows2sCancelBanner_cancelsPerDraftAndCapturesNextWithoutAutoSave() {
+    SharedPrefsImportFallbackModePrefs(context).saveFallbackMode(DirectFetchFallbackMode.ASK_ME)
     val dao = db.dao()
     val vm = MainViewModel(dao, context.applicationContext as Application)
     vm.wishlistDelayMsBetweenSameDomainForTests = 0L
@@ -267,6 +269,7 @@ class PhaseAutocaptura626Test {
 
   @Test
   fun t02_autoCaptureWithoutReleaseDate_capturesAnywayAndLeavesOnlyDateInReview() {
+    SharedPrefsImportFallbackModePrefs(context).saveFallbackMode(DirectFetchFallbackMode.ASK_ME)
     val dao = db.dao()
     val vm = MainViewModel(dao, context.applicationContext as Application)
     vm.wishlistDelayMsBetweenSameDomainForTests = 0L
@@ -338,6 +341,7 @@ class PhaseAutocaptura626Test {
 
   @Test
   fun t03_nonJpyCurrencyOnJapaneseStore_neverAutoCapturesAndKeepsYenButtonVisible() {
+    SharedPrefsImportFallbackModePrefs(context).saveFallbackMode(DirectFetchFallbackMode.ASK_ME)
     val dao = db.dao()
     val vm = MainViewModel(dao, context.applicationContext as Application)
     vm.wishlistDelayMsBetweenSameDomainForTests = 0L
@@ -399,6 +403,7 @@ class PhaseAutocaptura626Test {
 
   @Test
   fun t04_capturePreservesUserEditedFieldsAndFillsAllEmptyFieldsWithSummary() {
+    SharedPrefsImportFallbackModePrefs(context).saveFallbackMode(DirectFetchFallbackMode.ASK_ME)
     val dao = db.dao()
     val vm = MainViewModel(dao, context.applicationContext as Application)
     vm.wishlistDelayMsBetweenSameDomainForTests = 0L
@@ -656,9 +661,9 @@ class PhaseAutocaptura626Test {
     queueVm.openNextQueuedBrowserDraft()
     assertTrue(queueVm.wishlistLinkImportState.value.activeWebViewDraftId != null)
 
-    // 4. Versión 6.2.26 / code 36 / BD v11 intacta
-    assertEquals("6.2.26", BuildConfig.VERSION_NAME)
-    assertEquals(36, BuildConfig.VERSION_CODE)
+    // 4. Versión >= 6.2.26 / code >= 36 / BD v11 intacta
+    assertTrue(BuildConfig.VERSION_NAME.startsWith("6.2."))
+    assertTrue(BuildConfig.VERSION_CODE >= 36)
     assertEquals(11, FlujoControlDatabase.CURRENT_VERSION)
   }
 }

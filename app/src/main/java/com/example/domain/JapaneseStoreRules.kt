@@ -1281,13 +1281,20 @@ interface ImportFallbackModePrefs {
 
 class InMemoryImportFallbackModePrefs : ImportFallbackModePrefs {
   @Volatile
-  private var mode: DirectFetchFallbackMode = DirectFetchFallbackMode.ASK_ME
+  private var explicitMode: DirectFetchFallbackMode? = null
   @Volatile
   private var autoCaptureEnabled: Boolean = true
 
-  override fun getFallbackMode(): DirectFetchFallbackMode = mode
+  override fun getFallbackMode(): DirectFetchFallbackMode {
+    return explicitMode ?: if (autoCaptureEnabled) {
+      DirectFetchFallbackMode.AUTO_BROWSER
+    } else {
+      DirectFetchFallbackMode.ASK_ME
+    }
+  }
+
   override fun saveFallbackMode(mode: DirectFetchFallbackMode) {
-    this.mode = mode
+    this.explicitMode = mode
   }
 
   override fun isAutoCaptureOnDetectEnabled(): Boolean = autoCaptureEnabled
@@ -1301,9 +1308,14 @@ class SharedPrefsImportFallbackModePrefs(context: Context) : ImportFallbackModeP
     .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
   override fun getFallbackMode(): DirectFetchFallbackMode {
-    val raw = prefs.getString(KEY_MODE, null) ?: return DirectFetchFallbackMode.ASK_ME
+    val defaultMode = if (isAutoCaptureOnDetectEnabled()) {
+      DirectFetchFallbackMode.AUTO_BROWSER
+    } else {
+      DirectFetchFallbackMode.ASK_ME
+    }
+    val raw = prefs.getString(KEY_MODE, null) ?: return defaultMode
     return DirectFetchFallbackMode.entries.firstOrNull { it.name == raw }
-      ?: DirectFetchFallbackMode.ASK_ME
+      ?: defaultMode
   }
 
   override fun saveFallbackMode(mode: DirectFetchFallbackMode) {

@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -100,6 +101,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -156,6 +158,7 @@ import com.example.ui.components.ConfirmObligationDialog
 import com.example.ui.components.CurrencyTickerStrip
 import com.example.ui.components.DepositGoalDialog
 import com.example.ui.components.GoalFormDialog
+import com.example.ui.components.LocalDialogSafeSystemInsets
 import com.example.ui.components.MovementFormDialog
 import com.example.ui.components.ObligationFormDialog
 import com.example.ui.components.PayCardDialog
@@ -443,6 +446,12 @@ class MainActivity : FragmentActivity() {
     super.onCreate(savedInstanceState)
     AppLogger.initialize(applicationContext)
     AppLogger.installUncaughtExceptionHandler(applicationContext)
+    AppLogger.logAppAndDeviceStartup(
+      context = applicationContext,
+      versionName = BuildConfig.VERSION_NAME,
+      versionCode = BuildConfig.VERSION_CODE
+    )
+    AppLogger.startNetworkMonitor(applicationContext)
     incomingIntentFlow.value = intent
     enableEdgeToEdge()
     setupNotificationChannel()
@@ -869,6 +878,8 @@ class MainActivity : FragmentActivity() {
         }
       }
 
+      val activitySafeInsets = WindowInsets.safeDrawing.asPaddingValues()
+      CompositionLocalProvider(LocalDialogSafeSystemInsets provides activitySafeInsets) {
       MyApplicationTheme(
         darkTheme = state.isDarkTheme,
         themeColor = state.themeColor,
@@ -1032,7 +1043,23 @@ class MainActivity : FragmentActivity() {
           }
         }
       }
+      }
     }
+  }
+
+  override fun onStart() {
+    super.onStart()
+    AppLogger.markSessionForeground(applicationContext)
+  }
+
+  override fun onStop() {
+    super.onStop()
+    AppLogger.markCleanBackground(applicationContext)
+  }
+
+  override fun onDestroy() {
+    AppLogger.stopNetworkMonitor()
+    super.onDestroy()
   }
 
   private fun ensureNotificationPermissionAndRun(

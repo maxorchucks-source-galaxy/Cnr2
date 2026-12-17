@@ -7,8 +7,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.example.data.local.ObligationEntity
 import com.example.data.local.WishlistEntity
+import com.example.data.security.AppLogger
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.ConnectException
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -17,6 +19,7 @@ import java.net.UnknownHostException
 import java.time.LocalDate
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -176,9 +179,15 @@ object WishlistLinkImporter {
   const val MAX_HTML_BYTES = 2 * 1024 * 1024
   const val MAX_IMAGE_BYTES = 2 * 1024 * 1024
   const val REQUEST_TIMEOUT_SECONDS = 15L
+  const val CONNECT_TIMEOUT_SECONDS = 12L
+  const val READ_TIMEOUT_SECONDS = 20L
+  const val WRITE_TIMEOUT_SECONDS = 15L
+  const val CALL_TIMEOUT_SECONDS = 35L
+  const val DEFAULT_DIRECT_RETRIES = 2
+  const val DEFAULT_RETRY_BACKOFF_MS = 400L
   const val SAME_DOMAIN_DELAY_MS = 2_000L
 
-  private const val USER_AGENT =
+  internal const val USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
   private val URL_EXTRACT_REGEX = Regex(
@@ -339,18 +348,70 @@ object WishlistLinkImporter {
     rawUrl: String,
     dnsLookup: (String) -> Array<InetAddress> = { host -> InetAddress.getAllByName(host) }
   ): Boolean {
-    if (!isSafeRemoteUrlSyntax(rawUrl)) return false
-    val host = try {
-      URI(rawUrl.trim()).host?.trim()?.trim('[', ']') ?: return false
-    } catch (_: Exception) {
-      return false
-    }
     return try {
-      val addresses = dnsLookup(host)
-      addresses.isNotEmpty() && addresses.all { isPublicIpAddress(it) }
+      resolveAndVerifyPublicDns(rawUrl, dnsLookup, logOutcome = false) > 0
     } catch (_: Exception) {
       false
     }
+  }
+
+  /**
+   * Valida sintaxis HTTPS pública y resolución DNS diferenciando claramente:
+   * - Error de sintaxis / no HTTPS / host local → SecurityUrlBlockedException (no reintentable)
+   * - Fallo DNS (UnknownHostException / sin direcciones) → DnsResolutionException (reintentable)
+   * - IP privada/loopback/local devuelta por DNS → SecurityUrlBlockedException con motivo explícito (no reintentable)
+   * Jamás registra direcciones IP en el log, únicamente si resolvió y la cantidad de direcciones.
+   */
+  private fun resolveAndVerifyPublicDns(
+    rawUrl: String,
+    dnsLookup: (String) -> Array<InetAddress>,
+    logOutcome: Boolean = true
+  ): Int {
+    val safeLogUrl = AppLogger.sanitizeUrlForLog(rawUrl)
+    if (!isSafeRemoteUrlSyntax(rawUrl)) {
+      if (logOutcome) {
+        AppLogger.w("ImportDirect", "dns_syntax_blocked url=$safeLogUrl")
+      }
+      throw SecurityUrlBlockedException("Enlace inválido o no permitido (solo HTTPS público).")
+    }
+    val host = try {
+      URI(rawUrl.trim()).host?.trim()?.trim('[', ']')
+    } catch (_: Exception) {
+      null
+    }
+    if (host.isNullOrBlank()) {
+      throw SecurityUrlBlockedException("Enlace inválido o sin dominio válido.")
+    }
+    val addresses = try {
+      dnsLookup(host)
+    } catch (uhe: UnknownHostException) {
+      if (logOutcome) {
+        AppLogger.w("ImportDirect", "dns_unresolved url=$safeLogUrl err=UnknownHostException")
+      }
+      throw DnsResolutionException("DNS no pudo resolver el dominio de la tienda", uhe)
+    } catch (e: Exception) {
+      if (logOutcome) {
+        AppLogger.w("ImportDirect", "dns_error url=$safeLogUrl err=${e.javaClass.simpleName}")
+      }
+      throw DnsResolutionException("Error al resolver DNS del dominio de la tienda", e)
+    }
+
+    if (addresses.isEmpty()) {
+      if (logOutcome) {
+        AppLogger.w("ImportDirect", "dns_empty url=$safeLogUrl addrs=0")
+      }
+      throw DnsResolutionException("DNS no devolvió direcciones para el dominio de la tienda")
+    }
+    if (!addresses.all { isPublicIpAddress(it) }) {
+      if (logOutcome) {
+        AppLogger.w("ImportDirect", "dns_private_blocked url=$safeLogUrl addrs=${addresses.size}")
+      }
+      throw SecurityUrlBlockedException("Enlace bloqueado por seguridad: el dominio resolvió a una red privada o local.")
+    }
+    if (logOutcome) {
+      AppLogger.i("ImportDirect", "dns_ok url=$safeLogUrl resolved=true addrs=${addresses.size}")
+    }
+    return addresses.size
   }
 
   private fun isIpLiteral(host: String): Boolean {
@@ -420,23 +481,28 @@ object WishlistLinkImporter {
   fun createImportHttpClient(
     dnsLookup: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
     enforcePublicHosts: Boolean = true,
-    cookieJar: CookieJar = CookieJar.NO_COOKIES
+    cookieJar: CookieJar = CookieJar.NO_COOKIES,
+    retryOnConnectionFailure: Boolean = false,
+    connectTimeoutSeconds: Long = CONNECT_TIMEOUT_SECONDS,
+    readTimeoutSeconds: Long = READ_TIMEOUT_SECONDS,
+    writeTimeoutSeconds: Long = WRITE_TIMEOUT_SECONDS,
+    callTimeoutSeconds: Long = CALL_TIMEOUT_SECONDS
   ): OkHttpClient {
     return OkHttpClient.Builder()
-      .connectTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-      .readTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-      .writeTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-      .callTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+      .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
+      .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+      .writeTimeout(writeTimeoutSeconds, TimeUnit.SECONDS)
+      .callTimeout(maxOf(callTimeoutSeconds, connectTimeoutSeconds + 10L), TimeUnit.SECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
-      .retryOnConnectionFailure(false)
+      .retryOnConnectionFailure(retryOnConnectionFailure)
       .cookieJar(cookieJar)
       .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
       .addNetworkInterceptor { chain ->
         val req = chain.request()
         val reqUrl = req.url.toString()
-        if (enforcePublicHosts && !verifyRemoteUrlSafeWithDns(reqUrl, dnsLookup)) {
-          throw SecurityUrlBlockedException("Enlace bloqueado por apuntar a una red privada o local.")
+        if (enforcePublicHosts) {
+          resolveAndVerifyPublicDns(reqUrl, dnsLookup, logOutcome = false)
         }
         chain.proceed(req)
       }
@@ -445,36 +511,125 @@ object WishlistLinkImporter {
 
   private class SecurityUrlBlockedException(message: String) : IOException(message)
 
+  internal class DnsResolutionException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
   private class NonHtmlResponseException(message: String) : IOException(message)
 
   private class StoreBlockedException(message: String) : IOException(message)
 
   private class HttpStatusFailureException(val code: Int, message: String) : IOException(message)
 
+  internal fun isRetryableDirectFetchError(error: Throwable): Boolean {
+    return when (error) {
+      is SecurityUrlBlockedException,
+      is StoreBlockedException,
+      is HttpStatusFailureException,
+      is NonHtmlResponseException,
+      is SSLException -> false
+      is DnsResolutionException,
+      is UnknownHostException,
+      is ConnectException,
+      is SocketTimeoutException -> true
+      is IOException -> true
+      else -> false
+    }
+  }
+
   suspend fun fetchHtmlSafely(
     rawUrl: String,
     client: OkHttpClient = defaultHttpClient,
     dnsLookup: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
-    enforcePublicHosts: Boolean = true
+    enforcePublicHosts: Boolean = true,
+    maxRetries: Int = DEFAULT_DIRECT_RETRIES,
+    retryBackoffMs: Long = DEFAULT_RETRY_BACKOFF_MS,
+    cookieJarForRetry: CookieJar? = null
   ): FetchHtmlResult = withContext(Dispatchers.IO) {
     val cleanUrl = rawUrl.trim()
+    val safeUrl = AppLogger.sanitizeUrlForLog(cleanUrl)
     if (!cleanUrl.startsWith("https://", ignoreCase = true)) {
+      AppLogger.w("ImportDirect", "url_rejected_non_https url=$safeUrl")
       throw SecurityUrlBlockedException("Enlace inválido o no HTTPS (solo se permiten enlaces https://).")
     }
-    if (enforcePublicHosts && !verifyRemoteUrlSafeWithDns(cleanUrl, dnsLookup)) {
+    if (!isSafeRemoteUrlSyntax(cleanUrl)) {
+      AppLogger.w("ImportDirect", "url_rejected_syntax url=$safeUrl")
       throw SecurityUrlBlockedException("Enlace no válido o no permitido (solo HTTPS público).")
     }
-    if (!enforcePublicHosts && !isSafeRemoteUrlSyntax(cleanUrl)) {
-      throw SecurityUrlBlockedException("Enlace no válido (solo https://).")
+
+    val boundedRetries = maxRetries.coerceIn(0, 2)
+    var lastError: Throwable? = null
+
+    for (attempt in 0..boundedRetries) {
+      currentCoroutineContext().ensureActive()
+      val attemptNum = attempt + 1
+      val totalAttempts = boundedRetries + 1
+      val isRetryAttempt = attempt > 0
+      val attemptStartMs = System.currentTimeMillis()
+      AppLogger.i(
+        "ImportDirect",
+        "fetch_attempt=$attemptNum/$totalAttempts url=$safeUrl retryMode=$isRetryAttempt"
+      )
+
+      val attemptClient = if (!isRetryAttempt) {
+        client
+      } else {
+        client.newBuilder()
+          .retryOnConnectionFailure(true)
+          .connectTimeout(15L, TimeUnit.SECONDS)
+          .readTimeout(25L, TimeUnit.SECONDS)
+          .writeTimeout(15L, TimeUnit.SECONDS)
+          .callTimeout(45L, TimeUnit.SECONDS)
+          .apply {
+            if (cookieJarForRetry != null) {
+              cookieJar(cookieJarForRetry)
+            }
+          }
+          .build()
+      }
+
+      try {
+        if (enforcePublicHosts) {
+          resolveAndVerifyPublicDns(cleanUrl, dnsLookup, logOutcome = true)
+        }
+        return@withContext executeHtmlRequest(
+          targetUrl = cleanUrl,
+          client = attemptClient,
+          enforcePublicHosts = enforcePublicHosts,
+          dnsLookup = dnsLookup,
+          attemptNum = attemptNum,
+          attemptStartMs = attemptStartMs
+        )
+      } catch (cancel: CancellationException) {
+        throw cancel
+      } catch (e: Throwable) {
+        lastError = e
+        val elapsedMs = System.currentTimeMillis() - attemptStartMs
+        val retryable = isRetryableDirectFetchError(e)
+        val (_, phaseCode) = mapFetchErrorWithPhaseCode(e)
+        AppLogger.w(
+          "ImportDirect",
+          "fetch_error attempt=$attemptNum/$totalAttempts url=$safeUrl phase=$phaseCode ms=$elapsedMs retryable=$retryable err=${e.javaClass.simpleName}",
+          e
+        )
+        if (!retryable || attempt >= boundedRetries) {
+          throw e
+        }
+        val waitMs = retryBackoffMs * attemptNum
+        if (waitMs > 0L) {
+          delay(waitMs)
+        }
+      }
     }
-    executeHtmlRequest(cleanUrl, client, enforcePublicHosts, dnsLookup)
+
+    throw (lastError ?: IOException("No se pudo conectar con la tienda"))
   }
 
   private fun executeHtmlRequest(
     targetUrl: String,
     client: OkHttpClient,
     enforcePublicHosts: Boolean,
-    dnsLookup: (String) -> Array<InetAddress>
+    dnsLookup: (String) -> Array<InetAddress>,
+    attemptNum: Int,
+    attemptStartMs: Long
   ): FetchHtmlResult {
     val request = Request.Builder()
       .url(targetUrl)
@@ -487,10 +642,13 @@ object WishlistLinkImporter {
 
     client.newCall(request).execute().use { response ->
       val finalUrl = response.request.url.toString()
-      if (!finalUrl.startsWith("https://", ignoreCase = true) ||
-        (enforcePublicHosts && !verifyRemoteUrlSafeWithDns(finalUrl, dnsLookup))
-      ) {
+      val safeFinalUrl = AppLogger.sanitizeUrlForLog(finalUrl)
+      if (!finalUrl.startsWith("https://", ignoreCase = true)) {
+        AppLogger.w("ImportDirect", "redirect_blocked_non_https attempt=$attemptNum url=$safeFinalUrl")
         throw SecurityUrlBlockedException("La redirección apunta a una dirección no HTTPS o no permitida.")
+      }
+      if (enforcePublicHosts && !finalUrl.equals(targetUrl, ignoreCase = true)) {
+        resolveAndVerifyPublicDns(finalUrl, dnsLookup, logOutcome = false)
       }
 
       val body = response.body
@@ -500,28 +658,36 @@ object WishlistLinkImporter {
         contentType.contains("application/xhtml+xml")
 
       val code = response.code
+      val elapsedMs = System.currentTimeMillis() - attemptStartMs
       if (code == 403 || code == 429) {
+        AppLogger.w("ImportDirect", "http_blocked attempt=$attemptNum http=$code url=$safeFinalUrl ms=$elapsedMs")
         throw StoreBlockedException("La tienda bloqueó la lectura ($code)")
       }
       if (code == 404 || code == 410) {
+        AppLogger.w("ImportDirect", "http_not_found attempt=$attemptNum http=$code url=$safeFinalUrl ms=$elapsedMs")
         throw HttpStatusFailureException(code, "No se encontró el producto en ese enlace ($code)")
       }
       if (!response.isSuccessful && code != 503) {
+        AppLogger.w("ImportDirect", "http_error attempt=$attemptNum http=$code url=$safeFinalUrl ms=$elapsedMs")
         throw HttpStatusFailureException(code, "La tienda respondió con error HTTP $code")
       }
       if (!isHtmlType) {
-        throw NonHtmlResponseException("La página no contiene información legible")
+        AppLogger.w("ImportDirect", "non_html_content_type attempt=$attemptNum http=$code type=${contentType.take(40)} url=$safeFinalUrl ms=$elapsedMs")
+        throw NonHtmlResponseException("La tienda devolvió una respuesta no HTML (sin información legible)")
       }
       if (body == null) {
-        throw NonHtmlResponseException("La página no devolvió contenido legible")
+        AppLogger.w("ImportDirect", "empty_body attempt=$attemptNum http=$code url=$safeFinalUrl ms=$elapsedMs")
+        throw NonHtmlResponseException("La tienda devolvió una respuesta no HTML o vacía (sin información legible)")
       }
 
       val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
       val htmlBytes = readStreamUpToLimit(body.byteStream(), MAX_HTML_BYTES)
       val htmlText = String(htmlBytes, charset)
+      val totalMs = System.currentTimeMillis() - attemptStartMs
 
       if (htmlText.isBlank()) {
-        throw NonHtmlResponseException("La página no contiene información legible")
+        AppLogger.w("ImportDirect", "blank_html attempt=$attemptNum http=$code bytes=${htmlBytes.size} url=$safeFinalUrl ms=$totalMs")
+        throw NonHtmlResponseException("La tienda devolvió una respuesta no HTML o vacía (sin información legible)")
       }
 
       val lowerHtml = htmlText.lowercase(Locale.US)
@@ -531,13 +697,24 @@ object WishlistLinkImporter {
         (code == 503 && (lowerHtml.contains("captcha") || lowerHtml.contains("cloudflare") || lowerHtml.contains("attention required"))) ||
         (lowerHtml.contains("g-recaptcha") && !lowerHtml.contains("og:title") && !lowerHtml.contains("application/ld+json"))
       if (hasChallenge || code == 503) {
-        throw StoreBlockedException("La tienda bloqueó la lectura")
+        AppLogger.w(
+          "ImportDirect",
+          "store_challenge attempt=$attemptNum http=$code bytes=${htmlBytes.size} challenge=$hasChallenge url=$safeFinalUrl ms=$totalMs"
+        )
+        throw StoreBlockedException(
+          if (code == 503) "La tienda bloqueó la lectura (503)" else "La tienda bloqueó la lectura (captcha/anti-bot)"
+        )
       }
 
       if (contentType.isEmpty() && !lowerHtml.contains("<html") && !lowerHtml.contains("<head") && !lowerHtml.contains("<body") && !lowerHtml.contains("<title")) {
-        throw NonHtmlResponseException("La página no contiene información legible")
+        AppLogger.w("ImportDirect", "non_html_payload attempt=$attemptNum http=$code bytes=${htmlBytes.size} url=$safeFinalUrl ms=$totalMs")
+        throw NonHtmlResponseException("La tienda devolvió una respuesta no HTML (sin información legible)")
       }
 
+      AppLogger.i(
+        "ImportDirect",
+        "fetch_ok attempt=$attemptNum http=$code bytes=${htmlBytes.size} url=$safeFinalUrl ms=$totalMs"
+      )
       return FetchHtmlResult(finalUrl = finalUrl, html = htmlText)
     }
   }
@@ -576,20 +753,76 @@ object WishlistLinkImporter {
     onProgress: (current: Int, total: Int, currentUrl: String) -> Unit = { _, _, _ -> },
     storeCurrencyPrefs: StoreCurrencyPrefs? = null,
     cookieJar: CookieJar? = null,
-    allowBrowserCaptureFallback: Boolean = true
+    allowBrowserCaptureFallback: Boolean = true,
+    maxDirectRetries: Int = DEFAULT_DIRECT_RETRIES,
+    retryBackoffMs: Long = DEFAULT_RETRY_BACKOFF_MS
   ): List<ImportedWishlistDraft> {
     val cleanUrls = urls.map { it.trim() }.filter { it.isNotEmpty() }.take(MAX_BATCH_URLS)
     if (cleanUrls.isEmpty()) return emptyList()
 
+    val effectiveRetryBackoffMs = if (delayMsBetweenSameDomain == 0L) 0L else retryBackoffMs
     val batchCookieJar = if (fetcher == null) (cookieJar ?: InMemoryBatchCookieJar()) else null
     val batchClient = if (fetcher == null) {
-      createImportHttpClient(enforcePublicHosts = true, cookieJar = batchCookieJar!!)
+      createImportHttpClient(
+        enforcePublicHosts = true,
+        cookieJar = batchCookieJar!!,
+        retryOnConnectionFailure = false
+      )
     } else {
       null
     }
-    val activeFetcher: suspend (String) -> FetchHtmlResult = fetcher ?: { targetUrl ->
-      fetchHtmlSafely(targetUrl, client = batchClient!!)
+    val activeFetcher: suspend (String) -> FetchHtmlResult = if (fetcher == null) {
+      { targetUrl ->
+        fetchHtmlSafely(
+          rawUrl = targetUrl,
+          client = batchClient!!,
+          maxRetries = maxDirectRetries,
+          retryBackoffMs = effectiveRetryBackoffMs,
+          cookieJarForRetry = batchCookieJar
+        )
+      }
+    } else {
+      { targetUrl ->
+        val safeTarget = AppLogger.sanitizeUrlForLog(targetUrl)
+        val boundedRetries = maxDirectRetries.coerceIn(0, 2)
+        var lastErr: Throwable? = null
+        var result: FetchHtmlResult? = null
+        for (attempt in 0..boundedRetries) {
+          currentCoroutineContext().ensureActive()
+          val startMs = System.currentTimeMillis()
+          AppLogger.i("ImportDirect", "batch_fetch_attempt=${attempt + 1}/${boundedRetries + 1} url=$safeTarget")
+          try {
+            result = fetcher(targetUrl)
+            val elapsedMs = System.currentTimeMillis() - startMs
+            AppLogger.i(
+              "ImportDirect",
+              "batch_fetch_ok attempt=${attempt + 1} url=$safeTarget bytes=${result.html.length} ms=$elapsedMs"
+            )
+            break
+          } catch (cancel: CancellationException) {
+            throw cancel
+          } catch (e: Throwable) {
+            lastErr = e
+            val elapsedMs = System.currentTimeMillis() - startMs
+            val retryable = isRetryableDirectFetchError(e)
+            val (_, code) = mapFetchErrorWithPhaseCode(e)
+            AppLogger.w(
+              "ImportDirect",
+              "batch_fetch_fail attempt=${attempt + 1}/${boundedRetries + 1} url=$safeTarget phase=$code ms=$elapsedMs retryable=$retryable err=${e.javaClass.simpleName}",
+              e
+            )
+            if (!retryable || attempt >= boundedRetries) {
+              throw e
+            }
+            val waitMs = effectiveRetryBackoffMs * (attempt + 1)
+            if (waitMs > 0L) delay(waitMs)
+          }
+        }
+        result ?: throw (lastErr ?: IOException("No se pudo conectar con la tienda"))
+      }
     }
+
+    AppLogger.i("ImportBatch", "start count=${cleanUrls.size} type=$defaultType fallbackBrowser=$allowBrowserCaptureFallback")
 
     val existingByNormUrl = existingWishlist
       .filter { it.url.isNotBlank() }
@@ -825,9 +1058,25 @@ object WishlistLinkImporter {
         }
       }
 
+      val filledFields = buildList {
+        if (draft.title.isNotBlank()) add("title")
+        if (draft.store.isNotBlank()) add("store")
+        if (draft.priceText.isNotBlank()) add("price")
+        if (draft.currency.isNotBlank()) add("currency")
+        if (draft.releaseDate.isNotBlank()) add("releaseDate")
+        if (!draft.imageUrl.isNullOrBlank()) add("image")
+      }
+      AppLogger.i(
+        "ImportBatch",
+        "item=${index + 1}/${cleanUrls.size} url=${AppLogger.sanitizeUrlForLog(rawUrl)} status=${draft.status} phase=${draft.directFetchPhaseCode ?: "OK"} curr=${draft.currency.ifBlank { "-" }} fields=[${filledFields.joinToString(",")}] dup=${draft.isDuplicate}"
+      )
       drafts.add(draft)
     }
 
+    AppLogger.i(
+      "ImportBatch",
+      "done total=${drafts.size} ready=${drafts.count { it.status == ImportDraftStatus.READY }} review=${drafts.count { it.status == ImportDraftStatus.NEEDS_REVIEW }} browser=${drafts.count { it.status == ImportDraftStatus.NEEDS_BROWSER_CAPTURE }} failed=${drafts.count { it.status == ImportDraftStatus.FAILED }}"
+    )
     return drafts
   }
 
@@ -1090,7 +1339,7 @@ object WishlistLinkImporter {
       imageUrl = mergedImageUrl
     )
 
-    return existingDraft.copy(
+    val resultDraft = existingDraft.copy(
       finalUrl = mergedUrl,
       normalizedUrl = finalNorm,
       status = status,
@@ -1120,6 +1369,21 @@ object WishlistLinkImporter {
       duplicateExistingId = existingMatch?.id,
       duplicateMatchSource = dupSource
     )
+
+    val filledFieldNames = buildList {
+      if (resultDraft.title.isNotBlank()) add("title")
+      if (resultDraft.store.isNotBlank()) add("store")
+      if (resultDraft.priceText.isNotBlank()) add("price")
+      if (resultDraft.currency.isNotBlank()) add("currency")
+      if (resultDraft.releaseDate.isNotBlank()) add("releaseDate")
+      if (resultDraft.preorderDate.isNotBlank()) add("preorderDate")
+      if (!resultDraft.imageUrl.isNullOrBlank()) add("image")
+    }
+    AppLogger.i(
+      "ImportCapture",
+      "applied url=${AppLogger.sanitizeUrlForLog(effectiveUrl)} status=${resultDraft.status} curr=${resultDraft.currency.ifBlank { "-" }} fields=[${filledFieldNames.joinToString(",")}] missing=[${missingFields.joinToString(",")}]"
+    )
+    return resultDraft
   }
 
   private suspend fun waitSameDomainDelayIfNeeded(
@@ -1225,28 +1489,45 @@ object WishlistLinkImporter {
         }
         msg to code
       }
-      is SecurityUrlBlockedException ->
-        (error.message ?: "Enlace inválido o no HTTPS") to "Enlace no HTTPS / inválido"
+      is SecurityUrlBlockedException -> {
+        val msg = error.message ?: "Enlace inválido o no HTTPS"
+        val code = if (msg.contains("privada", ignoreCase = true) || msg.contains("local", ignoreCase = true)) {
+          "Bloqueo DNS"
+        } else {
+          "Enlace no HTTPS / inválido"
+        }
+        msg to code
+      }
+      is DnsResolutionException, is UnknownHostException ->
+        "DNS no pudo resolver el dominio de la tienda" to "DNS"
+      is ConnectException ->
+        "Conexión rechazada por la tienda" to "Conexión rechazada"
+      is SocketTimeoutException ->
+        "Tiempo de espera agotado al conectar con la tienda" to "Timeout"
+      is SSLException ->
+        "Error de seguridad TLS/SSL con la tienda" to "Error TLS"
       is NonHtmlResponseException ->
-        (error.message ?: "La página no contiene información legible") to "Sin datos"
+        (error.message ?: "La tienda devolvió una respuesta no HTML") to "No HTML"
       is HttpStatusFailureException -> {
         val msg = error.message ?: "La tienda respondió con error HTTP ${error.code}"
         msg to "HTTP ${error.code}"
       }
-      is SocketTimeoutException ->
-        "No se pudo conectar con la tienda" to "Timeout"
-      is UnknownHostException, is java.net.ConnectException ->
-        "No se pudo conectar con la tienda" to "Sin conexión"
       else -> {
         val msg = error.message.orEmpty().lowercase(Locale.US)
         when {
-          msg.contains("timeout") -> "No se pudo conectar con la tienda" to "Timeout"
-          msg.contains("failed to connect") || msg.contains("unable to resolve host") ->
-            "No se pudo conectar con la tienda" to "Sin conexión"
+          msg.contains("timeout") || msg.contains("timed out") ->
+            "Tiempo de espera agotado al conectar con la tienda" to "Timeout"
+          msg.contains("unable to resolve host") || msg.contains("no address associated") ->
+            "DNS no pudo resolver el dominio de la tienda" to "DNS"
+          msg.contains("failed to connect") || msg.contains("connection refused") ->
+            "Conexión rechazada por la tienda" to "Conexión rechazada"
+          msg.contains("ssl") || msg.contains("tls") || msg.contains("handshake") || msg.contains("cert") ->
+            "Error de seguridad TLS/SSL con la tienda" to "Error TLS"
           msg.contains("403") -> "La tienda bloqueó la lectura (403)" to "403"
           msg.contains("429") -> "La tienda bloqueó la lectura (429)" to "429"
+          msg.contains("503") -> "La tienda bloqueó la lectura (503)" to "503"
           msg.contains("captcha") || msg.contains("cloudflare") ->
-            "La tienda bloqueó la lectura" to "Bloqueo"
+            "La tienda bloqueó la lectura (captcha/anti-bot)" to "Bloqueo"
           else ->
             (error.message?.takeIf { it.isNotBlank() } ?: "No se pudo leer este enlace") to "Error de lectura"
         }

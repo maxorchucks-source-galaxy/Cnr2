@@ -5,6 +5,7 @@ import android.net.http.SslError
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -26,17 +27,15 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -79,6 +78,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -88,6 +88,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -100,6 +101,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import com.example.data.security.AppLogger
 import com.example.domain.JpySwitchActionResult
 import com.example.domain.StoreParserRules
 import com.example.domain.StoreWebViewMode
@@ -314,6 +316,16 @@ fun WishlistStoreWebViewDialog(
   var autoCaptureCancelledForDraft by remember(draftId, normalizedRootUrl) { mutableStateOf(false) }
   var isAutoCaptureCountdownActive by remember(draftId, normalizedRootUrl) { mutableStateOf(false) }
   var autoCaptureRemainingSeconds by remember(draftId, normalizedRootUrl) { mutableIntStateOf(2) }
+  var pageLoadStartMs by remember { mutableLongStateOf(0L) }
+  var consoleLogCount by remember(draftId, normalizedRootUrl) { mutableIntStateOf(0) }
+  var lastLoggedProgressMilestone by remember(draftId, normalizedRootUrl) { mutableIntStateOf(0) }
+
+  LaunchedEffect(normalizedRootUrl, draftId) {
+    AppLogger.i(
+      "StoreWebView",
+      "open url=${AppLogger.sanitizeUrlForLog(normalizedRootUrl ?: initialUrl)} mode=$viewMode autoCapture=$autoCaptureOnDetect prevPhase=${directFetchPhaseCode ?: "NONE"}"
+    )
+  }
 
   val domainLabel = remember(currentUrl) {
     runCatching {
@@ -323,6 +335,7 @@ fun WishlistStoreWebViewDialog(
 
   suspend fun performPageCapture(isAutoTriggered: Boolean) {
     if (isExtractingHtml || normalizedRootUrl == null || hasMainFrameError) return
+    val captureStartMs = System.currentTimeMillis()
     isAutoCaptureCountdownActive = false
     if (testSnapshotProvider != null) {
       isExtractingHtml = true
@@ -336,6 +349,11 @@ fun WishlistStoreWebViewDialog(
           snap = (snap2 ?: snap)?.copy(captureRetryAttempted = true)
         }
         val targetUrl = snap?.url?.takeIf { it.isNotBlank() } ?: currentUrl
+        val ms = System.currentTimeMillis() - captureStartMs
+        AppLogger.i(
+          "StoreWebView",
+          "capture_done auto=$isAutoTriggered url=${AppLogger.sanitizeUrlForLog(targetUrl)} ms=$ms curr=${snap?.currencyText?.ifBlank { "-" } ?: "-"} hasTitle=${!snap?.title.isNullOrBlank()} hasDate=${!snap?.releaseDateText.isNullOrBlank()} hasImg=${!snap?.imageUrl.isNullOrBlank()}"
+        )
         onUsePageData(targetUrl, html, null, snap)
       } finally {
         isExtractingHtml = false
@@ -344,12 +362,22 @@ fun WishlistStoreWebViewDialog(
     }
     if (testHtmlProvider != null) {
       val (finalUrl, html, cookieHeader) = testHtmlProvider.invoke()
+      val ms = System.currentTimeMillis() - captureStartMs
+      AppLogger.i(
+        "StoreWebView",
+        "capture_done auto=$isAutoTriggered url=${AppLogger.sanitizeUrlForLog(finalUrl)} ms=$ms htmlBytes=${html.length}"
+      )
       onUsePageData(finalUrl, html, cookieHeader, probeResult?.snapshot)
       return
     }
     val overrideSnap = probeResult?.snapshot
     if (testPageProbeOverride != null && overrideSnap != null) {
       val targetUrl = overrideSnap.url.takeIf { it.isNotBlank() } ?: currentUrl
+      val ms = System.currentTimeMillis() - captureStartMs
+      AppLogger.i(
+        "StoreWebView",
+        "capture_done auto=$isAutoTriggered url=${AppLogger.sanitizeUrlForLog(targetUrl)} ms=$ms curr=${overrideSnap.currencyText.ifBlank { "-" }} hasTitle=${overrideSnap.title.isNotBlank()} hasDate=${overrideSnap.releaseDateText.isNotBlank()}"
+      )
       onUsePageData(targetUrl, buildMinimalHtmlFromSnapshot(overrideSnap), null, overrideSnap)
       return
     }
@@ -382,6 +410,7 @@ fun WishlistStoreWebViewDialog(
         StoreWebViewPolicy.isSameRegistrableDomainHttps(it, rootUrl)
       } ?: currentUrl
       if (finalHtml.isNullOrBlank()) {
+        AppLogger.w("StoreWebView", "capture_empty_html auto=$isAutoTriggered url=${AppLogger.sanitizeUrlForLog(activeUrl)}")
         navNotice = "Espera a que cargue la página antes de leerla."
       } else {
         val cappedHtml = if (finalHtml.length > WishlistLinkImporter.MAX_HTML_BYTES) {
@@ -394,6 +423,11 @@ fun WishlistStoreWebViewDialog(
           cm.flush()
           cm.getCookie(activeUrl)
         }.getOrNull()
+        val ms = System.currentTimeMillis() - captureStartMs
+        AppLogger.i(
+          "StoreWebView",
+          "capture_done auto=$isAutoTriggered url=${AppLogger.sanitizeUrlForLog(activeUrl)} ms=$ms htmlBytes=${cappedHtml.length} curr=${finalSnap?.currencyText?.ifBlank { "-" } ?: "-"} hasTitle=${!finalSnap?.title.isNullOrBlank()} hasDate=${!finalSnap?.releaseDateText.isNullOrBlank()} hasImg=${!finalSnap?.imageUrl.isNullOrBlank()}"
+        )
         onSyncCurrencyCookies(activeUrl, cookieHeader)
         onUsePageData(activeUrl, cappedHtml, cookieHeader, finalSnap)
       }
@@ -491,6 +525,10 @@ fun WishlistStoreWebViewDialog(
 
       if (stableStreak >= 2 && !isExtractingHtml) {
         isAutoCaptureCountdownActive = true
+        AppLogger.i(
+          "StoreWebView",
+          "autocapture_countdown_start url=${AppLogger.sanitizeUrlForLog(currentUrl)} curr=${latestProbe?.detectedCurrency ?: "-"}"
+        )
         val initialSecs = ((autoCaptureCountdownMs + 999L) / 1000L).toInt().coerceAtLeast(1)
         autoCaptureRemainingSeconds = initialSecs
         val stepMs = 200L
@@ -764,6 +802,13 @@ fun WishlistStoreWebViewDialog(
 
     BackHandler(enabled = true, onBack = handleBackNavigation)
 
+    val safePadding = rememberDialogSafePadding()
+    val layoutDirection = LocalLayoutDirection.current
+    val safeStart = safePadding.calculateStartPadding(layoutDirection)
+    val safeEnd = safePadding.calculateEndPadding(layoutDirection)
+    val safeTop = safePadding.calculateTopPadding()
+    val safeBottom = safePadding.calculateBottomPadding()
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
       val isCompactPhone = maxWidth < 840.dp
       val density = LocalDensity.current
@@ -774,6 +819,7 @@ fun WishlistStoreWebViewDialog(
       val switchViewMode: (StoreWebViewMode) -> Unit = { nextMode ->
         if (viewMode != nextMode) {
           viewMode = nextMode
+          AppLogger.i("StoreWebView", "mode_switch mode=$nextMode url=${AppLogger.sanitizeUrlForLog(currentUrl)}")
           onViewModeChanged(currentUrl, nextMode)
           hasMainFrameError = false
           mainFrameErrorMessage = null
@@ -801,7 +847,7 @@ fun WishlistStoreWebViewDialog(
           .fillMaxSize()
           .then(
             if (isCompactPhone) Modifier
-            else Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)
+            else Modifier.padding(safePadding).padding(16.dp)
           ),
         contentAlignment = Alignment.Center
       ) {
@@ -814,7 +860,7 @@ fun WishlistStoreWebViewDialog(
             Modifier
               .fillMaxWidth()
               .widthIn(max = 960.dp)
-              .fillMaxHeight(0.95f)
+              .fillMaxHeight(0.94f)
               .testTag("store_webview_fullscreen_surface")
           },
           shape = if (isCompactPhone) RoundedCornerShape(0.dp) else RoundedCornerShape(20.dp),
@@ -834,9 +880,7 @@ fun WishlistStoreWebViewDialog(
                   .fillMaxWidth()
                   .then(
                     if (isCompactPhone) {
-                      Modifier.windowInsetsPadding(
-                        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
-                      )
+                      Modifier.padding(start = safeStart, end = safeEnd, top = safeTop)
                     } else {
                       Modifier
                     }
@@ -1241,6 +1285,7 @@ fun WishlistStoreWebViewDialog(
                         onClick = {
                           autoCaptureCancelledForDraft = true
                           isAutoCaptureCountdownActive = false
+                          AppLogger.i("StoreWebView", "autocapture_cancelled url=${AppLogger.sanitizeUrlForLog(currentUrl)}")
                           navNotice = "Autocaptura cancelada para este enlace. Usa \"Capturar datos de esta página\" cuando quieras."
                         },
                         modifier = Modifier
@@ -1292,9 +1337,7 @@ fun WishlistStoreWebViewDialog(
                     .fillMaxWidth()
                     .then(
                       if (isCompactPhone) {
-                        Modifier.windowInsetsPadding(
-                          WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-                        )
+                        Modifier.padding(start = safeStart, end = safeEnd, bottom = safeBottom)
                       } else {
                         Modifier
                       }
@@ -1487,9 +1530,37 @@ fun WishlistStoreWebViewDialog(
                         webChromeClient = object : WebChromeClient() {
                           override fun onProgressChanged(view: WebView?, newProgress: Int) {
                             pageProgress = newProgress
+                            val milestone = when {
+                              newProgress >= 100 -> 100
+                              newProgress >= 75 -> 75
+                              newProgress >= 50 -> 50
+                              newProgress >= 25 -> 25
+                              else -> 0
+                            }
+                            if (milestone > lastLoggedProgressMilestone) {
+                              lastLoggedProgressMilestone = milestone
+                              AppLogger.d("StoreWebView", "progress=$milestone%")
+                            }
                             if (newProgress >= 100) {
                               isPageLoading = false
                             }
+                          }
+
+                          override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                            if (consoleMessage != null && consoleLogCount < 20) {
+                              consoleLogCount++
+                              val lvl = consoleMessage.messageLevel()
+                              val safeText = AppLogger.sanitizeMessage(consoleMessage.message().orEmpty()).take(140)
+                              when (lvl) {
+                                ConsoleMessage.MessageLevel.ERROR ->
+                                  AppLogger.w("StoreWebViewJS", "console[ERR] line=${consoleMessage.lineNumber()} msg=$safeText")
+                                ConsoleMessage.MessageLevel.WARNING ->
+                                  AppLogger.d("StoreWebViewJS", "console[WARN] line=${consoleMessage.lineNumber()} msg=$safeText")
+                                else ->
+                                  AppLogger.d("StoreWebViewJS", "console[${lvl?.name ?: "LOG"}] msg=$safeText")
+                              }
+                            }
+                            return super.onConsoleMessage(consoleMessage)
                           }
 
                           override fun onCreateWindow(
@@ -1498,6 +1569,7 @@ fun WishlistStoreWebViewDialog(
                             isUserGesture: Boolean,
                             resultMsg: android.os.Message?
                           ): Boolean {
+                            AppLogger.w("StoreWebView", "popup_blocked url=${AppLogger.sanitizeUrlForLog(currentUrl)}")
                             navNotice = "Se bloqueó una ventana emergente por seguridad."
                             return false
                           }
@@ -1517,6 +1589,7 @@ fun WishlistStoreWebViewDialog(
                               navNotice = null
                               false
                             } else {
+                              AppLogger.w("StoreWebView", "nav_blocked url=${AppLogger.sanitizeUrlForLog(candidate)}")
                               navNotice = "Navegación bloqueada fuera del dominio de la tienda."
                               true
                             }
@@ -1527,6 +1600,8 @@ fun WishlistStoreWebViewDialog(
                             url: String?,
                             favicon: android.graphics.Bitmap?
                           ) {
+                            pageLoadStartMs = System.currentTimeMillis()
+                            lastLoggedProgressMilestone = 0
                             isPageLoading = true
                             hasMainFrameError = false
                             mainFrameErrorMessage = null
@@ -1536,10 +1611,23 @@ fun WishlistStoreWebViewDialog(
                             if (!url.isNullOrBlank()) {
                               currentUrl = url
                             }
+                            AppLogger.i(
+                              "StoreWebView",
+                              "page_start url=${AppLogger.sanitizeUrlForLog(url ?: currentUrl)} mode=$viewMode"
+                            )
                           }
 
                           override fun onPageFinished(view: WebView?, url: String?) {
                             isPageLoading = false
+                            val loadMs = if (pageLoadStartMs > 0L) {
+                              (System.currentTimeMillis() - pageLoadStartMs).coerceAtLeast(0L)
+                            } else {
+                              0L
+                            }
+                            AppLogger.i(
+                              "StoreWebView",
+                              "page_finish url=${AppLogger.sanitizeUrlForLog(url ?: currentUrl)} ms=$loadMs mode=$viewMode"
+                            )
                             runCatching {
                               val cm = CookieManager.getInstance()
                               cm.flush()
@@ -1576,6 +1664,10 @@ fun WishlistStoreWebViewDialog(
                                   hasProductContent = true
                                   loadTimedOut = false
                                 }
+                                AppLogger.d(
+                                  "StoreWebView",
+                                  "probe_finish curr=${parsed.detectedCurrency ?: "-"} hasContent=${parsed.hasProductContent} overlay=${parsed.hasDarkOverlay}"
+                                )
                               }
                             }
                           }
@@ -1597,7 +1689,12 @@ fun WishlistStoreWebViewDialog(
                             if (request?.isForMainFrame == true) {
                               isPageLoading = false
                               hasMainFrameError = true
+                              val errCode = error?.errorCode ?: -1
                               val desc = error?.description?.toString()?.takeIf { it.isNotBlank() }
+                              AppLogger.e(
+                                "StoreWebView",
+                                "main_frame_error code=$errCode desc=${AppLogger.sanitizeMessage(desc ?: "sin detalle")} url=${AppLogger.sanitizeUrlForLog(request.url?.toString() ?: currentUrl)}"
+                              )
                               mainFrameErrorMessage = if (desc != null) {
                                 "No se pudo cargar la página ($desc)."
                               } else {
@@ -1614,6 +1711,10 @@ fun WishlistStoreWebViewDialog(
                             handler?.cancel()
                             isPageLoading = false
                             hasMainFrameError = true
+                            AppLogger.e(
+                              "StoreWebView",
+                              "ssl_error primary=${error?.primaryError ?: -1} url=${AppLogger.sanitizeUrlForLog(error?.url ?: currentUrl)}"
+                            )
                             mainFrameErrorMessage = "Conexión bloqueada por certificado SSL no válido."
                           }
                         }

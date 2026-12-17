@@ -1034,7 +1034,13 @@ class MainViewModel(
   }
 
   fun navigateTo(screen: AppScreen) {
+    val previous = _currentScreen.value
     _currentScreen.value = screen
+    if (previous != screen) {
+      AppLogger.i("Nav", "screen=${screen.name} from=${previous.name}")
+    } else {
+      AppLogger.d("Nav", "screen_reselect=${screen.name}")
+    }
     if (screen == AppScreen.ACCOUNTS) {
       viewModelScope.launch(Dispatchers.IO) {
         runCatching { dao.reconcilePendingNonCreditObligationsTransaction() }
@@ -2603,6 +2609,10 @@ class MainViewModel(
     }
     val savedFallbackMode = activeImportFallbackModePrefs().getFallbackMode()
     val savedAutoCapture = activeImportFallbackModePrefs().isAutoCaptureOnDetectEnabled()
+    AppLogger.i(
+      "WishlistImport",
+      "dialog_open type=$cleanType fallback=$savedFallbackMode autoCapture=$savedAutoCapture prefill=${!prefillUrl.isNullOrBlank()}"
+    )
     wishlistFetchJob?.cancel()
     wishlistFetchJob = null
     _wishlistLinkImportState.value = WishlistLinkImportUiState(
@@ -2621,12 +2631,14 @@ class MainViewModel(
       showToast("No se encontró ningún enlace http o https en el texto compartido.")
       return false
     }
+    AppLogger.i("WishlistImport", "shared_intent url=${AppLogger.sanitizeUrlForLog(firstUrl)}")
     navigateTo(AppScreen.WISHLIST)
     openWishlistLinkImporter(defaultType = "PREORDER", prefillUrl = firstUrl)
     return true
   }
 
   fun closeWishlistLinkImporter() {
+    AppLogger.i("WishlistImport", "dialog_close drafts=${_wishlistLinkImportState.value.drafts.size}")
     wishlistFetchJob?.cancel()
     wishlistFetchJob = null
     _wishlistLinkImportState.value = WishlistLinkImportUiState()
@@ -2659,15 +2671,18 @@ class MainViewModel(
 
   fun updateWishlistImportFallbackMode(mode: DirectFetchFallbackMode) {
     activeImportFallbackModePrefs().saveFallbackMode(mode)
+    AppLogger.i("WishlistImport", "fallback_mode_changed mode=$mode")
     _wishlistLinkImportState.update { it.copy(fallbackMode = mode) }
   }
 
   fun updateWishlistImportAutoCapture(enabled: Boolean) {
     activeImportFallbackModePrefs().saveAutoCaptureOnDetectEnabled(enabled)
+    AppLogger.i("WishlistImport", "auto_capture_changed enabled=$enabled")
     _wishlistLinkImportState.update { it.copy(autoCaptureOnDetect = enabled) }
   }
 
   fun cancelWishlistLinkFetch() {
+    AppLogger.i("WishlistImport", "fetch_cancelled_by_user")
     wishlistFetchJob?.cancel()
     wishlistFetchJob = null
     _wishlistLinkImportState.update {
@@ -2740,6 +2755,11 @@ class MainViewModel(
 
         val currentFallbackMode = _wishlistLinkImportState.value.fallbackMode
         val allowBrowserCapture = currentFallbackMode != DirectFetchFallbackMode.DIRECT_ONLY
+        val batchStartMs = System.currentTimeMillis()
+        AppLogger.i(
+          "WishlistImport",
+          "fetch_batch_begin urls=${allUrls.size} fallback=$currentFallbackMode first=${AppLogger.sanitizeUrlForLog(allUrls.first())}"
+        )
 
         val parsedDrafts = WishlistLinkImporter.fetchAndParseBatch(
           urls = allUrls,
@@ -2771,6 +2791,11 @@ class MainViewModel(
         } else {
           null
         }
+
+        AppLogger.i(
+          "WishlistImport",
+          "fetch_batch_end ms=${System.currentTimeMillis() - batchStartMs} drafts=${parsedDrafts.size} browserQueue=${queueIds.size} autoOpenBrowser=${autoOpenDraftId != null}"
+        )
 
         _wishlistLinkImportState.update {
           it.copy(
@@ -2869,9 +2894,14 @@ class MainViewModel(
       draft.finalUrl.ifBlank { draft.originalUrl }
     )
     if (normalized == null) {
+      AppLogger.w("StoreWebView", "open_blocked_url url=${AppLogger.sanitizeUrlForLog(draft.originalUrl)}")
       showToast("Este enlace no permite abrirse en la vista segura de tienda.")
       return
     }
+    AppLogger.i(
+      "StoreWebView",
+      "open_manual url=${AppLogger.sanitizeUrlForLog(normalized)} prevPhase=${draft.directFetchPhaseCode ?: "NONE"}"
+    )
     _wishlistLinkImportState.update {
       it.copy(
         activeWebViewDraftId = draftId,
@@ -2950,6 +2980,7 @@ class MainViewModel(
   }
 
   fun closeWishlistDraftWebView() {
+    AppLogger.i("StoreWebView", "close_manual")
     _wishlistLinkImportState.update { st ->
       val closedId = st.activeWebViewDraftId
       val remainingQueue = st.pendingBrowserQueueDraftIds.filter { qId ->

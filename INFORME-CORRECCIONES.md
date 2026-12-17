@@ -2404,3 +2404,71 @@ Configuration cache entry reused.
 3. Observar el aviso **"Datos detectados, capturando…"** durante `2 s` y probar dos flujos: (a) dejar completar los `2 s` para comprobar que captura automáticamente, cierra el navegador, muestra el resumen **`"Capturado: Strong Body 1/12 · ¥7,608 JPY · 2027/06/30 · imagen ✓"`**, deja **`Listos: 1` / `Guardar 1`** y **no guarda automáticamente**; (b) tocar **"Cancelar"** en el aviso de `2 s` para comprobar que se queda en el navegador en ese enlace y deja activo el siguiente.
 4. En **pantalla angosta / texto grande del sistema**, revisar que todos los chips de la barra superior del navegador envuelven sin cortarse horizontalmente y que los botones inferiores (**Cancelar** / **Capturar datos de esta página** y **Cerrar** / **Guardar 1**) se ven completos por encima de la barra de navegación.
 5. Probar un enlace japonés en **USD/MXN** para verificar que **no** autocaptura y mantiene visible el botón **`¥ JPY`** hasta cambiar a yenes; y probar un lote de 2 enlaces verificando que después del primero vuelve al formulario con **`"Capturar siguiente"`**.
+
+---
+
+## 33. Ronda 6.2.27 (`versionCode = 37` / BD `v11`) — Lectura directa, botones fuera de la barra de navegación y Logdebug completo
+
+- **Base verificada → destino:** `6.2.26 / versionCode = 36` → **`6.2.27 / versionCode = 37`**. Room **`CURRENT_VERSION = 11` sin migración de BD** y sin nuevas dependencias Gradle. Intactos tabla de preventas, zoom, caché de miniaturas, exportación Excel/JSON, tarjetas, cuentas, saldos, movimientos, préstamos y matemática financiera.
+
+### 33.1 Cambios aplicados por bloque
+
+1. **Lectura directa más resistente, diagnósticos exactos y respaldo automático por defecto (`WishlistLinkImporter.kt`, `JapaneseStoreRules.kt`):**
+   - **Causa raíz corregida:** `verifyRemoteUrlSafeWithDns()` atrapaba `UnknownHostException` y devolvía `false`, haciendo que `fetchHtmlSafely()` lanzara `SecurityUrlBlockedException` (no reintentable, bloqueando el respaldo en navegador y sin escribir nada en Logdebug). Se separó `resolveAndVerifyPublicDns()` para diferenciar `DnsResolutionException` (fallo de DNS transitorio/real) de un bloqueo de seguridad por IP privada/loopback.
+   - **Reintentos seguros y timeouts separados:** Hasta **2 reintentos** ante fallos transitorios (DNS, conexión, timeout, TLS) con timeouts separados (`connect = 12 s`, `read = 20 s`, `write = 15 s`, `call = 35 s`; en reintento sube a `retryOnConnectionFailure(true)` y `15 s / 25 s / 15 s / 45 s` reutilizando el `CookieJar` de preferencias de moneda por dominio), sin reintentar nunca respuestas terminales HTTP `403/404` ni repetir lookup DNS duplicado cuando `finalUrl == targetUrl`.
+   - **Causas visibles claras (sin mensajes falsos como `"página detenida"`):** Mensajes y códigos diferenciados para DNS, conexión rechazada, tiempo de espera agotado, error TLS/SSL, HTTP `403/429/503`, captcha/protección de tienda, respuesta no HTML (sin información legible) y bloqueo DNS de seguridad.
+   - **Respaldo automático por defecto (`AUTO_BROWSER`):** `InMemoryImportFallbackModePrefs` y `SharedPrefsImportFallbackModePrefs` usan `ImportFallbackMode.AUTO_BROWSER` por defecto cuando la autocaptura está activa y no hay preferencia explícita guardada, respetando siempre cualquier elección manual (`ASK_ME` o `DIRECT_ONLY`).
+
+2. **Botones de pie estrictamente por encima de la barra de navegación del sistema (`DialogSafeInsets.kt`, `MainActivity.kt`, `WishlistLinkImportDialog.kt`, `WishlistStoreWebViewDialog.kt`):**
+   - **Causa raíz corregida:** Con `targetSdk = 36` (Android 15/16 edge-to-edge obligatorio), las ventanas `Dialog` a pantalla completa pueden recibir `WindowInsets.safeDrawing` en `0` en ciertos OEM mientras la ventana raíz de `MainActivity` sí reporta los insets reales de barra de estado, barra de navegación (3 botones o gestos) e IME.
+   - **Solución centralizada:** Nuevo `DialogSafeInsets.kt` (`LocalDialogSafeSystemInsets` provisto desde `MainActivity` + `rememberDialogSafePadding()`) que toma el máximo por borde entre `MainActivity`, `ViewCompat.getRootWindowInsets(dialogView)`, `ViewCompat.getRootWindowInsets(activity.window.decorView)` y `WindowInsets.safeDrawing` (sin doble relleno).
+   - **Layout a pantalla completa en teléfonos compactos:** Tanto `WishlistLinkImportDialog` (pasos A y B) como `WishlistStoreWebViewDialog` usan `fillMaxSize()` con `RoundedCornerShape(0.dp)` en pantallas compactas (eliminando `fillMaxHeight(0.96f)` centrado que empujaba el pie bajo la barra del sistema) y aplican `rememberDialogSafePadding()` a `topBar`, contenido y `bottomBar`, garantizando todos los botones de pie (`>= 52.dp`) completamente visibles y tocables por encima de la barra de navegación y el teclado.
+
+3. **Logdebug completo y respetuoso de la privacidad (`AppLogger.kt`, `MainActivity.kt`, `MainViewModel.kt`, `WishlistLinkImporter.kt`, `WishlistStoreWebViewDialog.kt`, `DataAndSettingsScreens.kt`):**
+   - **Sesión y diagnóstico del dispositivo al arranque:** Identificador corto de sesión `[sid=xxxxxx]` en cada línea; telemetría al iniciar (`app`, `device`, `android`, `screen`, `density`, `fontScale`, `navMode`, `locale`, `tz`); detección de cierre inesperado previo (`CrashRecovery`) con persistencia en `installUncaughtExceptionHandler`; y monitor pasivo `ConnectivityManager.NetworkCallback` registrando transporte (`wifi`/`cellular`), VPN, validación y DNS privado (nunca IP ni ubicación).
+   - **Trazabilidad completa de importador, navegación y WebView:** Registro por fase y duración en milisegundos de `fetchHtmlSafely`, `fetchAndParseBatch`, `applyWebViewHtmlToDraft`, `MainViewModel` (`navigateTo`, apertura/cierre de diálogos, cambios de modo/autocaptura, inicio/fin de lote) y `WishlistStoreWebViewDialog` (`onPageStarted`/`onPageFinished`, progreso `DEBUG`, `onReceivedError`, `onReceivedSslError`, bloqueos de navegación/popups, `onConsoleMessage` acotado y sanitizado, cuenta regresiva/cancelación de autocaptura y campos detectados).
+   - **Sanitización estricta:** `sanitizeUrlForLog` conserva solo dominio y ruta (sin query params ni fragmentos), y `sanitizeMessage` redacta cookies, tokens, encabezados de autorización, contraseñas y montos financieros antes de persistir o exportar. Se actualizó la tarjeta de Logdebug en Ajustes reflejando el alcance y las garantías de privacidad.
+
+### 33.2 Archivos modificados y agregados
+
+- `app/build.gradle.kts` (`versionCode = 37`, `versionName = "6.2.27"`)
+- `app/src/main/java/com/example/data/security/AppLogger.kt`
+- `app/src/main/java/com/example/ui/components/DialogSafeInsets.kt` *(nuevo)*
+- `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt`
+- `app/src/main/java/com/example/ui/components/WishlistStoreWebViewDialog.kt`
+- `app/src/main/java/com/example/domain/JapaneseStoreRules.kt`
+- `app/src/main/java/com/example/domain/WishlistLinkImporter.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/src/main/java/com/example/ui/screens/DataAndSettingsScreens.kt`
+- `app/src/test/java/com/example/PhaseLogdebugNavegacion627Test.kt` *(nuevo, 5 pruebas)*
+- `app/src/test/java/com/example/PhaseAutocaptura626Test.kt` *(modo `ASK_ME` explícito en `t01..t04` y verificación de versión `>= 36` en `t05`)*
+- `app/src/test/java/com/example/PhaseCapturarNavegador625Test.kt` *(modo `ASK_ME` explícito en `t01..t03`)*
+- `app/src/test/java/com/example/PhaseImportadorMht622Test.kt` *(mensaje específico de timeout en `t10`)*
+
+### 33.3 Verificación acotada y compilación
+
+- **Comando ejecutado (solo suites acotadas):**
+  ```text
+  ./gradlew :app:testDebugUnitTest --tests "com.example.PhaseLogdebugNavegacion627Test" --tests "com.example.PhaseAutocaptura626Test" --tests "com.example.PhaseCapturarNavegador625Test" --tests "com.example.PhaseImportadorMht622Test" --tests "com.example.PhaseImportarEnlaces638Test" --console=plain
+  ```
+- **Salida real:** `BUILD SUCCESSFUL in 2m 51s` (`32 actionable tasks: 7 executed, 25 up-to-date`).
+- **Resultados XML (`app/build/test-results/testDebugUnitTest/`): `39` pruebas ejecutadas en `5` suites (`0` fallos, `0` errores, `0` omitidas):**
+  - `TEST-com.example.PhaseLogdebugNavegacion627Test.xml`: **`5` tests (`0` fallos, `0` errores, `0` omitidas, `1.901s`)**:
+    - `t01_dnsAndConnectionErrors_retryUpTo2Times_reportExactReasonAndLogSanitizedDetails`: PASSED (`0.115s`)
+    - `t02_http403_reportsBlocked403NotNoConnection_zeroConnectionRetriesAndLogsHttp403`: PASSED (`0.119s`)
+    - `t03_simulatedNavigationBarInsets_keepFooterButtonsStrictlyAboveNavBarInAllImportDialogs`: PASSED (`0.444s`)
+    - `t04_appLogger_recordsSessionDeviceCrashRecoveryNetworkAndSanitizesSensitiveDataAndExports`: PASSED (`0.088s`)
+    - `t05_defaultAutoBrowserFlow_strongBodyEndToEnd_respectsExplicitAskMeAndVersion627`: PASSED (`1.124s`)
+  - `TEST-com.example.PhaseAutocaptura626Test.xml`: **`5` tests (`0` fallos, `0` errores, `0` omitidas, `3.488s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseCapturarNavegador625Test.xml`: **`7` tests (`0` fallos, `0` errores, `0` omitidas, `3.284s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportadorMht622Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `16.518s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportarEnlaces638Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `11.931s`)**: todas en `PASSED`.
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 33.4 Checklist para probar en teléfono
+
+1. Exportar primero un **respaldo JSON manual** en **Ajustes → Respaldo** y confirmar sincronización del repositorio antes de instalar `6.2.27 (37)`.
+2. En **Preventas y deseos → Importar desde enlace**, pegar un enlace real de **Nin-Nin Game (Strong Body 1/12)**: verificar si la lectura directa se recupera sola tras reintento o, si la tienda responde `403`/bloqueo, comprobar que muestra el motivo exacto (nunca `"página detenida"`), abre automáticamente el navegador (`AUTO_BROWSER` por defecto), autocaptura en `2 s` y deja **`Listos: 1` / `Guardar 1`** sin guardar automáticamente.
+3. Revisar tanto el diálogo de **Importar desde enlace** (pasos A y B) como el **WebView de tienda** con barra de navegación de **3 botones y de gestos**, en vertical, horizontal y con texto grande del sistema: todos los botones inferiores (**Cerrar**, **Guardar 1**, **Cancelar**, **Capturar datos de esta página**) deben quedar completamente visibles y tocables por encima de la barra del teléfono.
+4. Ir a **Ajustes → Logdebug**, exportar/compartir el archivo y comprobar que incluye `[sid=...]`, datos de arranque del equipo/red y el rastro completo del intento de lectura directa y WebView, sin URLs con parámetros sensibles, sin cookies/tokens y sin montos personales.
