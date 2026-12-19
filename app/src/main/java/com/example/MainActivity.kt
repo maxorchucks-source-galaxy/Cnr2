@@ -22,6 +22,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -101,7 +104,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -158,12 +160,14 @@ import com.example.ui.components.ConfirmObligationDialog
 import com.example.ui.components.CurrencyTickerStrip
 import com.example.ui.components.DepositGoalDialog
 import com.example.ui.components.GoalFormDialog
-import com.example.ui.components.LocalDialogSafeSystemInsets
 import com.example.ui.components.MovementFormDialog
 import com.example.ui.components.ObligationFormDialog
 import com.example.ui.components.PayCardDialog
 import com.example.ui.components.TelemetryStrip
+import com.example.ui.components.WishlistLinkImportDialog
+import com.example.ui.components.rememberActivityImporterSafeInsets
 import com.example.domain.WishlistExcelExporter
+import com.example.domain.WishlistStoreAutocomplete
 import com.example.ui.screens.AccountsScreen
 import com.example.ui.screens.AiCopilotScreen
 import com.example.ui.screens.BudgetScreen
@@ -878,8 +882,6 @@ class MainActivity : FragmentActivity() {
         }
       }
 
-      val activitySafeInsets = WindowInsets.safeDrawing.asPaddingValues()
-      CompositionLocalProvider(LocalDialogSafeSystemInsets provides activitySafeInsets) {
       MyApplicationTheme(
         darkTheme = state.isDarkTheme,
         themeColor = state.themeColor,
@@ -1042,7 +1044,6 @@ class MainActivity : FragmentActivity() {
             )
           }
         }
-      }
       }
     }
   }
@@ -1564,12 +1565,20 @@ fun FlujoControlNativeApp(
     }
   }
 
+  val importUiState by vm.wishlistLinkImportState.collectAsStateWithLifecycle()
+  val importerSafeInsets = rememberActivityImporterSafeInsets(viaLabel = "A_ACTIVITY_OVERLAY")
+  val availableWishlistStores = remember(state.wishlistStores, state.wishlist) {
+    WishlistStoreAutocomplete.canonicalDistinctStores(
+      state.wishlistStores + state.wishlist.map { it.store }
+    )
+  }
+
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val isExpandedScreen = maxWidth >= 840.dp
 
     ModalNavigationDrawer(
       drawerState = drawerState,
-      gesturesEnabled = !isExpandedScreen,
+      gesturesEnabled = !isExpandedScreen && !importUiState.isOpen,
       drawerContent = {
         ModalDrawerSheet(
           modifier = Modifier
@@ -2010,7 +2019,6 @@ fun FlujoControlNativeApp(
           )
 
           AppScreen.WISHLIST -> {
-            val importUiState by vm.wishlistLinkImportState.collectAsStateWithLifecycle()
             WishlistScreen(
               state = state,
               onRefreshRates = { vm.refreshExchangeRates(silent = false) },
@@ -2057,7 +2065,8 @@ fun FlujoControlNativeApp(
               onCancelBrowserQueue = { vm.cancelBrowserCaptureQueue() },
               onSyncCurrencyCookies = { pageUrl, cookieHeader ->
                 vm.syncWebViewCurrencyCookies(pageUrl, cookieHeader)
-              }
+              },
+              renderLinkImportOverlayInline = false
             )
           }
 
@@ -2219,6 +2228,25 @@ fun FlujoControlNativeApp(
                 ctxIncludeObligations = ctxIncludeObligations,
                 ctxIncludeGoals = ctxIncludeGoals
               )
+            },
+            onExportAiContext = { fileName, content ->
+              onSaveDocumentFile(fileName, content, "text/plain")
+            },
+            onOpenDataScreen = { vm.navigateTo(AppScreen.DATA) },
+            onManualBackupJson = {
+              vm.exportBackupJsonAsync { json ->
+                onSaveDocumentFile(
+                  "flujocontrol_respaldo_v3_${FinancialEngine.todayISO()}.json",
+                  json,
+                  "application/json"
+                )
+              }
+            },
+            onRestoreBackupFile = onPickBackupJsonFile,
+            onExportCsv = {
+              vm.exportCsvAsync { csv ->
+                onSaveDocumentFile("flujocontrol_movimientos_${FinancialEngine.todayISO()}.csv", csv, "text/csv")
+              }
             }
           )
                   }
@@ -2228,6 +2256,55 @@ fun FlujoControlNativeApp(
           }
         }
       }
+    }
+
+    // Vía A: Importador y navegador de tienda como overlay a pantalla completa dentro de la Activity
+    // (sin ventana Dialog separada), con los insets reales sin consumir por el Scaffold interior.
+    AnimatedVisibility(
+      visible = importUiState.isOpen,
+      enter = fadeIn(),
+      exit = fadeOut()
+    ) {
+      WishlistLinkImportDialog(
+        state = importUiState,
+        existingStores = availableWishlistStores,
+        onConvertToMxn = { amt, curr -> vm.convertToMxn(amt, curr) },
+        onDismiss = { vm.closeWishlistLinkImporter() },
+        onInputChanged = { vm.updateWishlistImportInputText(it) },
+        onTypeChanged = { vm.updateWishlistImportTargetType(it) },
+        onPreorderDateChanged = { vm.updateWishlistImportPreorderDate(it) },
+        onStartFetch = { vm.startWishlistLinkFetch() },
+        onCancelFetch = { vm.cancelWishlistLinkFetch() },
+        onUpdateDraft = { draftId, transform -> vm.updateWishlistImportDraft(draftId, transform) },
+        onRemoveDraft = { vm.removeWishlistImportDraft(it) },
+        onConfirmSave = { vm.confirmSaveWishlistImportBatch() },
+        onOpenDraftWebView = { vm.openWishlistDraftWebView(it) },
+        onCloseDraftWebView = { vm.closeWishlistDraftWebView() },
+        onUseWebViewPageData = { draftId, pageUrl, html, cookieHeader, snapshot ->
+          vm.applyWebViewPageToDraft(draftId, pageUrl, html, cookieHeader, snapshot)
+        },
+        getStoreCurrencyCookiesForUrl = { vm.getStoreCurrencyCookiesForUrl(it) },
+        onForgetStoreCurrency = { vm.forgetStoreCurrencyForUrl(it) },
+        resolveStoreWebViewMode = { pageUrl, draftCurrency ->
+          vm.resolveWebViewModeForDraft(pageUrl, draftCurrency)
+        },
+        onSaveStoreWebViewMode = { pageUrl, mode ->
+          vm.saveWebViewModeForUrl(pageUrl, mode)
+        },
+        onFallbackModeChanged = { vm.updateWishlistImportFallbackMode(it) },
+        onAutoCaptureChanged = { vm.updateWishlistImportAutoCapture(it) },
+        onStartBrowserQueue = { vm.startPendingBrowserCaptureQueue() },
+        onOpenNextQueuedDraft = { vm.openNextQueuedBrowserDraft() },
+        onSkipQueuedDraft = { vm.skipQueuedBrowserDraft(it) },
+        onCancelBrowserQueue = { vm.cancelBrowserCaptureQueue() },
+        onSyncCurrencyCookies = { pageUrl, cookieHeader ->
+          vm.syncWebViewCurrencyCookies(pageUrl, cookieHeader)
+        },
+        bottomSystemInset = importerSafeInsets.measuredBottom,
+        topSystemInset = importerSafeInsets.top,
+        startSystemInset = importerSafeInsets.start,
+        endSystemInset = importerSafeInsets.end
+      )
     }
   }
 

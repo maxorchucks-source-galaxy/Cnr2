@@ -157,7 +157,9 @@ data class ParsedHtmlProduct(
   val reviewPrice: Boolean = false,
   val reviewCurrency: Boolean = false,
   val reviewDate: Boolean = false,
-  val reviewReason: String? = null
+  val reviewReason: String? = null,
+  val priceSource: String = "ninguna",
+  val missingPriceReason: String? = null
 )
 
 data class FetchHtmlResult(
@@ -858,6 +860,12 @@ object WishlistLinkImporter {
           existingStores = existingStores,
           rule = rule
         )
+        var loggedPriceSource = parsed.priceSource
+        var loggedMissingPriceReason = parsed.missingPriceReason
+        AppLogger.i(
+          "ImportParse",
+          "store=${rule?.domain ?: "general"} url=${AppLogger.sanitizeUrlForLog(fetched.finalUrl)} priceSource=${parsed.priceSource} hasPrice=${parsed.price != null} curr=${parsed.currency.ifBlank { "-" }} reason=${parsed.missingPriceReason ?: "-"}"
+        )
         if (parsed.title.isBlank() && parsed.price == null && parsed.releaseDate.isBlank()) {
           throw NonHtmlResponseException("La página no contiene información legible")
         }
@@ -867,6 +875,7 @@ object WishlistLinkImporter {
         if (rule?.forceJpy == true && !parsed.currency.equals("JPY", ignoreCase = true)) {
           val initialCurrency = parsed.currency.trim().uppercase(Locale.US)
           val initialPrice = parsed.price
+          val initialSource = parsed.priceSource
           val savedRule = storeCurrencyPrefs?.getPreferredJpyRule(fetchedHostKey)
           val candidatePair = if (savedRule != null) {
             StoreParserRules.applyJpyRuleToUrl(fetched.finalUrl, savedRule)
@@ -901,6 +910,10 @@ object WishlistLinkImporter {
                 existingStores = existingStores,
                 rule = rule
               )
+              AppLogger.i(
+                "ImportParse",
+                "retry store=${rule.domain} url=${AppLogger.sanitizeUrlForLog(retryResult.finalUrl)} priceSource=${retryParsed.priceSource} hasPrice=${retryParsed.price != null} curr=${retryParsed.currency.ifBlank { "-" }} reason=${retryParsed.missingPriceReason ?: "-"}"
+              )
               val sameProduct = isSameProductAfterSwitch(
                 originalUrl = fetched.finalUrl,
                 originalTitle = parsed.title,
@@ -921,18 +934,41 @@ object WishlistLinkImporter {
             }
           }
 
-          parsed = resolvedFromRetry ?: enforceNonJpyFallbackReview(
-            parsed = parsed,
-            seenPrice = initialPrice,
-            seenCurrency = initialCurrency
-          )
+          if (resolvedFromRetry != null) {
+            parsed = resolvedFromRetry
+            loggedPriceSource = resolvedFromRetry.priceSource
+            loggedMissingPriceReason = resolvedFromRetry.missingPriceReason
+          } else {
+            val clearReason = if (initialCurrency.isNotBlank() && initialCurrency != "JPY") {
+              "non_jpy_$initialCurrency"
+            } else {
+              parsed.missingPriceReason ?: "missing_currency"
+            }
+            AppLogger.w(
+              "ImportParse",
+              "cleared store=${rule.domain} url=${AppLogger.sanitizeUrlForLog(displayFinalUrl)} initialPriceSource=$initialSource reason=$clearReason"
+            )
+            parsed = enforceNonJpyFallbackReview(
+              parsed = parsed,
+              seenPrice = initialPrice,
+              seenCurrency = initialCurrency
+            ).copy(
+              priceSource = initialSource,
+              missingPriceReason = clearReason
+            )
+            loggedPriceSource = initialSource
+            loggedMissingPriceReason = clearReason
+          }
         } else if (rule?.forceJpy == true && parsed.currency.isBlank()) {
+          val reason = parsed.missingPriceReason ?: "no_price_or_currency"
           parsed = parsed.copy(
             price = null,
             currency = "JPY",
             reviewPrice = true,
-            reviewCurrency = true
+            reviewCurrency = true,
+            missingPriceReason = reason
           )
+          loggedMissingPriceReason = reason
         }
 
         val finalNorm = normalizeWishlistUrl(displayFinalUrl)
@@ -957,6 +993,11 @@ object WishlistLinkImporter {
         if (!isDup && finalNorm.isNotBlank()) {
           seenInBatch[finalNorm] = id
         }
+
+        AppLogger.i(
+          "ImportParse",
+          "final store=${rule?.domain ?: "general"} url=${AppLogger.sanitizeUrlForLog(displayFinalUrl)} priceSource=$loggedPriceSource hasPrice=${parsed.price != null} curr=${parsed.currency.ifBlank { "-" }} status=$status reason=${loggedMissingPriceReason ?: "-"}"
+        )
 
         ImportedWishlistDraft(
           draftId = id,
@@ -1904,14 +1945,21 @@ object WishlistLinkImporter {
     val docTitle = doc.title().trim()
     val title = listOf(containerTitle, h1Title, ogTitle, docTitle).firstOrNull { it.isNotBlank() }.orEmpty()
 
-    // 1. Prioridad absoluta al bloque visible del DOM (texto visible antes que atributo content o meta vieja)
-    val ninNinVisibleSelectors = listOf(
+    // 1. Prioridad absoluta al bloque visible del DOM (texto visible antes que atributo content o meta vieja).
+    // Nunca mezclar monto de una fuente con moneda de otra.
+    val specificVisibleSelectors = listOf(
       "#our_price_display",
       ".product_layout_top_prices .current-price",
+      ".product_layout_top_prices .current-price-value",
       ".product-prices .current-price",
+      ".product-prices .current-price-value",
+      ".our_price_display",
+      ".current-price-value"
+    )
+    val scopedVisibleSelectors = listOf(
       ".current-price [itemprop=price]",
-      "[itemprop=price]",
-      ".our_price_display"
+      ".current-price",
+      "[itemprop=price]"
     )
     val selectedCurrencyLabel = doc.selectFirst("#setCurrency li.selected, #setCurrency_mobile li.selected")
       ?.text()?.let { selTxt ->
@@ -1924,60 +1972,128 @@ object WishlistLinkImporter {
         }
       }
 
+    var sawAnyVisibleSelector = false
     var domVisiblePair: Pair<Double, String?>? = null
-    for (sel in ninNinVisibleSelectors) {
-      val el = block.container.selectFirst(sel) ?: doc.selectFirst(sel) ?: continue
-      val rawVis = el.text().trim().ifBlank { el.attr("content").trim() }
-      if (rawVis.isBlank()) continue
-      val parsedVis = extractPriceFromVisibleText(rawVis, expectedCurrency = selectedCurrencyLabel)
-      if (parsedVis != null && parsedVis.first > 0.0) {
-        val resolvedCurr = parsedVis.second ?: selectedCurrencyLabel
-        domVisiblePair = parsedVis.first to resolvedCurr
-        break
+
+    fun inspectVisibleElement(el: Element): Pair<Double, String?>? {
+      sawAnyVisibleSelector = true
+      val siblingCurr = readImmediateSiblingCurrency(el)
+      val localExpectedCurr = siblingCurr ?: selectedCurrencyLabel
+      val visText = el.text().trim()
+      if (visText.isNotBlank()) {
+        val parsedVis = extractPriceFromVisibleText(visText, expectedCurrency = localExpectedCurr)
+        if (parsedVis != null && parsedVis.first > 0.0) {
+          return parsedVis.first to (parsedVis.second ?: localExpectedCurr)
+        }
+        val numericOnly = parseLocalizedPrice(visText, expectedCurrency = localExpectedCurr)?.takeIf { it > 0.0 }
+        if (numericOnly != null) {
+          return numericOnly to localExpectedCurr
+        }
       }
-      val numericOnly = parseLocalizedPrice(rawVis, expectedCurrency = selectedCurrencyLabel)?.takeIf { it > 0.0 }
-      if (numericOnly != null && selectedCurrencyLabel != null) {
-        domVisiblePair = numericOnly to selectedCurrencyLabel
-        break
+      val contentAttr = el.attr("content").trim()
+      if (contentAttr.isNotBlank()) {
+        val parsedAttr = extractPriceFromVisibleText(contentAttr, expectedCurrency = localExpectedCurr)
+        if (parsedAttr != null && parsedAttr.first > 0.0) {
+          return parsedAttr.first to (parsedAttr.second ?: localExpectedCurr)
+        }
+        val numericAttr = parseLocalizedPrice(contentAttr, expectedCurrency = localExpectedCurr)?.takeIf { it > 0.0 }
+        if (numericAttr != null) {
+          return numericAttr to localExpectedCurr
+        }
+      }
+      return null
+    }
+
+    for (sel in specificVisibleSelectors) {
+      val matchesInBlock = block.container.select(sel)
+      for (el in matchesInBlock) {
+        val found = inspectVisibleElement(el)
+        if (found != null) {
+          domVisiblePair = found
+          break
+        }
+      }
+      if (domVisiblePair != null && !domVisiblePair.second.isNullOrBlank()) break
+      if (matchesInBlock.isEmpty()) {
+        for (el in doc.select(sel)) {
+          val found = inspectVisibleElement(el)
+          if (found != null) {
+            domVisiblePair = found
+            break
+          }
+        }
+        if (domVisiblePair != null && !domVisiblePair.second.isNullOrBlank()) break
+      }
+    }
+    if (domVisiblePair == null || domVisiblePair.second.isNullOrBlank()) {
+      for (sel in scopedVisibleSelectors) {
+        for (el in block.container.select(sel)) {
+          val found = inspectVisibleElement(el)
+          if (found != null) {
+            if (domVisiblePair == null || (!found.second.isNullOrBlank() && domVisiblePair.second.isNullOrBlank())) {
+              domVisiblePair = found
+            }
+            if (!found.second.isNullOrBlank()) break
+          }
+        }
+        if (domVisiblePair != null && !domVisiblePair.second.isNullOrBlank()) break
       }
     }
 
-    // 2. Meta y JSON-LD siempre como pares (jamás mezclar monto de una fuente con moneda de otra)
-    val metaCurrency = normalizeCurrencyCode(
-      metaContent(doc, "property", "product:price:currency")
-        ?: metaContent(doc, "property", "og:price:currency")
-        ?: block.container.selectFirst("[itemprop=priceCurrency]")?.let { el ->
-          el.attr("content").takeIf { it.isNotBlank() } ?: el.text()
-        }
+    // 2. Meta y JSON-LD siempre como pares completos de la misma fuente (jamás mezclar)
+    val productMetaCurr = normalizeCurrencyCode(
+      metaContentAnyAttr(doc, "product:price:currency")
     )
-    val metaPrice = (metaContent(doc, "property", "product:price:amount")
-      ?: metaContent(doc, "property", "og:price:amount"))
-      ?.let { parseLocalizedPrice(it, metaCurrency) }
+    val productMetaPrice = metaContentAnyAttr(doc, "product:price:amount")
+      ?.let { parseLocalizedPrice(it, productMetaCurr) }
       ?.takeIf { it > 0.0 }
+
+    val ogMetaCurr = normalizeCurrencyCode(
+      metaContentAnyAttr(doc, "og:price:currency")
+    )
+    val ogMetaPrice = metaContentAnyAttr(doc, "og:price:amount")
+      ?.let { parseLocalizedPrice(it, ogMetaCurr) }
+      ?.takeIf { it > 0.0 }
+
+    val metaPair: Pair<Double, String>? = when {
+      productMetaPrice != null && metaCurrValid(productMetaCurr) -> productMetaPrice to productMetaCurr.orEmpty()
+      ogMetaPrice != null && metaCurrValid(ogMetaCurr) -> ogMetaPrice to ogMetaCurr.orEmpty()
+      else -> null
+    }
+    val hasPartialMetaWithoutCurrency =
+      (productMetaPrice != null && productMetaCurr.isNullOrBlank()) ||
+        (ogMetaPrice != null && ogMetaCurr.isNullOrBlank())
 
     val jsonLd = extractFromJsonLd(doc, pageUrl)
 
     var currency = ""
     var price: Double? = null
+    var priceSource = "ninguna"
+    var missingPriceReason: String? = null
     var reviewPrice = false
     var reviewCurrency = false
 
-    // Regla ante conflicto: visible DOM manda sobre meta vieja
+    // Regla ante conflicto: visible DOM (con moneda) > meta (par) > JSON-LD (par)
     when {
       domVisiblePair != null && !domVisiblePair.second.isNullOrBlank() -> {
         price = domVisiblePair.first
         currency = domVisiblePair.second.orEmpty()
+        priceSource = "visible"
+      }
+      metaPair != null -> {
+        price = metaPair.first
+        currency = metaPair.second
+        priceSource = "meta"
       }
       jsonLd.price != null && jsonLd.price > 0.0 && jsonLd.currency.isNotBlank() -> {
         price = jsonLd.price
         currency = jsonLd.currency
-      }
-      metaPrice != null && metaCurrValid(metaCurrency) -> {
-        price = metaPrice
-        currency = metaCurrency.orEmpty()
+        priceSource = "jsonld"
       }
       domVisiblePair != null -> {
         price = domVisiblePair.first
+        priceSource = "visible"
+        missingPriceReason = "visible_ambiguous_currency"
       }
     }
 
@@ -1997,19 +2113,32 @@ object WishlistLinkImporter {
 
     if ((price == null || currency.isBlank()) && block.cleanedText.isNotBlank()) {
       val fallbackPrice = extractPriceFromVisibleText(block.cleanedText, expectedCurrency = "JPY")
-      if (fallbackPrice != null) {
+      if (fallbackPrice != null && !fallbackPrice.second.isNullOrBlank()) {
         if (price == null) {
           price = fallbackPrice.first
           currency = fallbackPrice.second.orEmpty()
-        } else if (currency.isBlank() && !fallbackPrice.second.isNullOrBlank()) {
-          currency = fallbackPrice.second.orEmpty()
+          priceSource = "texto"
+          missingPriceReason = null
+        } else if (currency.isBlank()) {
+          // No mezclar monto de un selector visible ambiguo con moneda del texto libre
+          missingPriceReason = "visible_ambiguous_currency"
         }
         reviewPrice = false
-        if (currency.isBlank()) reviewCurrency = true
       }
     }
     if (price != null && currency.isBlank()) {
       reviewCurrency = true
+      if (missingPriceReason == null) {
+        missingPriceReason = "missing_currency"
+      }
+    }
+    if (price == null && missingPriceReason == null) {
+      missingPriceReason = when {
+        hasPartialMetaWithoutCurrency -> "meta_missing_currency"
+        jsonLd.price != null && jsonLd.currency.isBlank() -> "jsonld_missing_currency"
+        sawAnyVisibleSelector -> "visible_selector_empty_or_unparseable"
+        else -> "no_price_found"
+      }
     }
 
     var notes = buildEstimateNote(releaseEstimated, releaseLabel)
@@ -2038,8 +2167,21 @@ object WishlistLinkImporter {
       reviewTitle = title.isBlank(),
       reviewPrice = reviewPrice || price == null,
       reviewCurrency = reviewCurrency || currency.isBlank(),
-      reviewDate = reviewDate
+      reviewDate = reviewDate,
+      priceSource = priceSource,
+      missingPriceReason = missingPriceReason
     )
+  }
+
+  private fun readImmediateSiblingCurrency(el: Element): String? {
+    val parent = el.parent() ?: return null
+    val currEl = parent.selectFirst("[itemprop=priceCurrency]") ?: return null
+    val rawCurr = currEl.attr("content").takeIf { it.isNotBlank() } ?: currEl.text()
+    return normalizeCurrencyCode(rawCurr)
+  }
+
+  private fun metaContentAnyAttr(doc: Document, key: String): String? {
+    return metaContent(doc, "property", key) ?: metaContent(doc, "name", key)
   }
 
   private fun metaCurrValid(curr: String?): Boolean = !curr.isNullOrBlank()
@@ -2961,9 +3103,9 @@ object WishlistLinkImporter {
   ): Pair<Double, String?>? {
     if (visibleText.isBlank()) return null
 
-    // 1. Símbolo o prefijo delante del número
+    // 1. Símbolo o prefijo delante del número (soporta separador de miles con espacio / NBSP ej. ¥6 188)
     val prefixRegex = Regex(
-      """(?i)(MX\$|US\$|CA\$|AU\$|JP¥|USD|MXN|JPY|EUR|GBP|[¥￥€£$])\s*([0-9][0-9.,]{0,18}[0-9]|[0-9]+)(?:\s*(MXN|USD|JPY|EUR|GBP|円))?"""
+      """(?i)(MX\$|US\$|CA\$|AU\$|JP¥|USD|MXN|JPY|EUR|GBP|[¥￥€£$])[ \u00A0\u202F]*([0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+|[0-9][0-9.,]{0,18}[0-9]|[0-9]+)(?:[ \u00A0\u202F]*(MXN|USD|JPY|EUR|GBP|円))?"""
     )
     prefixRegex.findAll(visibleText).forEach { prefixMatch ->
       val prefixSym = prefixMatch.groupValues[1]
@@ -2976,9 +3118,9 @@ object WishlistLinkImporter {
       }
     }
 
-    // 2. Número seguido de moneda o símbolo japonés
+    // 2. Número seguido de moneda o símbolo japonés (soporta separador de miles con espacio / NBSP ej. 6 188 ¥)
     val suffixRegex = Regex(
-      """(?i)([0-9][0-9.,]{0,18}[0-9]|[0-9]+)\s*(円|JPY|yen\b|USD|MXN|EUR|GBP|US\$|MX\$|[¥￥])"""
+      """(?i)([0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+|[0-9][0-9.,]{0,18}[0-9]|[0-9]+)[ \u00A0\u202F]*(円|JPY|yen\b|USD|MXN|EUR|GBP|US\$|MX\$|[¥￥])"""
     )
     suffixRegex.findAll(visibleText).forEach { suffixMatch ->
       val numRaw = suffixMatch.groupValues[1]

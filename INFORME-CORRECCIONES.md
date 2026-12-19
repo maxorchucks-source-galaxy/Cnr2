@@ -2472,3 +2472,143 @@ Configuration cache entry reused.
 2. En **Preventas y deseos → Importar desde enlace**, pegar un enlace real de **Nin-Nin Game (Strong Body 1/12)**: verificar si la lectura directa se recupera sola tras reintento o, si la tienda responde `403`/bloqueo, comprobar que muestra el motivo exacto (nunca `"página detenida"`), abre automáticamente el navegador (`AUTO_BROWSER` por defecto), autocaptura en `2 s` y deja **`Listos: 1` / `Guardar 1`** sin guardar automáticamente.
 3. Revisar tanto el diálogo de **Importar desde enlace** (pasos A y B) como el **WebView de tienda** con barra de navegación de **3 botones y de gestos**, en vertical, horizontal y con texto grande del sistema: todos los botones inferiores (**Cerrar**, **Guardar 1**, **Cancelar**, **Capturar datos de esta página**) deben quedar completamente visibles y tocables por encima de la barra del teléfono.
 4. Ir a **Ajustes → Logdebug**, exportar/compartir el archivo y comprobar que incluye `[sid=...]`, datos de arranque del equipo/red y el rastro completo del intento de lectura directa y WebView, sin URLs con parámetros sensibles, sin cookies/tokens y sin montos personales.
+
+---
+
+## 34. Ronda 6.2.28 (`versionCode = 38` / BD `v11`) — Overlays en Activity (sin `Dialog`) y precio directo en Nin-Nin Game
+
+- **Base verificada → destino:** `6.2.27 / versionCode = 37` (commit `f95c1a0`) → **`6.2.28 / versionCode = 38`**. Room **`CURRENT_VERSION = 11` sin migración de BD** y sin nuevas dependencias Gradle. Intactos captura en navegador, reglas de otras tiendas, tabla de preventas, zoom, caché de miniaturas, exportación Excel/JSON, tarjetas, cuentas, saldos, movimientos, préstamos y matemática financiera.
+
+### 34.1 Cambios aplicados por bloque
+
+1. **Botones de pie por encima de la barra de navegación — Corrección definitiva (Vía A, sin ventana `Dialog`) (`DialogSafeInsets.kt`, `MainActivity.kt`, `WishlistScreen.kt`, `WishlistLinkImportDialog.kt`, `WishlistStoreWebViewDialog.kt`):**
+   - **Causa raíz confirmada:** En `6.2.27`, `Dialog` abría una ventana independiente donde el `CompositionLocal` de `MainActivity` no cruzaba y `ViewCompat.getRootWindowInsets()` podía devolver `Insets.NONE`, dejando el pie recortado bajo la barra de navegación de 3 botones.
+   - **Eliminado el patrón `Dialog`:** `WishlistLinkImportDialog` y `WishlistStoreWebViewDialog` pasan a ser overlays a pantalla completa (`Box` con `zIndex(100f)` / `zIndex(110f)` y scrim separado con `pointerInput(Unit) { detectTapGestures {} }` para consumir toques de fondo sin fusionar semántica de hijos ni afectar TalkBack) alojados en `AnimatedVisibility` dentro de `MainActivity`, fuera de `ModalNavigationDrawer` y `Scaffold`.
+   - **Respaldo obligatorio `navigation_bar_height + 12 dp` (nunca `0`):** Reemplazado `LocalDialogSafeSystemInsets` y el polling de insets por `ImporterSafeInsets` + `rememberActivityImporterSafeInsets()` leyendo directamente `WindowInsets.navigationBars`, `WindowInsets.ime` y `WindowInsets.safeDrawing`. El padding inferior del pie es `measuredBottom + 12.dp` si el inset real es `> 0.dp`, o `readSystemNavigationBarHeightFallbackDp(context) + 12.dp` (`navigation_bar_height`, con piso de `48.dp + 12.dp = 60.dp`) si el teléfono reporta `0.dp`.
+   - **Orden de botón Atrás y gestos:** `ModalNavigationDrawer` desactiva gestos mientras el overlay está abierto; `BackHandler` cierra primero `WishlistStoreWebViewDialog` y en el siguiente toque cierra `WishlistLinkImportDialog`.
+   - **Trazabilidad en Logdebug (`ImportInsets`):** En cada apertura (`IMPORT_STEP_A`, `IMPORT_STEP_B`, `STORE_WEBVIEW`) se registra `via=A_ACTIVITY_OVERLAY`, `insetSource`, `measuredBottomDp`, `fallbackResDp`, `appliedBottomDp` y `topDp`.
+
+2. **Extracción directa de precio en Nin-Nin Game y diagnóstico privacy-safe (`WishlistLinkImporter.kt`):**
+   - **Hallazgo del Logdebug (`sid=0cac30`):** La descarga directa de Chun-Li respondió HTTP 200 (`92,474 B`) sin precio (`fields=[title,store,currency,releaseDate,image]`). Se añadieron `priceSource` (`visible` / `meta` / `jsonld` / `texto` / `ninguna`) y `missingPriceReason` a `ParsedHtmlProduct`.
+   - **Selectores y pares sin mezclar fuentes:** `parseNinNinProduct` revisa todos los nodos coincidentes para `#our_price_display`, `.product_layout_top_prices .current-price`, `.current-price-value` y selectores acotados del bloque de producto (soportando separadores de miles con espacio / NBSP `[ \u00A0\u202F]` como `¥6\u00A0188`), lee `product:price:amount`+`currency` y `og:price:amount`+`currency` estrictamente como par completo, y **nunca mezcla** el monto de una fuente con la moneda de otra ni convierte divisas.
+   - **Fallback y reintentos preservados:** Si el HTML directo llega en otra moneda (ej. USD), mantiene el precio vacío en revisión con motivo `non_jpy_<CURR>` y respaldo de captura en navegador.
+   - **Logdebug (`ImportParse`):** Registra estado inicial, reintento, limpieza por moneda no-JPY y resultado final (`priceSource`, `hasPrice`, `curr`, `status`, `reason`) **sin incluir montos financieros**.
+
+### 34.2 Archivos modificados y agregados
+
+- `app/build.gradle.kts` (`versionCode = 38`, `versionName = "6.2.28"`)
+- `app/src/main/java/com/example/ui/components/DialogSafeInsets.kt`
+- `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt`
+- `app/src/main/java/com/example/ui/components/WishlistStoreWebViewDialog.kt`
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/src/main/java/com/example/domain/WishlistLinkImporter.kt`
+- `app/src/test/java/com/example/PhaseInsetsParser628Test.kt` *(nuevo, 4 pruebas)*
+- `app/src/test/java/com/example/PhaseLogdebugNavegacion627Test.kt` *(eliminada referencia a `LocalDialogSafeSystemInsets`, insets explícitos en `t03` y verificación de versión `>= 37` en `t05`)*
+
+### 34.3 Verificación acotada y compilación
+
+- **Nota de depuración durante la verificación:** La primera corrida falló en 12 pruebas UI porque `.clickable` en el `Box` raíz del overlay fusionaba la semántica de todos sus descendientes; se separó el scrim en un `Box` hermano con `pointerInput(Unit) { detectTapGestures {} }`, corrigiendo las 12 pruebas y evitando además problemas con TalkBack.
+- **Comando ejecutado (solo suites acotadas):**
+  ```text
+  ./gradlew :app:testDebugUnitTest --tests "com.example.PhaseInsetsParser628Test" --tests "com.example.PhaseLogdebugNavegacion627Test" --tests "com.example.PhaseAutocaptura626Test" --tests "com.example.PhaseCapturarNavegador625Test" --tests "com.example.PhaseImportadorMht622Test" --tests "com.example.PhaseImportarEnlaces638Test" --console=plain
+  ```
+- **Salida real:** `BUILD SUCCESSFUL in 2m 49s` (`32 actionable tasks: 7 executed, 25 up-to-date`).
+- **Resultados XML (`app/build/test-results/testDebugUnitTest/`): `43` pruebas ejecutadas en `6` suites (`0` fallos, `0` errores, `0` omitidas):**
+  - `TEST-com.example.PhaseInsetsParser628Test.xml`: **`4` tests (`0` fallos, `0` errores, `0` omitidas, `0.772s`)**:
+    - `t01_simulated48dpBottomInset_keepsLeerEnlacesGuardarAndCapturarBoundsStrictlyAboveInset`: PASSED (`0.273s`)
+    - `t02_measuredZeroBottomInset_usesSystemNavigationBarHeightFallbackPlus12dp_neverZero`: PASSED (`0.228s`)
+    - `t03_ninNinDirectChunLiJpy_extracts6188FromVisibleAndMetaPair_withoutBrowser_andLogsSource`: PASSED (`0.091s`)
+    - `t04_activityOverlayBackOrder_closesWebViewFirstThenImporter_andVersion628`: PASSED (`0.173s`)
+  - `TEST-com.example.PhaseLogdebugNavegacion627Test.xml`: **`5` tests (`0` fallos, `0` errores, `0` omitidas, `0.921s`)**:
+    - `t01_dnsAndConnectionErrors_retryUpTo2Times_reportExactReasonAndLogSanitizedDetails`: PASSED (`0.123s`)
+    - `t02_http403_reportsBlocked403NotNoConnection_zeroConnectionRetriesAndLogsHttp403`: PASSED (`0.082s`)
+    - `t03_simulatedNavigationBarInsets_keepFooterButtonsStrictlyAboveNavBarInAllImportDialogs`: PASSED (`0.179s`)
+    - `t04_appLogger_recordsSessionDeviceCrashRecoveryNetworkAndSanitizesSensitiveDataAndExports`: PASSED (`0.08s`)
+    - `t05_defaultAutoBrowserFlow_strongBodyEndToEnd_respectsExplicitAskMeAndVersion627`: PASSED (`0.45s`)
+  - `TEST-com.example.PhaseAutocaptura626Test.xml`: **`5` tests (`0` fallos, `0` errores, `0` omitidas, `17.666s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseCapturarNavegador625Test.xml`: **`7` tests (`0` fallos, `0` errores, `0` omitidas, `3.309s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportadorMht622Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `2.098s`)**: todas en `PASSED`.
+  - `TEST-com.example.PhaseImportarEnlaces638Test.xml`: **`11` tests (`0` fallos, `0` errores, `0` omitidas, `11.707s`)**: todas en `PASSED`.
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 34.4 Checklist para probar en teléfono (barra de navegación de 3 botones)
+
+1. Exportar primero un **respaldo JSON manual** en **Ajustes → Respaldo** y revisar que el repositorio local esté al día antes de compilar/instalar `6.2.28 (38)`.
+2. En **Preventas y deseos → Importar desde enlace** (en vertical con barra de navegación de **3 botones**), pegar el enlace de **Nin-Nin Game (Chun-Li)** y comprobar que los botones inferiores (**Cancelar** / **Leer enlaces**) quedan completamente visibles y tocables por encima de la barra del teléfono.
+3. Pulsar **Leer enlaces**: si la tienda responde en JPY, verificar que muestra **`Listos: 1`**, **`¥6,188 JPY`** y fecha sin abrir el navegador; si responde en otra moneda, verificar que cae limpiamente a revisión/navegador sin mezclar divisas.
+4. En **Revisar enlaces** (y en el **navegador de tienda** si se abre), confirmar que **Cerrar** / **Guardar 1** y **Cancelar** / **Capturar datos de esta página** quedan por encima de la barra de 3 botones; probar también el botón físico/sistema **Atrás** (debe cerrar primero el navegador y luego el importador).
+5. Exportar **Ajustes → Logdebug** y (si es posible) guardar captura del pie visible sobre los 3 botones junto con las líneas `[ImportInsets]` (`via=A_ACTIVITY_OVERLAY`, `appliedBottomDp=...`) y `[ImportParse]` (`priceSource=...`, `reason=...`, sin montos).
+
+
+---
+
+## 35. Contexto Copilot exportable y Ajustes por apartados (`v6.2.29` / `code 39`, BD `v11` sin migración)
+
+- **Base:** `6.2.28 / versionCode = 38` → **`6.2.29 / versionCode = 39`**.
+- **Base de datos:** Room **`CURRENT_VERSION = 11`** sin migración de esquema y sin nuevas dependencias Gradle.
+- **Alcance respetado:** No se modificaron saldos, movimientos, tarjetas, importador de preventas ni matemática financiera.
+
+### 35.1 Parte A — Contexto del Copiloto IA siempre fresco, con metadatos y exportable
+
+- **Generación siempre fresca y completa:**
+  - `BackupAndAiHelper.buildCopilotContext(...)` incorpora los parámetros opcionales retrocompatibles `wishlist: List<WishlistEntity> = emptyList()`, `generatedDateIso: String = FinancialEngine.todayISO()` e `includeMetadataHeader: Boolean = false`.
+  - En modo `ANONYMIZED` se incluye únicamente el conteo (`Preventas/deseos pendientes: N`) sin nombres, tiendas ni títulos. En `FULL` (y `CUSTOM` con obligaciones/preventas habilitadas) se incluye el bloque `Preventas y deseos pendientes (N):` respetando el límite de tokens. En `FREE` se omiten los datos financieros y de preventas.
+  - `attachContextMetadataHeader(...)` antepone fecha de generación, modo de contexto y tokens estimados (`~N`).
+  - `redactPossibleApiKeys(...)` limpia patrones accidentales (`AIza...`, `sk-ant-...`, `sk-...`) en el contexto resultante; la API key real nunca entra al contexto, portapapeles ni archivo exportado.
+  - `MainViewModel` añade `wishlist` y `todayIso` a `AiContextMemoKey` y activa `includeMetadataHeader = true` tanto en `aiContextPreviewFlow` (se recalcula al volver a `SETTINGS` o `AICOPILOT` sin reiniciar la app) como en `buildCurrentAiContext(...)`.
+- **Copiar y exportar desde Ajustes → Copiloto IA:**
+  - Junto a la vista previa (`settings_ai_context_preview_text`) se agregan **Copiar contexto** (`copy_ai_context_button`, copia exactamente el texto de la vista previa y muestra aviso `"Contexto copiado"`) y **Exportar contexto** (`export_ai_context_button`, usa el selector SAF con nombre sugerido `contexto-copiloto-AAAA-MM-DD.txt` y MIME `text/plain`, con respaldo `ACTION_SEND`).
+  - Ambos botones funcionan incluso cuando falta la API key o falla su validación.
+  - Ajuste de `contentPadding` compacto y `maxLines = 1` con `TextOverflow.Ellipsis` en ambos botones para evitar saltos de línea incómodos en pantallas de `360 dp`.
+  - En `AiCopilotScreen.kt`, el botón Copiar del diálogo de vista previa también muestra el aviso `"Contexto copiado"`.
+
+### 35.2 Parte B — Ajustes reorganizados en 8 apartados de pantalla completa
+
+- Nuevo archivo `app/src/main/java/com/example/ui/screens/SettingsSectionsComponents.kt` con:
+  - `enum class SettingsSection` (8 apartados con ícono, descripción breve y resumen dinámico en vivo):
+    1. `APPEARANCE` — **Tema y apariencia**
+    2. `AI_COPILOT` — **Copiloto IA**
+    3. `TOP_BAR` — **Barra superior**
+    4. `SECURITY` — **Seguridad y privacidad**
+    5. `BACKUP_DATA` — **Respaldo y datos**
+    6. `NOTIFICATIONS` — **Notificaciones y recordatorios**
+    7. `LOGS` — **Registro y diagnóstico (Log)**
+    8. `ABOUT` — **Acerca de** (versión, código de compilación, BD v11, cifrado local y conteos)
+  - `SettingsSectionMenuCard`, `SettingsSectionTopBar` (flecha atrás + indicador `"Cambios sin guardar"`), `SettingsUnsavedChangesDialog` (Seguir editando / Descartar / Guardar y salir) y `SettingsAboutSectionContent`.
+- `DataAndSettingsScreens.kt`:
+  - El hub principal (`settings_hub_list`) conserva la posición de scroll (`hubListState`), mientras cada apartado usa `sectionListState` independiente reiniciado al abrirlo.
+  - `BackHandler` intercepta el botón Atrás dentro de un apartado y muestra aviso si hay cambios sin guardar en **Copiloto IA** o **Notificaciones y recordatorios**.
+  - Se conservan exactamente las mismas claves de preferencias, valores guardados, interruptores instantáneos y botones de guardado.
+
+### 35.3 Archivos modificados / creados
+
+- `app/build.gradle.kts` (`versionCode = 39`, `versionName = "6.2.29"`)
+- `app/src/main/java/com/example/domain/BackupAndAiHelper.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/ui/screens/SettingsSectionsComponents.kt` *(nuevo)*
+- `app/src/main/java/com/example/ui/screens/DataAndSettingsScreens.kt`
+- `app/src/main/java/com/example/ui/screens/AiCopilotScreen.kt` (import `Toast` + aviso `"Contexto copiado"`)
+- `app/src/main/java/com/example/MainActivity.kt` (conexión SAF `onExportAiContext` y accesos de respaldo/datos)
+- `app/src/test/java/com/example/PhaseAjustesContexto641Test.kt` *(nuevo)*
+
+### 35.4 Verificación acotada y compilación
+
+- **Comando ejecutado (única suite solicitada):**
+  ```bash
+  ./gradlew testDebugUnitTest --tests "*PhaseAjustesContexto641Test*" --console=plain
+  ```
+- **Resultado XML (`app/build/test-results/testDebugUnitTest/TEST-com.example.PhaseAjustesContexto641Test.xml`):** **`3` pruebas ejecutadas, `0` fallos, `0` errores, `0` omitidas (`14.859s`)**:
+  - `t01_contextUpdatesImmediatelyAfterNewMovementAndIncludesWishlist`: PASSED (`0.826s`)
+  - `t02_copyAndExportMatchPreviewExactly_anonymizedHidesNames_andNeverExposesApiKey`: PASSED (`0.381s`)
+  - `t03_allEightSettingsSectionsOpenAndReturn_unsavedChangesWarn_savedValuesPreservedAndVersion629`: PASSED (`13.202s`)
+- **Compilación (`compile_applet`):** `Build succeeded - the applet is compiled`.
+
+### 35.5 Checklist para probar en teléfono (`6.2.29 / código 39`)
+
+1. Entrar a **Ajustes** y comprobar que aparecen los 8 apartados en orden con su resumen en vivo; desplazarse hacia abajo, abrir un apartado y regresar para confirmar que se conserva el scroll.
+2. En **Ajustes → Acerca de**, confirmar versión **`6.2.29 (código 39)`**, **`BD v11`** y conteos reales de cuentas, movimientos y preventas.
+3. Registrar un gasto nuevo con un título reconocible y volver a **Ajustes → Copiloto IA** (sin reiniciar la app): confirmar en la vista previa que el movimiento aparece al instante en modo **Completo** (y se oculta en **Anonimizado**), junto con fecha, modo y tokens estimados.
+4. Pulsar **Copiar contexto** (comprobar aviso `"Contexto copiado"` y que al pegar coincide exactamente con la vista previa) y **Exportar contexto** (guardar `contexto-copiloto-AAAA-MM-DD.txt` con el selector del sistema); confirmar que ninguna API key aparece en el texto y que ambos funcionan incluso sin clave configurada.
+5. Editar el campo de contexto libre en **Copiloto IA** (sin guardar) y pulsar Atrás: confirmar que aparece el diálogo **¿Salir sin guardar?** con las opciones Seguir editando, Descartar y Guardar y salir.
+6. Confirmar que los ajustes guardados previos (tema, barra superior, biometría/ocultar montos, respaldo automático, recordatorios y Logdebug) conservan exactamente su valor anterior.

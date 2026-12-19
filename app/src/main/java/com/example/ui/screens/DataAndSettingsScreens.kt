@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -85,13 +86,16 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -108,6 +112,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import com.example.QuickAddNotificationManager
 import com.example.ReminderNotificationWorker
 import kotlinx.coroutines.Dispatchers
+import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.example.data.local.AccountCategoryEntity
@@ -654,9 +659,30 @@ fun SettingsScreen(
   onSelectAutoBackupFrequency: (com.example.AutoBackupFrequency) -> Unit = {},
   onPickAutoBackupFolder: () -> Unit = {},
   onClearAutoBackupFolder: () -> Unit = {},
-  onSaveAiConfigWithContext: ((userName: String, apiKey: String, model: String, priority: String, personalContext: String, provider: String, contextMode: String, ctxIncludeAccountNames: Boolean, ctxIncludeBalances: Boolean, ctxIncludeMovements: Boolean, ctxMovementsLimit: Int, ctxIncludeObligations: Boolean, ctxIncludeGoals: Boolean) -> Unit)? = null
+  onSaveAiConfigWithContext: ((userName: String, apiKey: String, model: String, priority: String, personalContext: String, provider: String, contextMode: String, ctxIncludeAccountNames: Boolean, ctxIncludeBalances: Boolean, ctxIncludeMovements: Boolean, ctxMovementsLimit: Int, ctxIncludeObligations: Boolean, ctxIncludeGoals: Boolean) -> Unit)? = null,
+  initialSection: SettingsSection? = null,
+  onExportAiContext: ((fileName: String, content: String) -> Unit)? = null,
+  onOpenDataScreen: (() -> Unit)? = null,
+  onManualBackupJson: (() -> Unit)? = null,
+  onRestoreBackupFile: (() -> Unit)? = null,
+  onExportCsv: (() -> Unit)? = null
 ) {
   val context = LocalContext.current
+  val clipboardManager = LocalClipboardManager.current
+  val hubListState = rememberLazyListState()
+  val sectionListState = rememberLazyListState()
+  var activeSectionKey by rememberSaveable(initialSection) {
+    mutableStateOf(initialSection?.key)
+  }
+  val activeSection = remember(activeSectionKey) {
+    activeSectionKey?.let { key -> SettingsSection.entries.find { it.key == key } }
+  }
+  LaunchedEffect(activeSectionKey) {
+    if (activeSectionKey != null) {
+      sectionListState.scrollToItem(0)
+    }
+  }
+  var showUnsavedDialog by remember { mutableStateOf(false) }
   val batteryStatusSummary = remember(state.requireBatteryNotLowForNotifications, state.obligations.size) {
     ReminderNotificationWorker.getDeviceBatteryStatusSummary(context)
   }
@@ -757,42 +783,231 @@ fun SettingsScreen(
     else -> "Oscuro Tonal M3 (Gris Suave #151821)"
   }
 
-  LazyColumn(
-    modifier = Modifier
-      .fillMaxSize()
-      .padding(horizontal = 16.dp),
-    verticalArrangement = Arrangement.spacedBy(14.dp)
+  val hasUnsavedAiChanges = remember(
+    userName,
+    apiKey,
+    selectedProvider,
+    selectedModel,
+    selectedPriority,
+    personalContext,
+    selectedContextMode,
+    ctxIncludeAccountNames,
+    ctxIncludeBalances,
+    ctxIncludeMovements,
+    ctxMovementsLimit,
+    ctxIncludeObligations,
+    ctxIncludeGoals,
+    state.aiConfig
   ) {
-    item { Spacer(modifier = Modifier.height(4.dp)) }
+    apiKey.isNotBlank() ||
+      userName != state.aiConfig.userName ||
+      selectedProvider != state.aiConfig.provider ||
+      selectedModel != state.aiConfig.model ||
+      selectedPriority != state.aiConfig.priority ||
+      personalContext != state.aiConfig.freeContextText ||
+      selectedContextMode != state.aiConfig.contextMode ||
+      ctxIncludeAccountNames != state.aiConfig.ctxIncludeAccountNames ||
+      ctxIncludeBalances != state.aiConfig.ctxIncludeBalances ||
+      ctxIncludeMovements != state.aiConfig.ctxIncludeMovements ||
+      ctxMovementsLimit != state.aiConfig.ctxMovementsLimit ||
+      ctxIncludeObligations != state.aiConfig.ctxIncludeObligations ||
+      ctxIncludeGoals != state.aiConfig.ctxIncludeGoals
+  }
+
+  val hasUnsavedReminderChanges = remember(
+    defaultDaysBefore,
+    defaultHour,
+    state.defaultReminderDaysBefore,
+    state.defaultReminderHour
+  ) {
+    defaultDaysBefore != state.defaultReminderDaysBefore ||
+      defaultHour != state.defaultReminderHour
+  }
+
+  val currentSectionDirty = when (activeSection) {
+    SettingsSection.AI_COPILOT -> hasUnsavedAiChanges
+    SettingsSection.NOTIFICATIONS -> hasUnsavedReminderChanges
+    else -> false
+  }
+
+  val performSaveAiConfig: () -> Unit = {
+    val saveWithCtx = onSaveAiConfigWithContext
+    if (saveWithCtx != null) {
+      saveWithCtx(
+        userName,
+        apiKey,
+        selectedModel,
+        selectedPriority,
+        personalContext,
+        selectedProvider,
+        selectedContextMode,
+        ctxIncludeAccountNames,
+        ctxIncludeBalances,
+        ctxIncludeMovements,
+        ctxMovementsLimit,
+        ctxIncludeObligations,
+        ctxIncludeGoals
+      )
+    } else {
+      onSaveAiConfig(userName, apiKey, selectedModel, selectedPriority, personalContext, selectedProvider)
+    }
+    apiKey = ""
+  }
+
+  val discardSectionDrafts: (SettingsSection?) -> Unit = { section ->
+    when (section) {
+      SettingsSection.AI_COPILOT -> {
+        userName = state.aiConfig.userName
+        selectedProvider = state.aiConfig.provider
+        apiKey = ""
+        selectedModel = state.aiConfig.model
+        selectedPriority = state.aiConfig.priority
+        personalContext = state.aiConfig.freeContextText
+        selectedContextMode = state.aiConfig.contextMode
+        ctxIncludeAccountNames = state.aiConfig.ctxIncludeAccountNames
+        ctxIncludeBalances = state.aiConfig.ctxIncludeBalances
+        ctxIncludeMovements = state.aiConfig.ctxIncludeMovements
+        ctxMovementsLimit = state.aiConfig.ctxMovementsLimit
+        ctxIncludeObligations = state.aiConfig.ctxIncludeObligations
+        ctxIncludeGoals = state.aiConfig.ctxIncludeGoals
+      }
+      SettingsSection.NOTIFICATIONS -> {
+        defaultDaysBefore = state.defaultReminderDaysBefore
+        defaultHour = state.defaultReminderHour
+      }
+      else -> Unit
+    }
+  }
+
+  val requestBackToHub: () -> Unit = {
+    if (currentSectionDirty) {
+      showUnsavedDialog = true
+    } else {
+      activeSectionKey = null
+    }
+  }
+
+  BackHandler(enabled = activeSection != null) {
+    requestBackToHub()
+  }
+
+  Column(modifier = Modifier.fillMaxSize()) {
+    val currentSection = activeSection
+    if (currentSection != null) {
+      SettingsSectionTopBar(
+        section = currentSection,
+        hasUnsavedChanges = currentSectionDirty,
+        onBack = requestBackToHub
+      )
+    }
+
+    LazyColumn(
+      state = if (currentSection == null) hubListState else sectionListState,
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(horizontal = 16.dp)
+        .testTag(if (currentSection == null) "settings_hub_list" else "settings_section_list_${currentSection.key}"),
+      verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+      item { Spacer(modifier = Modifier.height(4.dp)) }
+
+      if (currentSection == null) {
+        // Environment warning banner on top of Settings hub if active
+        state.securitySettings.environmentWarning?.let { warningText ->
+          item {
+            FlujoAmoledCard(
+              borderColor = AmberAccent,
+              cornerRadius = 18.dp,
+              contentPadding = PaddingValues(14.dp)
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+              ) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  modifier = Modifier.weight(1f)
+                ) {
+                  Icon(Icons.Default.Warning, contentDescription = null, tint = AmberAccent)
+                  Text(
+                    text = warningText,
+                    fontSize = 12.sp,
+                    color = AmberAccent,
+                    fontWeight = FontWeight.SemiBold
+                  )
+                }
+                TextButton(onClick = onDismissEnvironmentWarning) {
+                  Text("Entendido", fontWeight = FontWeight.Bold)
+                }
+              }
+            }
+          }
+        }
+
+        item {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(top = 2.dp, bottom = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+          ) {
+            Text(
+              text = "Ajustes",
+              fontSize = 20.sp,
+              fontWeight = FontWeight.ExtraBold,
+              color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+              text = "Elige un apartado para editar tus preferencias en pantalla completa.",
+              fontSize = 12.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+          }
+        }
+
+        SettingsSection.entries.forEach { section ->
+          item(key = "hub_${section.key}") {
+            SettingsSectionMenuCard(
+              section = section,
+              summaryBadge = section.dynamicSummary(state),
+              onClick = { activeSectionKey = section.key }
+            )
+          }
+        }
+      }
 
     // 0. ENVIRONMENT WARNING BANNER (ROOT / DEBUGGER - Sección 3.6.3)
-    state.securitySettings.environmentWarning?.let { warningText ->
-      item {
-        FlujoAmoledCard(
-          borderColor = AmberAccent,
-          cornerRadius = 18.dp,
-          contentPadding = PaddingValues(14.dp)
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+    if (currentSection == SettingsSection.SECURITY) {
+      state.securitySettings.environmentWarning?.let { warningText ->
+        item {
+          FlujoAmoledCard(
+            borderColor = AmberAccent,
+            cornerRadius = 18.dp,
+            contentPadding = PaddingValues(14.dp)
           ) {
             Row(
+              modifier = Modifier.fillMaxWidth(),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
-              modifier = Modifier.weight(1f)
+              horizontalArrangement = Arrangement.SpaceBetween
             ) {
-              Icon(Icons.Default.Warning, contentDescription = null, tint = AmberAccent)
-              Text(
-                text = warningText,
-                fontSize = 12.sp,
-                color = AmberAccent,
-                fontWeight = FontWeight.SemiBold
-              )
-            }
-            TextButton(onClick = onDismissEnvironmentWarning) {
-              Text("Entendido", fontWeight = FontWeight.Bold)
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+              ) {
+                Icon(Icons.Default.Warning, contentDescription = null, tint = AmberAccent)
+                Text(
+                  text = warningText,
+                  fontSize = 12.sp,
+                  color = AmberAccent,
+                  fontWeight = FontWeight.SemiBold
+                )
+              }
+              TextButton(onClick = onDismissEnvironmentWarning) {
+                Text("Entendido", fontWeight = FontWeight.Bold)
+              }
             }
           }
         }
@@ -800,7 +1015,7 @@ fun SettingsScreen(
     }
 
     // 1. APPEARANCE & MATERIAL DESIGN 3 ENGINE CARD (10+1 COLORS + 3 MODES)
-    item {
+    if (currentSection == SettingsSection.APPEARANCE) item {
       FlujoAmoledCard(
         borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
         cornerRadius = 24.dp,
@@ -1152,8 +1367,21 @@ fun SettingsScreen(
             }
           }
 
-          HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+        }
+      }
+    }
 
+    // 1.2 TOP BAR SECTION (Telemetry + Currency Banner)
+    if (currentSection == SettingsSection.TOP_BAR) item {
+      FlujoAmoledCard(
+        borderColor = EmeraldAccent.copy(alpha = 0.55f),
+        cornerRadius = 18.dp,
+        contentPadding = PaddingValues(16.dp)
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1208,7 +1436,7 @@ fun SettingsScreen(
     }
 
     // 1.5 BIOMETRIC LOCK & SCREEN PRIVACY CARD (Secciones 3.6.1 y 3.6.2)
-    item {
+    if (currentSection == SettingsSection.SECURITY) item {
       FlujoAmoledCard(
         borderColor = EmeraldAccent.copy(alpha = 0.55f),
         cornerRadius = 18.dp,
@@ -1343,7 +1571,7 @@ fun SettingsScreen(
     }
 
     // 1.7 AUTOMATIC PERIODIC BACKUP (Ronda 2 - v6.2.6)
-    item {
+    if (currentSection == SettingsSection.BACKUP_DATA) item {
       FlujoAmoledCard(
         borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
         cornerRadius = 18.dp,
@@ -1499,8 +1727,111 @@ fun SettingsScreen(
       }
     }
 
+    // 1.8 MANUAL BACKUP, RESTORE & EXPORT SHORTCUTS (6.2.29)
+    if (currentSection == SettingsSection.BACKUP_DATA &&
+      (onOpenDataScreen != null || onManualBackupJson != null || onRestoreBackupFile != null || onExportCsv != null)
+    ) {
+      item {
+        FlujoAmoledCard(
+          borderColor = EmeraldAccent.copy(alpha = 0.55f),
+          cornerRadius = 18.dp,
+          contentPadding = PaddingValues(16.dp),
+          modifier = Modifier.testTag("settings_manual_backup_card")
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              Icon(Icons.Default.Storage, contentDescription = null, tint = EmeraldAccent)
+              Column {
+                Text(
+                  text = "Respaldo manual, restauración y exportación",
+                  fontWeight = FontWeight.ExtraBold,
+                  fontSize = 15.sp
+                )
+                Text(
+                  text = "Descarga copias JSON/.flujo, restaura un respaldo previo o exporta tus movimientos a CSV.",
+                  fontSize = 11.sp,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+              }
+            }
+
+            if (onManualBackupJson != null || onRestoreBackupFile != null) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                onManualBackupJson?.let { action ->
+                  Button(
+                    onClick = action,
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
+                    modifier = Modifier
+                      .weight(1f)
+                      .heightIn(min = 48.dp)
+                      .testTag("settings_manual_backup_btn")
+                  ) {
+                    Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Respaldo JSON", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                  }
+                }
+                onRestoreBackupFile?.let { action ->
+                  OutlinedButton(
+                    onClick = action,
+                    modifier = Modifier
+                      .weight(1f)
+                      .heightIn(min = 48.dp)
+                      .testTag("settings_restore_backup_btn")
+                  ) {
+                    Icon(Icons.Default.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Restaurar", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                  }
+                }
+              }
+            }
+
+            if (onExportCsv != null || onOpenDataScreen != null) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                onExportCsv?.let { action ->
+                  OutlinedButton(
+                    onClick = action,
+                    modifier = Modifier
+                      .weight(1f)
+                      .heightIn(min = 48.dp)
+                      .testTag("settings_export_csv_btn")
+                  ) {
+                    Text("Exportar CSV", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                  }
+                }
+                onOpenDataScreen?.let { action ->
+                  OutlinedButton(
+                    onClick = action,
+                    modifier = Modifier
+                      .weight(1f)
+                      .heightIn(min = 48.dp)
+                      .testTag("settings_open_data_screen_btn")
+                  ) {
+                    Text("Respaldo cifrado (.flujo)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     // 2. PER-ACCOUNT CATEGORY MANAGER LAUNCHER CARD
-    item {
+    if (currentSection == SettingsSection.BACKUP_DATA) item {
       FlujoAmoledCard(
         borderColor = VioletAccent.copy(alpha = 0.55f),
         cornerRadius = 18.dp,
@@ -1546,7 +1877,7 @@ fun SettingsScreen(
     }
 
     // 3. MULTI-PROVIDER AI COPILOT CONFIGURATION CARD (ENCRYPTED KEY VAULT - Sección 3.1.1)
-    item {
+    if (currentSection == SettingsSection.AI_COPILOT) item {
       FlujoAmoledCard(
         borderColor = BluePrimaryDark.copy(alpha = 0.55f),
         cornerRadius = 18.dp,
@@ -1727,6 +2058,7 @@ fun SettingsScreen(
           val draftTokenModeEnum = remember(selectedTokenMode) {
             com.example.domain.BackupAndAiHelper.AiTokenMode.fromKey(selectedTokenMode)
           }
+          val liveContextDateIso = FinancialEngine.todayISO()
           val liveContextPreview = remember(
             selectedPriority,
             selectedTokenMode,
@@ -1742,7 +2074,9 @@ fun SettingsScreen(
             state.accounts,
             state.movements,
             state.obligations,
-            state.goals
+            state.goals,
+            state.wishlist,
+            liveContextDateIso
           ) {
             com.example.domain.BackupAndAiHelper.buildCopilotContext(
               question = "(tu pregunta aquí)",
@@ -1760,7 +2094,10 @@ fun SettingsScreen(
               ctxIncludeMovements = ctxIncludeMovements,
               ctxMovementsLimit = ctxMovementsLimit,
               ctxIncludeObligations = ctxIncludeObligations,
-              ctxIncludeGoals = ctxIncludeGoals
+              ctxIncludeGoals = ctxIncludeGoals,
+              wishlist = state.wishlist,
+              generatedDateIso = liveContextDateIso,
+              includeMetadataHeader = true
             )
           }
           val livePreviewTokens = remember(liveContextPreview) {
@@ -1942,8 +2279,72 @@ fun SettingsScreen(
                   text = liveContextPreview,
                   fontSize = 13.sp,
                   lineHeight = 18.sp,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.testTag("settings_ai_context_preview_text")
                 )
+              }
+              HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                OutlinedButton(
+                  onClick = {
+                    clipboardManager.setText(AnnotatedString(liveContextPreview))
+                    Toast.makeText(context, "Contexto copiado", Toast.LENGTH_SHORT).show()
+                  },
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                  modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("copy_ai_context_button")
+                ) {
+                  Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text(
+                    text = "Copiar contexto",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+                OutlinedButton(
+                  onClick = {
+                    val fileName = com.example.domain.BackupAndAiHelper.suggestedContextFileName(liveContextDateIso)
+                    val exporter = onExportAiContext
+                    if (exporter != null) {
+                      exporter(fileName, liveContextPreview)
+                    } else {
+                      val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, fileName)
+                        putExtra(Intent.EXTRA_TEXT, liveContextPreview)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, "Exportar contexto (.txt)"))
+                      }.onFailure {
+                        Toast.makeText(context, "No hay selector disponible para exportar.", Toast.LENGTH_SHORT).show()
+                      }
+                    }
+                  },
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                  modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("export_ai_context_button")
+                ) {
+                  Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text(
+                    text = "Exportar contexto",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
               }
             }
           }
@@ -1986,29 +2387,7 @@ fun SettingsScreen(
             }
 
             Button(
-              onClick = {
-                val saveWithCtx = onSaveAiConfigWithContext
-                if (saveWithCtx != null) {
-                  saveWithCtx(
-                    userName,
-                    apiKey,
-                    selectedModel,
-                    selectedPriority,
-                    personalContext,
-                    selectedProvider,
-                    selectedContextMode,
-                    ctxIncludeAccountNames,
-                    ctxIncludeBalances,
-                    ctxIncludeMovements,
-                    ctxMovementsLimit,
-                    ctxIncludeObligations,
-                    ctxIncludeGoals
-                  )
-                } else {
-                  onSaveAiConfig(userName, apiKey, selectedModel, selectedPriority, personalContext, selectedProvider)
-                }
-                apiKey = ""
-              },
+              onClick = performSaveAiConfig,
               colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.White),
               modifier = Modifier
                 .weight(1f)
@@ -2038,7 +2417,7 @@ fun SettingsScreen(
     }
 
     // 4. SYSTEM PUSH NOTIFICATIONS MODULE
-    item {
+    if (currentSection == SettingsSection.NOTIFICATIONS) item {
       val notificationsPermitted = remember(context, state.obligations.size) {
         ReminderNotificationWorker.hasNotificationPermission(context)
       }
@@ -2406,9 +2785,12 @@ fun SettingsScreen(
           ) {
             OutlinedButton(
               onClick = { onUpdateDefaultReminderConfig(defaultDaysBefore, defaultHour, false) },
-              modifier = Modifier.weight(1f)
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("save_default_reminder_btn")
             ) {
-              Text("Guardar para nuevos", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+              Text("Guardar", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
             }
             Button(
               onClick = {
@@ -2559,7 +2941,7 @@ fun SettingsScreen(
     }
 
     // 5. WIDGET SKIN & MODULES CONFIGURATION (Ronda 4 Punto 3)
-    item {
+    if (currentSection == SettingsSection.APPEARANCE) item {
       FlujoAmoledCard(
         borderColor = BluePrimaryDark.copy(alpha = 0.55f),
         cornerRadius = 18.dp,
@@ -2612,7 +2994,7 @@ fun SettingsScreen(
     }
 
     // 6. PERSISTENT APP LOGGER VIEWER & EXPORT (Rondas 4 y 4.1)
-    item {
+    if (currentSection == SettingsSection.LOGS) item {
       var logRefreshTick by remember { mutableIntStateOf(0) }
       var showClearLogConfirm by remember { mutableStateOf(false) }
       var logLines by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -2789,7 +3171,44 @@ fun SettingsScreen(
       }
     }
 
+    // 7. ABOUT SECTION (6.2.29)
+    if (currentSection == SettingsSection.ABOUT) {
+      item {
+        SettingsAboutSectionContent(state = state)
+      }
+    }
+
     item { Spacer(modifier = Modifier.height(72.dp)) }
+    }
+  }
+
+  if (showUnsavedDialog && activeSection != null) {
+    SettingsUnsavedChangesDialog(
+      sectionTitle = activeSection.title,
+      onKeepEditing = { showUnsavedDialog = false },
+      onDiscardAndExit = {
+        showUnsavedDialog = false
+        discardSectionDrafts(activeSection)
+        activeSectionKey = null
+      },
+      onSaveAndExit = when (activeSection) {
+        SettingsSection.AI_COPILOT -> {
+          {
+            showUnsavedDialog = false
+            performSaveAiConfig()
+            activeSectionKey = null
+          }
+        }
+        SettingsSection.NOTIFICATIONS -> {
+          {
+            showUnsavedDialog = false
+            onUpdateDefaultReminderConfig(defaultDaysBefore, defaultHour, false)
+            activeSectionKey = null
+          }
+        }
+        else -> null
+      }
+    )
   }
 
   if (showCustomColorDialog) {

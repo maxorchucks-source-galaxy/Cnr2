@@ -149,6 +149,11 @@ fun WishlistScreen(
   onSkipQueuedDraft: (String?) -> Unit = {},
   onCancelBrowserQueue: () -> Unit = {},
   onSyncCurrencyCookies: (pageUrl: String, cookieHeader: String?) -> Unit = { _, _ -> },
+  renderLinkImportOverlayInline: Boolean = true,
+  linkImportBottomSystemInset: androidx.compose.ui.unit.Dp? = null,
+  linkImportTopSystemInset: androidx.compose.ui.unit.Dp? = null,
+  linkImportStartSystemInset: androidx.compose.ui.unit.Dp? = null,
+  linkImportEndSystemInset: androidx.compose.ui.unit.Dp? = null,
   webViewTestHtmlProvider: ((ImportedWishlistDraft) -> Triple<String, String, String?>)? = null,
   webViewTestJpySwitchExecutor: ((ImportedWishlistDraft, StoreWebViewMode) -> JpySwitchActionResult)? = null,
   webViewTestPageProbeOverride: ((ImportedWishlistDraft) -> WebViewPageProbeResult)? = null,
@@ -743,7 +748,7 @@ fun WishlistScreen(
     )
   }
 
-  if (linkImportState.isOpen) {
+  if (renderLinkImportOverlayInline && linkImportState.isOpen) {
     WishlistLinkImportDialog(
       state = linkImportState,
       existingStores = availableStores,
@@ -772,6 +777,10 @@ fun WishlistScreen(
       onSkipQueuedDraft = onSkipQueuedDraft,
       onCancelBrowserQueue = onCancelBrowserQueue,
       onSyncCurrencyCookies = onSyncCurrencyCookies,
+      bottomSystemInset = linkImportBottomSystemInset,
+      topSystemInset = linkImportTopSystemInset,
+      startSystemInset = linkImportStartSystemInset,
+      endSystemInset = linkImportEndSystemInset,
       webViewTestHtmlProvider = webViewTestHtmlProvider,
       webViewTestJpySwitchExecutor = webViewTestJpySwitchExecutor,
       webViewTestPageProbeOverride = webViewTestPageProbeOverride,

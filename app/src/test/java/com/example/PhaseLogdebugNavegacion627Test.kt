@@ -4,7 +4,6 @@ import android.app.Application
 import android.content.Context
 import android.net.NetworkCapabilities
 import android.os.Looper
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
@@ -33,7 +32,6 @@ import com.example.domain.SharedPrefsStoreWebViewViewModePrefs
 import com.example.domain.StoreWebViewPolicy
 import com.example.domain.WebViewExtractedSnapshot
 import com.example.domain.WishlistLinkImporter
-import com.example.ui.components.LocalDialogSafeSystemInsets
 import com.example.ui.components.WishlistLinkImportDialog
 import com.example.ui.components.WishlistStoreWebViewDialog
 import com.example.ui.screens.WishlistScreen
@@ -324,11 +322,7 @@ class PhaseLogdebugNavegacion627Test {
     composeRule.setContent {
       val baseDensity = LocalDensity.current
       CompositionLocalProvider(
-        LocalDensity provides Density(baseDensity.density, fontScale = 1.3f),
-        LocalDialogSafeSystemInsets provides PaddingValues(
-          top = simulatedStatusBarTop,
-          bottom = simulatedNavBarBottom
-        )
+        LocalDensity provides Density(baseDensity.density, fontScale = 1.3f)
       ) {
         MyApplicationTheme {
           when (activeDialog.value) {
@@ -348,7 +342,9 @@ class PhaseLogdebugNavegacion627Test {
               onCancelFetch = {},
               onUpdateDraft = { _, _ -> },
               onRemoveDraft = {},
-              onConfirmSave = {}
+              onConfirmSave = {},
+              bottomSystemInset = simulatedNavBarBottom,
+              topSystemInset = simulatedStatusBarTop
             )
             "IMPORT_STEP_B" -> WishlistLinkImportDialog(
               state = WishlistLinkImportUiState(
@@ -367,13 +363,17 @@ class PhaseLogdebugNavegacion627Test {
               onCancelFetch = {},
               onUpdateDraft = { _, _ -> },
               onRemoveDraft = {},
-              onConfirmSave = {}
+              onConfirmSave = {},
+              bottomSystemInset = simulatedNavBarBottom,
+              topSystemInset = simulatedStatusBarTop
             )
             else -> WishlistStoreWebViewDialog(
               initialUrl = sampleDraft.originalUrl,
               draftTitle = sampleDraft.title,
               draftId = sampleDraft.draftId,
               autoCaptureOnDetect = false,
+              bottomSystemInset = simulatedNavBarBottom,
+              topSystemInset = simulatedStatusBarTop,
               testPageProbeOverride = {
                 StoreWebViewPolicy.resolveProbeFromSnapshot(sampleSnap, isJpyLockedStore = true)
               },
@@ -596,9 +596,9 @@ class PhaseLogdebugNavegacion627Test {
     vm.updateWishlistImportFallbackMode(DirectFetchFallbackMode.ASK_ME)
     assertEquals(DirectFetchFallbackMode.ASK_ME, prefs.getFallbackMode())
 
-    // 3. Versión 6.2.27 / code 37 / BD v11 sin migración
-    assertEquals("6.2.27", BuildConfig.VERSION_NAME)
-    assertEquals(37, BuildConfig.VERSION_CODE)
+    // 3. Versión >= 6.2.27 / code >= 37 / BD v11 sin migración
+    assertTrue(BuildConfig.VERSION_NAME.startsWith("6.2."))
+    assertTrue(BuildConfig.VERSION_CODE >= 37)
     assertEquals(11, FlujoControlDatabase.CURRENT_VERSION)
   }
 }

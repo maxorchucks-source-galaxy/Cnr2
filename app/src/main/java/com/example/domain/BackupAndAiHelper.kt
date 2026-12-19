@@ -965,6 +965,56 @@ object BackupAndAiHelper {
     AiTokenMode.DETAILED -> 3200
   }
 
+  fun suggestedContextFileName(dateIso: String = FinancialEngine.todayISO()): String {
+    val safeDate = dateIso.trim().takeIf { Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(it) }
+      ?: FinancialEngine.todayISO()
+    return "contexto-copiloto-$safeDate.txt"
+  }
+
+  private fun redactPossibleApiKeys(raw: String): String {
+    if (raw.isBlank()) return raw
+    return raw
+      .replace(Regex("AIza[0-9A-Za-z_\\-]{20,}"), "[CLAVE_OCULTA]")
+      .replace(Regex("sk-ant-[0-9A-Za-z_\\-]{20,}"), "[CLAVE_OCULTA]")
+      .replace(Regex("sk-[0-9A-Za-z_\\-]{20,}"), "[CLAVE_OCULTA]")
+  }
+
+  private fun attachContextMetadataHeader(
+    body: String,
+    modeLabel: String,
+    generatedDateIso: String
+  ): String {
+    val dateLine = generatedDateIso.trim().ifBlank { FinancialEngine.todayISO() }
+    val draftHeader = buildString {
+      appendLine("Fecha de generación: $dateLine")
+      appendLine("Modo de contexto: $modeLabel")
+      appendLine("Tokens estimados: ~0000")
+      append("----------------------------------------")
+    }
+    var est = estimateTokens("$draftHeader\n\n$body")
+    var finalText = buildString {
+      appendLine("Fecha de generación: $dateLine")
+      appendLine("Modo de contexto: $modeLabel")
+      appendLine("Tokens estimados: ~$est")
+      appendLine("----------------------------------------")
+      appendLine()
+      append(body)
+    }
+    val refined = estimateTokens(finalText)
+    if (refined != est) {
+      est = refined
+      finalText = buildString {
+        appendLine("Fecha de generación: $dateLine")
+        appendLine("Modo de contexto: $modeLabel")
+        appendLine("Tokens estimados: ~$est")
+        appendLine("----------------------------------------")
+        appendLine()
+        append(body)
+      }
+    }
+    return finalText
+  }
+
   fun buildCopilotContext(
     question: String,
     priority: String,
@@ -981,17 +1031,34 @@ object BackupAndAiHelper {
     ctxIncludeMovements: Boolean = false,
     ctxMovementsLimit: Int = 20,
     ctxIncludeObligations: Boolean = false,
-    ctxIncludeGoals: Boolean = false
+    ctxIncludeGoals: Boolean = false,
+    wishlist: List<WishlistEntity> = emptyList(),
+    generatedDateIso: String = FinancialEngine.todayISO(),
+    includeMetadataHeader: Boolean = false
   ): String {
-    val cleanFreeText = freeContextText.trim()
+    val cleanFreeText = redactPossibleApiKeys(freeContextText.trim())
     val priorityLine = if (isNeutralPriority(priority)) {
       "Modo Libre/Neutro: responde de forma objetiva, sin sesgo de estrategia fija."
     } else {
       "Prioridad: $priority"
     }
+    val pendingWishlist = wishlist.filter { it.status == "PENDING" }
+
+    fun finalizeOutput(rawBody: String): String {
+      val cleanBody = redactPossibleApiKeys(rawBody.trimEnd())
+      return if (includeMetadataHeader) {
+        attachContextMetadataHeader(
+          body = cleanBody,
+          modeLabel = contextMode.label,
+          generatedDateIso = generatedDateIso
+        )
+      } else {
+        cleanBody
+      }
+    }
 
     if (contextMode == AiContextMode.FREE) {
-      return buildString {
+      val body = buildString {
         appendLine("Eres el Copiloto Financiero de FlujoControl Pro.")
         appendLine("Responde en español claro, estructurado con viñetas y razonamiento preciso.")
         appendLine("- $priorityLine")
@@ -1002,7 +1069,8 @@ object BackupAndAiHelper {
         }
         appendLine()
         append("Pregunta del usuario: $question")
-      }.trimEnd()
+      }
+      return finalizeOutput(body)
     }
 
     if (contextMode == AiContextMode.ANONYMIZED) {
@@ -1012,11 +1080,16 @@ object BackupAndAiHelper {
         metrics = metrics,
         tokenMode = tokenMode
       )
-      return if (cleanFreeText.isBlank()) {
-        baseMinimal
-      } else {
-        "$baseMinimal\n\nContexto adicional del usuario:\n$cleanFreeText"
+      val body = buildString {
+        append(baseMinimal)
+        if (pendingWishlist.isNotEmpty()) {
+          append("\n\nPreventas/deseos pendientes: ${pendingWishlist.size}")
+        }
+        if (cleanFreeText.isNotBlank()) {
+          append("\n\nContexto adicional del usuario:\n$cleanFreeText")
+        }
       }
+      return finalizeOutput(body)
     }
 
     val isFull = contextMode == AiContextMode.FULL
@@ -1025,6 +1098,7 @@ object BackupAndAiHelper {
     val includeMovements = isFull || ctxIncludeMovements
     val includeObligations = isFull || ctxIncludeObligations
     val includeGoals = isFull || ctxIncludeGoals
+    val includeWishlist = isFull || ctxIncludeObligations
     val safeLimit = when (ctxMovementsLimit) {
       10, 20, 50 -> ctxMovementsLimit
       else -> 20
@@ -1127,6 +1201,30 @@ object BackupAndAiHelper {
       ""
     }
 
+    val wishlistSectionFull: String = if (includeWishlist && pendingWishlist.isNotEmpty()) {
+      buildString {
+        appendLine("Preventas y deseos pendientes (${pendingWishlist.size}):")
+        pendingWishlist.forEachIndexed { idx, w ->
+          val storeLabel = if (includeNames && w.store.isNotBlank()) " • ${w.store}" else ""
+          val titleLabel = if (includeNames) w.title else "Artículo #${idx + 1}"
+          val releasePart = w.releaseDate.takeIf { it.isNotBlank() }?.let { " | salida $it" } ?: ""
+          val pricePart = if (includeBalances) {
+            val formattedPrice = if (w.currency.equals("JPY", ignoreCase = true)) {
+              "¥${"%,.0f".format(java.util.Locale.US, w.price)}"
+            } else {
+              "${FinancialEngine.money(w.price)} ${w.currency}"
+            }
+            " | $formattedPrice"
+          } else {
+            ""
+          }
+          appendLine("- $titleLabel$storeLabel$pricePart$releasePart")
+        }
+      }.trimEnd()
+    } else {
+      ""
+    }
+
     val freeBlock = if (cleanFreeText.isNotBlank()) {
       "Contexto adicional del usuario:\n$cleanFreeText"
     } else {
@@ -1136,7 +1234,8 @@ object BackupAndAiHelper {
     fun assemblePrompt(
       keptMovementsCount: Int,
       keepGoals: Boolean,
-      keepObligations: Boolean
+      keepObligations: Boolean,
+      keepWishlist: Boolean
     ): String {
       return buildString {
         appendLine(aggregatesBlock)
@@ -1161,6 +1260,10 @@ object BackupAndAiHelper {
           appendLine()
           appendLine(obligationsSectionFull)
         }
+        if (includeWishlist && keepWishlist && wishlistSectionFull.isNotBlank()) {
+          appendLine()
+          appendLine(wishlistSectionFull)
+        }
         if (includeGoals && keepGoals && goalsSectionFull.isNotBlank()) {
           appendLine()
           appendLine(goalsSectionFull)
@@ -1178,21 +1281,26 @@ object BackupAndAiHelper {
     var keptMovements = movementLines.size
     var keepGoals = includeGoals
     var keepObligations = includeObligations
+    var keepWishlist = includeWishlist
 
-    var candidate = assemblePrompt(keptMovements, keepGoals, keepObligations)
+    var candidate = assemblePrompt(keptMovements, keepGoals, keepObligations, keepWishlist)
     while (keptMovements > 0 && estimateTokens(candidate) > maxBudget) {
       keptMovements -= 1
-      candidate = assemblePrompt(keptMovements, keepGoals, keepObligations)
+      candidate = assemblePrompt(keptMovements, keepGoals, keepObligations, keepWishlist)
+    }
+    if (keepWishlist && estimateTokens(candidate) > maxBudget) {
+      keepWishlist = false
+      candidate = assemblePrompt(keptMovements, keepGoals, keepObligations, keepWishlist)
     }
     if (keepGoals && estimateTokens(candidate) > maxBudget) {
       keepGoals = false
-      candidate = assemblePrompt(keptMovements, keepGoals, keepObligations)
+      candidate = assemblePrompt(keptMovements, keepGoals, keepObligations, keepWishlist)
     }
     if (keepObligations && estimateTokens(candidate) > maxBudget) {
       keepObligations = false
-      candidate = assemblePrompt(keptMovements, keepGoals, keepObligations)
+      candidate = assemblePrompt(keptMovements, keepGoals, keepObligations, keepWishlist)
     }
-    return candidate
+    return finalizeOutput(candidate)
   }
 
   data class CopilotExportMessage(

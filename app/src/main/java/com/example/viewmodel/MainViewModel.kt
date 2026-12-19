@@ -705,7 +705,9 @@ class MainViewModel(
     val movements: List<MovementEntity>,
     val obligations: List<ObligationEntity>,
     val goals: List<GoalEntity>,
-    val config: AiContextConfigSignature
+    val wishlist: List<WishlistEntity>,
+    val config: AiContextConfigSignature,
+    val todayIso: String
   )
 
   private data class AiContextMemoState(
@@ -742,13 +744,16 @@ class MainViewModel(
       )
     ) { prev, (snapshot, isContextViewerOpen, cfgSig) ->
       val cfgChanged = cfgSig != prev.lastConfig
+      val todayIso = FinancialEngine.todayISO()
       val key = AiContextMemoKey(
         metrics = snapshot.metrics,
         accounts = snapshot.accounts,
         movements = snapshot.movements,
         obligations = snapshot.obligations,
         goals = snapshot.goals,
-        config = cfgSig
+        wishlist = snapshot.wishlist,
+        config = cfgSig,
+        todayIso = todayIso
       )
       val shouldCompute = isContextViewerOpen || cfgChanged
       if (shouldCompute && key != prev.cachedKey) {
@@ -768,7 +773,10 @@ class MainViewModel(
           ctxIncludeMovements = cfgSig.ctxIncludeMovements,
           ctxMovementsLimit = cfgSig.ctxMovementsLimit,
           ctxIncludeObligations = cfgSig.ctxIncludeObligations,
-          ctxIncludeGoals = cfgSig.ctxIncludeGoals
+          ctxIncludeGoals = cfgSig.ctxIncludeGoals,
+          wishlist = snapshot.wishlist,
+          generatedDateIso = todayIso,
+          includeMetadataHeader = true
         )
         AiContextMemoState(
           lastConfig = cfgSig,
@@ -3395,7 +3403,10 @@ class MainViewModel(
       ctxIncludeMovements = cfg.ctxIncludeMovements,
       ctxMovementsLimit = cfg.ctxMovementsLimit,
       ctxIncludeObligations = cfg.ctxIncludeObligations,
-      ctxIncludeGoals = cfg.ctxIncludeGoals
+      ctxIncludeGoals = cfg.ctxIncludeGoals,
+      wishlist = s.wishlist,
+      generatedDateIso = FinancialEngine.todayISO(),
+      includeMetadataHeader = true
     )
   }
 

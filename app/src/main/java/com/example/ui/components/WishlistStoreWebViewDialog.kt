@@ -3,8 +3,6 @@ package com.example.ui.components
 import android.annotation.SuppressLint
 import android.net.http.SslError
 import android.view.View
-import android.view.ViewGroup
-import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
@@ -16,7 +14,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -27,8 +27,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.calculateEndPadding
-import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -75,7 +73,6 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -86,21 +83,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
-import androidx.core.view.WindowCompat
+import androidx.compose.ui.zIndex
 import com.example.data.security.AppLogger
 import com.example.domain.JpySwitchActionResult
 import com.example.domain.StoreParserRules
@@ -261,6 +255,10 @@ fun WishlistStoreWebViewDialog(
   onViewModeChanged: (pageUrl: String, newMode: StoreWebViewMode) -> Unit = { _, _ -> },
   onForgetStoreCurrency: (pageUrl: String) -> Unit = {},
   initialCurrencyCookies: List<Cookie> = emptyList(),
+  bottomSystemInset: Dp? = null,
+  topSystemInset: Dp? = null,
+  startSystemInset: Dp? = null,
+  endSystemInset: Dp? = null,
   testHtmlProvider: (() -> Triple<String, String, String?>)? = null,
   testJpySwitchExecutor: ((currentMode: StoreWebViewMode) -> JpySwitchActionResult)? = null,
   testPageProbeOverride: (() -> WebViewPageProbeResult)? = null,
@@ -781,34 +779,40 @@ fun WishlistStoreWebViewDialog(
     )
   }
 
-  Dialog(
-    onDismissRequest = handleBackNavigation,
-    properties = DialogProperties(
-      usePlatformDefaultWidth = false,
-      decorFitsSystemWindows = false,
-      dismissOnBackPress = true,
-      dismissOnClickOutside = false
+  val safeInsets = rememberActivityImporterSafeInsets(
+    explicitBottomSystemInset = bottomSystemInset,
+    explicitTopSystemInset = topSystemInset,
+    explicitStartSystemInset = startSystemInset,
+    explicitEndSystemInset = endSystemInset,
+    viaLabel = "A_ACTIVITY_OVERLAY"
+  )
+  val safeStart = safeInsets.start
+  val safeEnd = safeInsets.end
+  val safeTop = safeInsets.top
+  val footerBottomPadding = safeInsets.footerBottomPadding
+
+  LaunchedEffect(normalizedRootUrl, draftId, safeInsets.footerBottomPadding.value.toInt(), safeInsets.source) {
+    AppLogger.i(
+      "ImportInsets",
+      "screen=STORE_WEBVIEW via=A_ACTIVITY_OVERLAY insetSource=${safeInsets.source} measuredBottomDp=${safeInsets.measuredBottom.value.toInt()} fallbackResDp=${safeInsets.fallbackBottom.value.toInt()} appliedBottomDp=${safeInsets.footerBottomPadding.value.toInt()} topDp=${safeInsets.top.value.toInt()}"
     )
+  }
+
+  BackHandler(enabled = true, onBack = handleBackNavigation)
+
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .zIndex(110f)
+      .testTag("store_webview_overlay_root")
   ) {
-    val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
-    SideEffect {
-      dialogWindow?.let { win ->
-        WindowCompat.setDecorFitsSystemWindows(win, false)
-        win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        @Suppress("DEPRECATION")
-        win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-      }
-    }
-
-    BackHandler(enabled = true, onBack = handleBackNavigation)
-
-    val safePadding = rememberDialogSafePadding()
-    val layoutDirection = LocalLayoutDirection.current
-    val safeStart = safePadding.calculateStartPadding(layoutDirection)
-    val safeEnd = safePadding.calculateEndPadding(layoutDirection)
-    val safeTop = safePadding.calculateTopPadding()
-    val safeBottom = safePadding.calculateBottomPadding()
-
+    // Scrim separado para consumir toques al fondo sin fusionar la semántica de los hijos.
+    Box(
+      modifier = Modifier
+        .matchParentSize()
+        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f))
+        .pointerInput(Unit) { detectTapGestures {} }
+    )
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
       val isCompactPhone = maxWidth < 840.dp
       val density = LocalDensity.current
@@ -847,7 +851,12 @@ fun WishlistStoreWebViewDialog(
           .fillMaxSize()
           .then(
             if (isCompactPhone) Modifier
-            else Modifier.padding(safePadding).padding(16.dp)
+            else Modifier.padding(
+              start = safeStart,
+              top = safeTop,
+              end = safeEnd,
+              bottom = footerBottomPadding
+            ).padding(16.dp)
           ),
         contentAlignment = Alignment.Center
       ) {
@@ -1337,12 +1346,16 @@ fun WishlistStoreWebViewDialog(
                     .fillMaxWidth()
                     .then(
                       if (isCompactPhone) {
-                        Modifier.padding(start = safeStart, end = safeEnd, bottom = safeBottom)
+                        Modifier.padding(
+                          start = safeStart + 12.dp,
+                          end = safeEnd + 12.dp,
+                          top = 10.dp,
+                          bottom = footerBottomPadding
+                        )
                       } else {
-                        Modifier
+                        Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                       }
                     )
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                   HorizontalDivider(modifier = Modifier.padding(bottom = 10.dp))
                   Row(

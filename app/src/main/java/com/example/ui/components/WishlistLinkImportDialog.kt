@@ -1,12 +1,12 @@
 package com.example.ui.components
 
-import android.view.ViewGroup
-import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -61,7 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,11 +73,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -86,10 +85,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
-import androidx.core.view.WindowCompat
+import androidx.compose.ui.zIndex
+import com.example.data.security.AppLogger
 import com.example.domain.DirectFetchFallbackMode
 import com.example.domain.DuplicateResolution
 import com.example.domain.ImportDraftStatus
@@ -204,6 +201,10 @@ fun WishlistLinkImportDialog(
   onSkipQueuedDraft: (String?) -> Unit = {},
   onCancelBrowserQueue: () -> Unit = {},
   onSyncCurrencyCookies: (pageUrl: String, cookieHeader: String?) -> Unit = { _, _ -> },
+  bottomSystemInset: Dp? = null,
+  topSystemInset: Dp? = null,
+  startSystemInset: Dp? = null,
+  endSystemInset: Dp? = null,
   webViewTestHtmlProvider: ((ImportedWishlistDraft) -> Triple<String, String, String?>)? = null,
   webViewTestJpySwitchExecutor: ((ImportedWishlistDraft, StoreWebViewMode) -> JpySwitchActionResult)? = null,
   webViewTestPageProbeOverride: ((ImportedWishlistDraft) -> WebViewPageProbeResult)? = null,
@@ -215,32 +216,44 @@ fun WishlistLinkImportDialog(
     state.activeWebViewDraftId?.let { id -> state.drafts.firstOrNull { it.draftId == id } }
   }
 
-  Dialog(
-    onDismissRequest = { if (dismissAllowed) onDismiss() },
-    properties = DialogProperties(
-      usePlatformDefaultWidth = false,
-      decorFitsSystemWindows = false,
-      dismissOnBackPress = dismissAllowed,
-      dismissOnClickOutside = false
+  val safeInsets = rememberActivityImporterSafeInsets(
+    explicitBottomSystemInset = bottomSystemInset,
+    explicitTopSystemInset = topSystemInset,
+    explicitStartSystemInset = startSystemInset,
+    explicitEndSystemInset = endSystemInset,
+    viaLabel = "A_ACTIVITY_OVERLAY"
+  )
+  val safeStart = safeInsets.start
+  val safeEnd = safeInsets.end
+  val safeTop = safeInsets.top
+  val footerBottomPadding = safeInsets.footerBottomPadding
+
+  val stepLogName = if (state.hasParsedBatch) "IMPORT_STEP_B" else "IMPORT_STEP_A"
+  LaunchedEffect(stepLogName, safeInsets.footerBottomPadding.value.toInt(), safeInsets.source) {
+    AppLogger.i(
+      "ImportInsets",
+      "screen=$stepLogName via=A_ACTIVITY_OVERLAY insetSource=${safeInsets.source} measuredBottomDp=${safeInsets.measuredBottom.value.toInt()} fallbackResDp=${safeInsets.fallbackBottom.value.toInt()} appliedBottomDp=${safeInsets.footerBottomPadding.value.toInt()} topDp=${safeInsets.top.value.toInt()}"
     )
+  }
+
+  // Atrás cierra primero el navegador de tienda (su BackHandler se registra después) y luego el importador.
+  BackHandler(enabled = activeWebViewDraft == null) {
+    if (dismissAllowed) onDismiss()
+  }
+
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .zIndex(100f)
+      .testTag("link_import_overlay_root")
   ) {
-    val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
-    SideEffect {
-      dialogWindow?.let { win ->
-        WindowCompat.setDecorFitsSystemWindows(win, false)
-        win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        @Suppress("DEPRECATION")
-        win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-      }
-    }
-
-    val safePadding = rememberDialogSafePadding()
-    val layoutDirection = LocalLayoutDirection.current
-    val safeStart = safePadding.calculateStartPadding(layoutDirection)
-    val safeEnd = safePadding.calculateEndPadding(layoutDirection)
-    val safeTop = safePadding.calculateTopPadding()
-    val safeBottom = safePadding.calculateBottomPadding()
-
+    // Scrim separado para consumir toques al fondo sin fusionar la semántica de los hijos.
+    Box(
+      modifier = Modifier
+        .matchParentSize()
+        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f))
+        .pointerInput(Unit) { detectTapGestures {} }
+    )
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
       val isCompactPhone = maxWidth < 840.dp
 
@@ -252,7 +265,12 @@ fun WishlistLinkImportDialog(
               Modifier
             } else {
               Modifier
-                .padding(safePadding)
+                .padding(
+                  start = safeStart,
+                  top = safeTop,
+                  end = safeEnd,
+                  bottom = footerBottomPadding
+                )
                 .padding(horizontal = 16.dp, vertical = 14.dp)
             }
           ),
@@ -341,12 +359,16 @@ fun WishlistLinkImportDialog(
                     .fillMaxWidth()
                     .then(
                       if (isCompactPhone) {
-                        Modifier.padding(start = safeStart, end = safeEnd, bottom = safeBottom)
+                        Modifier.padding(
+                          start = safeStart + 16.dp,
+                          end = safeEnd + 16.dp,
+                          top = 10.dp,
+                          bottom = footerBottomPadding
+                        )
                       } else {
-                        Modifier
+                        Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                       }
                     )
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
                   HorizontalDivider(modifier = Modifier.padding(bottom = 10.dp))
                   Row(
@@ -814,6 +836,10 @@ fun WishlistLinkImportDialog(
       onViewModeChanged = onSaveStoreWebViewMode,
       onForgetStoreCurrency = onForgetStoreCurrency,
       initialCurrencyCookies = remember(targetUrl) { getStoreCurrencyCookiesForUrl(targetUrl) },
+      bottomSystemInset = bottomSystemInset,
+      topSystemInset = topSystemInset,
+      startSystemInset = startSystemInset,
+      endSystemInset = endSystemInset,
       testHtmlProvider = webViewTestHtmlProvider?.let { provider ->
         { provider(activeWebViewDraft) }
       },

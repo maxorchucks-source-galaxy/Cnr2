@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -1060,6 +1061,7 @@ fun AiCopilotScreen(
         TextButton(
           onClick = {
             clipboardManager.setText(AnnotatedString(aiContextPreview))
+            Toast.makeText(context, "Contexto copiado", Toast.LENGTH_SHORT).show()
           }
         ) {
           Text("Copiar")
