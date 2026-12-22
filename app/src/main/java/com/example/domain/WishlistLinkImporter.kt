@@ -1804,7 +1804,7 @@ object WishlistLinkImporter {
       block.select(sel).forEach { el ->
         val rawStr = el.attr("content").ifBlank { el.text() }
         val cleanElText = stripNonProductPriceNoise(rawStr)
-        if (Regex("""\d[\d.,]*\s*[\-–~]\s*(?:MX\$|US\$|\$|¥)?\s*\d[\d.,]*""").containsMatchIn(cleanElText)) {
+        if (Regex("""\d[\d.,]*\s*[\-–~]\s*(?:MX\$|US\$|HK\$|\$|¥)?\s*\d[\d.,]*""").containsMatchIn(cleanElText)) {
           return true
         }
         val parsed = parseLocalizedPrice(cleanElText, expectedCurrency)
@@ -1831,7 +1831,7 @@ object WishlistLinkImporter {
       " "
     )
     txt = txt.replace(
-      Regex("""(?i)\b(?:you\s+save|save|ahorra|discount|off)\s*[:\-]?\s*(?:[¥€£$]|\d[\d.,]*\s*(?:JPY|USD|EUR|MXN|%|円))[^.\n]{0,30}"""),
+      Regex("""(?i)\b(?:you\s+save|save|ahorra|discount|off)\s*[:\-]?\s*(?:HK\$|[¥€£$]|\d[\d.,]*\s*(?:JPY|USD|EUR|MXN|HKD|%|円))[^.\n]{0,30}"""),
       " "
     )
     txt = txt.replace(
@@ -2673,7 +2673,7 @@ object WishlistLinkImporter {
     currentPriceNodes.forEach { el ->
       val txt = el.text().trim()
       if (txt.isNotBlank()) {
-        if (Regex("""\d[\d.,]*\s*[\-–~]\s*(?:MX\$|US\$|\$|€|¥)?\s*\d[\d.,]*""").containsMatchIn(txt)) {
+        if (Regex("""\d[\d.,]*\s*[\-–~]\s*(?:MX\$|US\$|HK\$|\$|€|¥)?\s*\d[\d.,]*""").containsMatchIn(txt)) {
           hasRangeSyntax = true
         }
         val parsedVis = extractPriceFromVisibleText(txt, expectedCurrency = "MXN")
@@ -2681,7 +2681,12 @@ object WishlistLinkImporter {
           extractedPrices.add(parsedVis)
         } else {
           parseLocalizedPrice(txt, expectedCurrency = "MXN")?.takeIf { it > 0.0 }?.let { p ->
-            extractedPrices.add(p to if (txt.contains("US$", true)) "USD" else "MXN")
+            val inferred = when {
+              txt.contains("HK$", true) || txt.contains("HKD", true) -> "HKD"
+              txt.contains("US$", true) -> "USD"
+              else -> "MXN"
+            }
+            extractedPrices.add(p to inferred)
           }
         }
       }
@@ -2864,20 +2869,28 @@ object WishlistLinkImporter {
 
     var currency = jsonLd.currency.takeIf { it.isNotBlank() }
       ?: normalizeCurrencyCode(metaCurrencyRaw).orEmpty()
+    if (currency.isBlank()) {
+      currency = metaPriceRaw?.let { extractPriceFromVisibleText(it)?.second }.orEmpty()
+    }
+    if (currency.isBlank()) {
+      currency = doc.selectFirst("[itemprop=price]")?.text()?.let { extractPriceFromVisibleText(it)?.second }.orEmpty()
+    }
     var price = jsonLd.price ?: metaPriceRaw?.let { parseLocalizedPrice(it, currency.ifBlank { null }) }?.takeIf { it > 0.0 }
 
     val hadStructuredPrice = price != null && price > 0.0
     var priceFromFallback = false
     var currencyFromFallback = false
 
-    if (!hadStructuredPrice && block.cleanedText.isNotBlank()) {
+    if ((!hadStructuredPrice || currency.isBlank()) && block.cleanedText.isNotBlank()) {
       val fallbackPrice = extractPriceFromVisibleText(block.cleanedText)
       if (fallbackPrice != null) {
-        price = fallbackPrice.first
+        if (!hadStructuredPrice) {
+          price = fallbackPrice.first
+          priceFromFallback = true
+        }
         if (currency.isBlank()) {
           currency = fallbackPrice.second.orEmpty()
         }
-        priceFromFallback = true
         currencyFromFallback = currency.isBlank()
       }
     }
@@ -3103,9 +3116,11 @@ object WishlistLinkImporter {
   ): Pair<Double, String?>? {
     if (visibleText.isBlank()) return null
 
-    // 1. Símbolo o prefijo delante del número (soporta separador de miles con espacio / NBSP ej. ¥6 188)
+    var ambiguousFallback: Pair<Double, String?>? = null
+
+    // 1. Símbolo o prefijo delante del número (soporta separador de miles con espacio / NBSP ej. ¥6 188 y HK$1,299)
     val prefixRegex = Regex(
-      """(?i)(MX\$|US\$|CA\$|AU\$|JP¥|USD|MXN|JPY|EUR|GBP|[¥￥€£$])[ \u00A0\u202F]*([0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+|[0-9][0-9.,]{0,18}[0-9]|[0-9]+)(?:[ \u00A0\u202F]*(MXN|USD|JPY|EUR|GBP|円))?"""
+      """(?i)(HKD[ \u00A0\u202F]*\$|HK[ \u00A0\u202F]*\$|MX\$|US\$|CA\$|AU\$|JP¥|HKD|USD|MXN|JPY|EUR|GBP|[¥￥€£$])[ \u00A0\u202F]*([0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+|[0-9][0-9.,]{0,18}[0-9]|[0-9]+)(?:[ \u00A0\u202F]*(HKD|HK\$|MXN|USD|JPY|EUR|GBP|円))?"""
     )
     prefixRegex.findAll(visibleText).forEach { prefixMatch ->
       val prefixSym = prefixMatch.groupValues[1]
@@ -3114,13 +3129,17 @@ object WishlistLinkImporter {
       val curr = normalizeCurrencyCode(suffixSym.ifBlank { prefixSym })
       val price = parseLocalizedPrice(numRaw, curr ?: expectedCurrency)
       if (price != null && price > 0.0) {
-        return price to curr
+        if (curr != null) {
+          return price to curr
+        } else if (ambiguousFallback == null) {
+          ambiguousFallback = price to null
+        }
       }
     }
 
-    // 2. Número seguido de moneda o símbolo japonés (soporta separador de miles con espacio / NBSP ej. 6 188 ¥)
+    // 2. Número seguido de moneda o símbolo (soporta separador de miles con espacio / NBSP ej. 6 188 ¥, 1,299 HKD)
     val suffixRegex = Regex(
-      """(?i)([0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+|[0-9][0-9.,]{0,18}[0-9]|[0-9]+)[ \u00A0\u202F]*(円|JPY|yen\b|USD|MXN|EUR|GBP|US\$|MX\$|[¥￥])"""
+      """(?i)([0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+|[0-9][0-9.,]{0,18}[0-9]|[0-9]+)[ \u00A0\u202F]*(円|JPY|yen\b|HKD\b|HK\$|USD\b|MXN\b|EUR\b|GBP\b|US\$|MX\$|[¥￥])"""
     )
     suffixRegex.findAll(visibleText).forEach { suffixMatch ->
       val numRaw = suffixMatch.groupValues[1]
@@ -3132,7 +3151,7 @@ object WishlistLinkImporter {
       }
     }
 
-    return null
+    return ambiguousFallback
   }
 
   @JvmOverloads
@@ -3152,10 +3171,17 @@ object WishlistLinkImporter {
   }
 
   fun normalizeCurrencyCode(raw: String?): String? {
-    val clean = raw?.trim()?.uppercase(Locale.US) ?: return null
+    val clean = raw
+      ?.replace('\u00A0', ' ')
+      ?.replace('\u202F', ' ')
+      ?.trim()
+      ?.uppercase(Locale.US)
+      ?: return null
     if (clean.isEmpty() || clean == "$") return null
+    val compact = clean.replace(" ", "")
     return when {
       clean in setOf("JPY", "YEN", "JP¥", "¥", "￥", "円", "JPN") -> "JPY"
+      compact in setOf("HKD", "HK$", "H.K.$", "HKD$", "HKDOLLAR", "HONGKONGDOLLAR", "HONGKONGDOLLARS") -> "HKD"
       clean in setOf("USD", "US$", "U.S.$", "US$ ", "DOLLAR", "DOLLARS") -> "USD"
       clean in setOf("MXN", "MX$", "MN", "M.N.", "PESOS") -> "MXN"
       clean in setOf("EUR", "€", "EURO", "EUROS") -> "EUR"

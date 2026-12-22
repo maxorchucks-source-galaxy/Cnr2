@@ -105,9 +105,10 @@ import org.json.JSONObject
 
 @Immutable
 data class ExchangeRatesState(
-  val usdToMxn: Double = 20.15,
-  val jpyToMxn: Double = 0.132,
-  val eurToMxn: Double = 21.85,
+  val usdToMxn: Double = ExchangeRateRepository.DEFAULT_USD_TO_MXN,
+  val jpyToMxn: Double = ExchangeRateRepository.DEFAULT_JPY_TO_MXN,
+  val eurToMxn: Double = ExchangeRateRepository.DEFAULT_EUR_TO_MXN,
+  val hkdToMxn: Double = ExchangeRateRepository.DEFAULT_HKD_TO_MXN,
   val lastUpdated: String = "Tasas base offline",
   val isLoading: Boolean = false,
   val isLive: Boolean = false
@@ -265,6 +266,7 @@ data class FlujoUiState(
   val themeMode: String = "m3dark",
   val showTelemetryBar: Boolean = true,
   val showCurrencyBar: Boolean = true,
+  val visibleBannerCurrencies: Set<String> = ExchangeRateRepository.DEFAULT_BANNER_CURRENCIES,
   val hideAmountsOnHome: Boolean = false,
   val defaultReminderDaysBefore: Int = 1,
   val defaultReminderHour: Int = 9,
@@ -414,6 +416,9 @@ class MainViewModel(
   private val _isDarkTheme = MutableStateFlow(_themeMode.value != "light")
   private val _showTelemetryBar = MutableStateFlow(prefs.getBoolean("show_telemetry_bar", true))
   private val _showCurrencyBar = MutableStateFlow(prefs.getBoolean("show_currency_bar", true))
+  private val _visibleBannerCurrencies = MutableStateFlow(
+    ExchangeRateRepository.readVisibleBannerCurrencies(appContext)
+  )
   private val _hideAmountsOnHome = MutableStateFlow(prefs.getBoolean(PREF_HIDE_AMOUNTS_ON_HOME, false))
   private val _autoBackupSettings = MutableStateFlow(AutoBackupManager.readSettings(appContext))
   private val _lastMovementAccountId = MutableStateFlow(
@@ -465,9 +470,10 @@ class MainViewModel(
 
   private val _exchangeRates = MutableStateFlow(
     ExchangeRatesState(
-      usdToMxn = readDoublePref("rate_usd_mxn", 20.15),
-      jpyToMxn = readDoublePref("rate_jpy_mxn", 0.132),
-      eurToMxn = readDoublePref("rate_eur_mxn", 21.85),
+      usdToMxn = readDoublePref("rate_usd_mxn", ExchangeRateRepository.DEFAULT_USD_TO_MXN),
+      jpyToMxn = readDoublePref("rate_jpy_mxn", ExchangeRateRepository.DEFAULT_JPY_TO_MXN),
+      eurToMxn = readDoublePref("rate_eur_mxn", ExchangeRateRepository.DEFAULT_EUR_TO_MXN),
+      hkdToMxn = readDoublePref("rate_hkd_mxn", ExchangeRateRepository.DEFAULT_HKD_TO_MXN),
       lastUpdated = prefs.getString("rate_updated", "Tasas guardadas") ?: "Tasas base"
     )
   )
@@ -535,8 +541,8 @@ class MainViewModel(
     combine(_isDarkTheme, _themeColor, _themeMode, _customThemeColorHex) { dark, color, mode, customHex ->
       UiThemeBundle(dark, color, customHex, mode)
     },
-    combine(_showTelemetryBar, _showCurrencyBar, _hideAmountsOnHome) { telemetry, currencyBar, hideHome ->
-      Triple(telemetry, currencyBar, hideHome)
+    combine(_showTelemetryBar, _showCurrencyBar, _hideAmountsOnHome, _visibleBannerCurrencies) { telemetry, currencyBar, hideHome, visibleCurrencies ->
+      TopBarPrefsPartial(telemetry, currencyBar, hideHome, visibleCurrencies)
     },
     combine(_defaultReminderDaysBefore, _defaultReminderHour, _allowOverdraft) { days, hour, overdraft ->
       Triple(days, hour, overdraft)
@@ -544,15 +550,16 @@ class MainViewModel(
     combine(_requireBatteryNotLow, _securitySettings, _pendingBackupPreview) { reqBat, sec, preview ->
       Triple(reqBat, sec, preview)
     }
-  ) { themeCfg, (telemetry, currencyBar, hideHome), (remDays, remHour, overdraft), (reqBatteryNotLow, sec, preview) ->
+  ) { themeCfg, topBarPrefs, (remDays, remHour, overdraft), (reqBatteryNotLow, sec, preview) ->
     UiPrefsBundle(
       dark = themeCfg.dark,
       themeColor = themeCfg.themeColor,
       customThemeColorHex = themeCfg.customThemeColorHex,
       themeMode = themeCfg.themeMode,
-      showTelemetryBar = telemetry,
-      showCurrencyBar = currencyBar,
-      hideAmountsOnHome = hideHome,
+      showTelemetryBar = topBarPrefs.showTelemetryBar,
+      showCurrencyBar = topBarPrefs.showCurrencyBar,
+      visibleBannerCurrencies = topBarPrefs.visibleBannerCurrencies,
+      hideAmountsOnHome = topBarPrefs.hideAmountsOnHome,
       defaultReminderDaysBefore = remDays,
       defaultReminderHour = remHour,
       requireBatteryNotLow = reqBatteryNotLow,
@@ -618,6 +625,7 @@ class MainViewModel(
       themeMode = uiPrefs.themeMode,
       showTelemetryBar = uiPrefs.showTelemetryBar,
       showCurrencyBar = uiPrefs.showCurrencyBar,
+      visibleBannerCurrencies = uiPrefs.visibleBannerCurrencies,
       hideAmountsOnHome = uiPrefs.hideAmountsOnHome,
       defaultReminderDaysBefore = uiPrefs.defaultReminderDaysBefore,
       defaultReminderHour = uiPrefs.defaultReminderHour,
@@ -818,6 +826,7 @@ class MainViewModel(
       themeMode = extra.themeMode,
       showTelemetryBar = extra.showTelemetryBar,
       showCurrencyBar = extra.showCurrencyBar,
+      visibleBannerCurrencies = extra.visibleBannerCurrencies,
       hideAmountsOnHome = extra.hideAmountsOnHome,
       defaultReminderDaysBefore = extra.defaultReminderDaysBefore,
       defaultReminderHour = extra.defaultReminderHour,
@@ -863,6 +872,7 @@ class MainViewModel(
         themeMode = _themeMode.value,
         showTelemetryBar = _showTelemetryBar.value,
         showCurrencyBar = _showCurrencyBar.value,
+        visibleBannerCurrencies = _visibleBannerCurrencies.value,
         hideAmountsOnHome = _hideAmountsOnHome.value,
         defaultReminderDaysBefore = _defaultReminderDaysBefore.value,
         defaultReminderHour = _defaultReminderHour.value,
@@ -914,6 +924,13 @@ class MainViewModel(
     val themeMode: String
   )
 
+  private data class TopBarPrefsPartial(
+    val showTelemetryBar: Boolean,
+    val showCurrencyBar: Boolean,
+    val hideAmountsOnHome: Boolean,
+    val visibleBannerCurrencies: Set<String>
+  )
+
   private data class UiPrefsBundle(
     val dark: Boolean,
     val themeColor: String,
@@ -921,6 +938,7 @@ class MainViewModel(
     val themeMode: String,
     val showTelemetryBar: Boolean,
     val showCurrencyBar: Boolean,
+    val visibleBannerCurrencies: Set<String>,
     val hideAmountsOnHome: Boolean,
     val defaultReminderDaysBefore: Int,
     val defaultReminderHour: Int,
@@ -956,6 +974,7 @@ class MainViewModel(
     val themeMode: String,
     val showTelemetryBar: Boolean,
     val showCurrencyBar: Boolean,
+    val visibleBannerCurrencies: Set<String>,
     val hideAmountsOnHome: Boolean,
     val defaultReminderDaysBefore: Int,
     val defaultReminderHour: Int,
@@ -1226,6 +1245,32 @@ class MainViewModel(
     val next = !_showCurrencyBar.value
     _showCurrencyBar.value = next
     prefs.edit().putBoolean("show_currency_bar", next).apply()
+  }
+
+  fun setBannerCurrencyVisible(currency: String, visible: Boolean) {
+    val code = currency.trim().uppercase(Locale.US)
+    if (code !in ExchangeRateRepository.BANNER_SUPPORTED_CURRENCIES) return
+    val current = _visibleBannerCurrencies.value
+    val next = if (visible) {
+      ExchangeRateRepository.BANNER_SUPPORTED_CURRENCIES
+        .filter { it in current || it == code }
+        .toCollection(LinkedHashSet())
+    } else {
+      val remaining = ExchangeRateRepository.BANNER_SUPPORTED_CURRENCIES
+        .filter { it in current && it != code }
+      if (remaining.isEmpty()) {
+        showToast("Debe quedar al menos una divisa visible en el banner")
+        return
+      }
+      remaining.toCollection(LinkedHashSet())
+    }
+    _visibleBannerCurrencies.value = next
+    ExchangeRateRepository.saveVisibleBannerCurrencies(appContext, next)
+  }
+
+  fun toggleBannerCurrency(currency: String) {
+    val code = currency.trim().uppercase(Locale.US)
+    setBannerCurrencyVisible(code, code !in _visibleBannerCurrencies.value)
   }
 
   fun setHideAmountsOnHome(enabled: Boolean) {
@@ -1502,7 +1547,7 @@ class MainViewModel(
     _exchangeRates.value = rates
   }
 
-  // --- LIVE CURRENCY MARKET (USD, JPY, EUR -> MXN) ---
+  // --- LIVE CURRENCY MARKET (USD, JPY, EUR, HKD -> MXN) ---
 
   fun convertToMxn(amount: Double, currency: String): Double {
     val r = _exchangeRates.value
@@ -1511,6 +1556,7 @@ class MainViewModel(
       "USD" -> amount * r.usdToMxn
       "JPY" -> amount * r.jpyToMxn
       "EUR" -> amount * r.eurToMxn
+      "HKD" -> amount * r.hkdToMxn
       else -> throw IllegalArgumentException("Moneda no soportada: $currency")
     }
   }
@@ -1527,6 +1573,7 @@ class MainViewModel(
             usdToMxn = fetched.usdToMxn,
             jpyToMxn = fetched.jpyToMxn,
             eurToMxn = fetched.eurToMxn,
+            hkdToMxn = fetched.hkdToMxn,
             lastUpdated = fetched.label,
             isLoading = false,
             isLive = fetched.isLive
@@ -1546,7 +1593,7 @@ class MainViewModel(
   }
 
   fun fetchCurrencyHistory(currency: String, period: String) {
-    val cleanCurr = currency.uppercase(Locale.US).takeIf { it in listOf("USD", "JPY", "EUR") } ?: "USD"
+    val cleanCurr = currency.uppercase(Locale.US).takeIf { it in listOf("USD", "JPY", "EUR", "HKD") } ?: "USD"
     val cleanPeriod = period.uppercase(Locale.US).ifBlank { "1M" }
     viewModelScope.launch {
       _currencyHistory.value = _currencyHistory.value.copy(
@@ -1557,6 +1604,7 @@ class MainViewModel(
       val spotRate = when (cleanCurr) {
         "JPY" -> _exchangeRates.value.jpyToMxn
         "EUR" -> _exchangeRates.value.eurToMxn
+        "HKD" -> _exchangeRates.value.hkdToMxn
         else -> _exchangeRates.value.usdToMxn
       }
 
@@ -1652,6 +1700,7 @@ class MainViewModel(
     }
     val seedOffset = when (currency) {
       "JPY" -> 1.7
+      "HKD" -> 2.4
       "EUR" -> 3.1
       else -> 0.4
     }
@@ -4461,6 +4510,7 @@ class MainViewModel(
     const val PREF_LAST_BELL_OPENED_MS = "pref_last_notifications_bell_opened_ms"
     const val PREF_THEME_COLOR_CUSTOM_HEX = "theme_color_custom_hex"
     const val PREF_ACTIVE_COPILOT_SESSION_ID = "pref_active_copilot_session_id"
+    const val PREF_BANNER_VISIBLE_CURRENCIES = ExchangeRateRepository.PREF_BANNER_VISIBLE_CURRENCIES
     const val UNDO_RESTORE_BACKUP_FILENAME = "backup-antes-restaurar.json"
   }
 }

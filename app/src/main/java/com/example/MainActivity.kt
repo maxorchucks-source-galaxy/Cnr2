@@ -1725,6 +1725,7 @@ fun FlujoControlNativeApp(
             isDarkTheme = state.isDarkTheme,
             showTelemetryBar = state.showTelemetryBar,
             showCurrencyBar = state.showCurrencyBar,
+            visibleBannerCurrencies = state.visibleBannerCurrencies,
             exchangeRates = state.exchangeRates,
             unreadNotificationsCount = state.unreadNotificationsCount,
             onRefreshRates = { vm.refreshExchangeRates(silent = false) },
@@ -2175,6 +2176,7 @@ fun FlujoControlNativeApp(
             onSelectThemeMode = { vm.setThemeMode(it) },
             onToggleTelemetryBar = { vm.toggleTelemetryBar() },
             onToggleCurrencyBar = { vm.toggleCurrencyBar() },
+            onToggleBannerCurrency = { vm.toggleBannerCurrency(it) },
             onSaveAiConfig = { userName, apiKey, model, priority, personalContext, provider ->
               vm.saveAiConfig(userName, apiKey, model, priority, personalContext, provider)
             },
@@ -2445,6 +2447,7 @@ internal fun NativeTopBar(
   isDarkTheme: Boolean,
   showTelemetryBar: Boolean,
   showCurrencyBar: Boolean,
+  visibleBannerCurrencies: Set<String> = com.example.domain.ExchangeRateRepository.DEFAULT_BANNER_CURRENCIES,
   exchangeRates: com.example.viewmodel.ExchangeRatesState,
   unreadNotificationsCount: Int = 0,
   onRefreshRates: () -> Unit,
@@ -2633,10 +2636,11 @@ internal fun NativeTopBar(
           TelemetryStrip()
         }
 
-        // Row 4: Slim Real-Time Currency Market Banner (USD, 100 JPY, EUR -> MXN)
-        if (showCurrencyBar) {
+        // Row 4: Slim Real-Time Currency Market Banner (USD, 100 JPY, EUR, HK$ -> MXN)
+        if (showCurrencyBar && visibleBannerCurrencies.any { it in com.example.domain.ExchangeRateRepository.BANNER_SUPPORTED_CURRENCIES }) {
           CurrencyTickerStrip(
             rates = exchangeRates,
+            visibleCurrencies = visibleBannerCurrencies,
             onRefresh = onRefreshRates,
             onOpenCurrencyHistory = onOpenCurrencyHistory
           )

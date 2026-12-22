@@ -221,6 +221,7 @@ internal fun formatWishlistOriginalPrice(price: Double, currency: String): Strin
     }
     "MXN" -> "$${"%,.2f".format(Locale.US, price)} MXN"
     "EUR" -> "€${"%,.2f".format(Locale.US, price)} EUR"
+    "HKD" -> "HK\$${"%,.2f".format(Locale.US, price)}"
     else -> "$${"%,.2f".format(Locale.US, price)} $curr"
   }
 }

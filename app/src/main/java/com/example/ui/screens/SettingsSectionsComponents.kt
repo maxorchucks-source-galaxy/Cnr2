@@ -146,7 +146,11 @@ enum class SettingsSection(
     TOP_BAR -> {
       val parts = buildList {
         if (state.showTelemetryBar) add("Monitor activo")
-        if (state.showCurrencyBar) add("Divisas activas")
+        if (state.showCurrencyBar) {
+          val active = com.example.domain.ExchangeRateRepository.BANNER_SUPPORTED_CURRENCIES
+            .filter { it in state.visibleBannerCurrencies }
+          if (active.isNotEmpty()) add("Divisas (${active.joinToString("/")})")
+        }
       }
       if (parts.isEmpty()) "Ambas barras ocultas" else parts.joinToString(" • ")
     }

@@ -145,7 +145,7 @@ data class WishlistEntity(
   val store: String = "",
   val preorderDate: String = "",
   val releaseDate: String = "",
-  val currency: String = "MXN", // MXN, USD, JPY, EUR
+  val currency: String = "MXN", // MXN, USD, JPY, EUR, HKD
   @ColumnInfo(name = "price") override val priceCents: Cents,
   val url: String = "",
   val notes: String = "",

@@ -630,6 +630,7 @@ fun SettingsScreen(
   onSelectThemeMode: (String) -> Unit = {},
   onToggleTelemetryBar: () -> Unit = {},
   onToggleCurrencyBar: () -> Unit = {},
+  onToggleBannerCurrency: (String) -> Unit = {},
   onSaveAiConfig: (userName: String, apiKey: String, model: String, priority: String, personalContext: String, provider: String) -> Unit,
   onSelectTokenSavingMode: (String) -> Unit = {},
   onDeleteProviderKey: (String) -> Unit = {},
@@ -1415,7 +1416,7 @@ fun SettingsScreen(
           ) {
             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
               Text(
-                text = "Mostrar banner delgado de divisas (USD, JPY, EUR) en barra superior",
+                text = "Mostrar banner delgado de divisas (USD, JPY, EUR, HKD) en barra superior",
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.sp
               )
@@ -1430,6 +1431,58 @@ fun SettingsScreen(
               onCheckedChange = { onToggleCurrencyBar() },
               modifier = Modifier.testTag("toggle_currency_bar_switch")
             )
+          }
+
+          HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+
+          Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = "Divisas visibles en el banner",
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp
+              )
+              Text(
+                text = "Referencia base: MXN (pesos mexicanos). Elige qué divisas ver en la barra superior; al menos una permanece activa y el historial siempre muestra todas.",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+              )
+            }
+
+            val bannerOptions = listOf(
+              Triple("USD", "USD — Dólar estadounidense", "1 USD → MXN"),
+              Triple("JPY", "JPY (100¥) — Yen japonés", "100¥ → MXN"),
+              Triple("EUR", "EUR — Euro", "1 EUR → MXN"),
+              Triple("HKD", "HKD (HK\$) — Dólar de Hong Kong", "1 HK\$ → MXN")
+            )
+            bannerOptions.forEach { (code, titleLabel, subtitleLabel) ->
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                  Text(
+                    text = titleLabel,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.5.sp
+                  )
+                  Text(
+                    text = subtitleLabel,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                  )
+                }
+                Switch(
+                  checked = code in state.visibleBannerCurrencies,
+                  onCheckedChange = { onToggleBannerCurrency(code) },
+                  modifier = Modifier.testTag("toggle_banner_currency_$code")
+                )
+              }
+            }
           }
         }
       }

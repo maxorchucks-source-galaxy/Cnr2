@@ -85,7 +85,8 @@ enum class WishlistCurrency {
   MXN,
   USD,
   JPY,
-  EUR;
+  EUR,
+  HKD;
 
   companion object {
     fun isValid(raw: String?): Boolean = raw != null && raw.trim() in FinancialEnums.SUPPORTED_CURRENCIES
@@ -200,7 +201,8 @@ object FinancialEnums {
     "MXN",
     "USD",
     "JPY",
-    "EUR"
+    "EUR",
+    "HKD"
   )
 
   val ALLOWED_AI_PROVIDERS = setOf(

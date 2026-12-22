@@ -680,6 +680,7 @@ object StoreWebViewPolicy {
     function pickCurrFromText(txt) {
       if (!txt) return '';
       if (/(¥|￥|\bjpy\b|\byen\b|円)/i.test(txt)) return 'JPY';
+      if (/(\bhkd\b|hk\s*\$)/i.test(txt)) return 'HKD';
       if (/(\bmxn\b|mx\$)/i.test(txt)) return 'MXN';
       if (/(\busd\b|us\$)/i.test(txt)) return 'USD';
       if (/(\beur\b|€)/i.test(txt)) return 'EUR';
@@ -745,7 +746,7 @@ object StoreWebViewPolicy {
         var fp = fallbackPrices[f];
         if (fp.closest && fp.closest('del, s, strike, .old-price, .regular-price')) continue;
         var pt = visibleText(fp);
-        if (/[¥￥$€]\s*\d|jpy\s*\d|\d[\d,.\s]+\s*(?:yen|jpy|usd|mxn|eur|円)/i.test(pt) && pt.length <= 48) {
+        if (/[¥￥$€]\s*\d|(?:jpy|hkd)\s*\d|\d[\d,.\s]+\s*(?:yen|jpy|usd|mxn|eur|hkd|hk\$|円)/i.test(pt) && pt.length <= 48) {
           priceTxt = pt;
           break;
         }
