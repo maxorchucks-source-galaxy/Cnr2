@@ -93,6 +93,7 @@ import com.example.ui.components.FlujoSafeModalDialog
 import com.example.ui.components.WishlistLinkImportDialog
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.BluePrimaryDark
+import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.VioletAccent
 import com.example.viewmodel.FlujoUiState
@@ -276,31 +277,48 @@ fun WishlistScreen(
             }
           }
 
-          Row(
+          Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            CurrencyRateBadge(
-              pair = "1 USD",
-              value = "${FinancialEngine.money(rates.usdToMxn)} MXN",
-              color = EmeraldAccent,
-              onClick = onOpenCurrencyHistory,
-              modifier = Modifier.weight(1f)
-            )
-            CurrencyRateBadge(
-              pair = "100 JPY",
-              value = "${FinancialEngine.money(rates.jpyToMxn * 100.0)} MXN",
-              color = AmberAccent,
-              onClick = onOpenCurrencyHistory,
-              modifier = Modifier.weight(1f)
-            )
-            CurrencyRateBadge(
-              pair = "1 EUR",
-              value = "${FinancialEngine.money(rates.eurToMxn)} MXN",
-              color = VioletAccent,
-              onClick = onOpenCurrencyHistory,
-              modifier = Modifier.weight(1f)
-            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              CurrencyRateBadge(
+                pair = "1 USD",
+                value = "${FinancialEngine.money(rates.usdToMxn)} MXN",
+                color = EmeraldAccent,
+                onClick = onOpenCurrencyHistory,
+                modifier = Modifier.weight(1f)
+              )
+              CurrencyRateBadge(
+                pair = "100 JPY",
+                value = "${FinancialEngine.money(rates.jpyToMxn * 100.0)} MXN",
+                color = AmberAccent,
+                onClick = onOpenCurrencyHistory,
+                modifier = Modifier.weight(1f)
+              )
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              CurrencyRateBadge(
+                pair = "1 EUR",
+                value = "${FinancialEngine.money(rates.eurToMxn)} MXN",
+                color = VioletAccent,
+                onClick = onOpenCurrencyHistory,
+                modifier = Modifier.weight(1f)
+              )
+              CurrencyRateBadge(
+                pair = "1 HK\$",
+                value = "${FinancialEngine.money(rates.hkdToMxn)} MXN",
+                color = CyanAccent,
+                onClick = onOpenCurrencyHistory,
+                modifier = Modifier.weight(1f)
+              )
+            }
           }
 
           Button(
@@ -585,7 +603,7 @@ fun WishlistScreen(
               fontSize = 15.sp
             )
             Text(
-              text = "Registra preventas en USD, JPY, EUR o MXN y calcula automáticamente su impacto en tu liquidez.",
+              text = "Registra preventas en USD, JPY, EUR, HKD o MXN y calcula automáticamente su impacto en tu liquidez.",
               fontSize = 12.sp,
               color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -991,11 +1009,12 @@ private fun WishlistFormDialog(
 
     Text("Moneda de origen", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      listOf("MXN", "USD", "JPY", "EUR").forEach { curr ->
+      listOf("MXN", "USD", "JPY", "EUR", "HKD").forEach { curr ->
         FilterChip(
           selected = currency == curr,
           onClick = { currency = curr },
-          label = { Text(curr, fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+          label = { Text(curr, fontWeight = FontWeight.Bold, fontSize = 12.sp) },
+          modifier = Modifier.testTag("wishlist_currency_chip_$curr")
         )
       }
     }

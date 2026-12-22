@@ -19,7 +19,7 @@ import org.apache.poi.xssf.usermodel.XSSFWorkbook
  * Ronda 4 (v6.2.8) + Tiendas JPY (v6.2.19):
  * Exportador binario .xlsx (Apache POI XSSFWorkbook) para Preventas y Deseos.
  * - Fechas reales de Excel (`yyyy-mm-dd`) cuando son ISO válidas.
- * - Formato específico `¥#,##0` para precios en JPY y `$#,##0.00` para MXN/USD/EUR.
+ * - Formato específico `¥#,##0` para precios en JPY, `"HK$"#,##0.00` para HKD y `$#,##0.00` para MXN/USD/EUR.
  * - Totales por moneda sin sumar divisas mezcladas numéricamente.
  * - Columnas de `¿Fecha estimada?` y `Estado en tienda`.
  */
@@ -123,6 +123,7 @@ object WishlistExcelExporter {
     val dataFormat = workbook.createDataFormat()
     val currencyFormat = dataFormat.getFormat("$#,##0.00")
     val jpyFormat = dataFormat.getFormat("¥#,##0")
+    val hkdFormat = dataFormat.getFormat("\"HK\$\"#,##0.00")
     val dateFormat = dataFormat.getFormat("yyyy-mm-dd")
 
     val titleFont = workbook.createFont().apply {
@@ -162,6 +163,8 @@ object WishlistExcelExporter {
     val oddMoneyStyle = createDataStyle(workbook, isAlt = true, altBgColor = altBgColor, numericFormat = currencyFormat)
     val evenJpyStyle = createDataStyle(workbook, isAlt = false, altBgColor = altBgColor, numericFormat = jpyFormat)
     val oddJpyStyle = createDataStyle(workbook, isAlt = true, altBgColor = altBgColor, numericFormat = jpyFormat)
+    val evenHkdStyle = createDataStyle(workbook, isAlt = false, altBgColor = altBgColor, numericFormat = hkdFormat)
+    val oddHkdStyle = createDataStyle(workbook, isAlt = true, altBgColor = altBgColor, numericFormat = hkdFormat)
     val evenDateStyle = createDataStyle(
       workbook,
       isAlt = false,
@@ -229,6 +232,18 @@ object WishlistExcelExporter {
       setBorderLeft(BorderStyle.THIN)
       setBorderRight(BorderStyle.THIN)
     }
+    val totalsHkdStyle = workbook.createCellStyle().apply {
+      setFont(totalsFont)
+      setFillForegroundColor(totalsBgColor)
+      setFillPattern(FillPatternType.SOLID_FOREGROUND)
+      setAlignment(HorizontalAlignment.RIGHT)
+      setVerticalAlignment(VerticalAlignment.CENTER)
+      this.dataFormat = hkdFormat
+      setBorderTop(BorderStyle.MEDIUM)
+      setBorderBottom(BorderStyle.MEDIUM)
+      setBorderLeft(BorderStyle.THIN)
+      setBorderRight(BorderStyle.THIN)
+    }
 
     // Fila 0: Título con fecha de exportación
     val titleRow = sheet.createRow(0).apply { heightInPoints = 26f }
@@ -267,6 +282,7 @@ object WishlistExcelExporter {
         val textStyle = if (isAlt) oddTextStyle else evenTextStyle
         val moneyStyle = if (isAlt) oddMoneyStyle else evenMoneyStyle
         val jpyStyle = if (isAlt) oddJpyStyle else evenJpyStyle
+        val hkdStyle = if (isAlt) oddHkdStyle else evenHkdStyle
         val dateStyle = if (isAlt) oddDateStyle else evenDateStyle
 
         val isAcquired = item.status == "ACQUIRED"
@@ -307,14 +323,18 @@ object WishlistExcelExporter {
         writeDateCell(row, 5, item.preorderDate, dateStyle, textStyle, maxCharWidths)
         writeDateCell(row, 6, item.releaseDate, dateStyle, textStyle, maxCharWidths)
 
-        // Col 3: Precio en moneda origen (¥#,##0 para JPY)
+        // Col 3: Precio en moneda origen (¥#,##0 para JPY, "HK$"#,##0.00 para HKD)
         val priceCell = row.createCell(3)
         priceCell.setCellValue(item.price)
-        priceCell.cellStyle = if (normCurrency == "JPY") jpyStyle else moneyStyle
-        val formattedPriceLen = if (normCurrency == "JPY") {
-          "¥${"%,.0f".format(Locale.US, item.price)}".length
-        } else {
-          "$${"%,.2f".format(Locale.US, item.price)}".length
+        priceCell.cellStyle = when (normCurrency) {
+          "JPY" -> jpyStyle
+          "HKD" -> hkdStyle
+          else -> moneyStyle
+        }
+        val formattedPriceLen = when (normCurrency) {
+          "JPY" -> "¥${"%,.0f".format(Locale.US, item.price)}".length
+          "HKD" -> "HK\$${"%,.2f".format(Locale.US, item.price)}".length
+          else -> "$${"%,.2f".format(Locale.US, item.price)}".length
         }
         if (formattedPriceLen > maxCharWidths[3]) maxCharWidths[3] = formattedPriceLen
 
@@ -363,11 +383,15 @@ object WishlistExcelExporter {
               val onlyCurr = sumsByCurrency.keys.first()
               val onlyTotal = sumsByCurrency.values.first()
               cell.setCellValue(onlyTotal)
-              cell.cellStyle = if (onlyCurr == "JPY") totalsJpyStyle else totalsMoneyStyle
-              val len = if (onlyCurr == "JPY") {
-                "¥${"%,.0f".format(Locale.US, onlyTotal)}".length
-              } else {
-                "$${"%,.2f".format(Locale.US, onlyTotal)}".length
+              cell.cellStyle = when (onlyCurr) {
+                "JPY" -> totalsJpyStyle
+                "HKD" -> totalsHkdStyle
+                else -> totalsMoneyStyle
+              }
+              val len = when (onlyCurr) {
+                "JPY" -> "¥${"%,.0f".format(Locale.US, onlyTotal)}".length
+                "HKD" -> "HK\$${"%,.2f".format(Locale.US, onlyTotal)}".length
+                else -> "$${"%,.2f".format(Locale.US, onlyTotal)}".length
               }
               if (len > maxCharWidths[3]) maxCharWidths[3] = len
             }

@@ -1406,9 +1406,9 @@ private fun ImportedWishlistDraftCard(
           if (!draft.hasSupportedCurrency) {
             Text(
               text = if (draft.currency.isBlank()) {
-                "Moneda ambigua ($) — elige MXN, USD, JPY o EUR."
+                "Moneda ambigua ($) — elige MXN, USD, JPY, EUR o HKD."
               } else {
-                "Moneda detectada (${draft.currency}) no soportada directamente — elige MXN, USD, JPY o EUR."
+                "Moneda detectada (${draft.currency}) no soportada directamente — elige MXN, USD, JPY, EUR o HKD."
               },
               fontSize = 11.sp,
               color = AmberAccent,

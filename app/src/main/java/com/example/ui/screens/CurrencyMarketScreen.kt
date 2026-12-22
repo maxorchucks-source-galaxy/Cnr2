@@ -86,6 +86,7 @@ import com.example.domain.Money
 import com.example.ui.components.FlujoAmoledCard
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.BluePrimaryDark
+import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.RoseAccent
 import com.example.ui.theme.VioletAccent
@@ -133,11 +134,13 @@ fun CurrencyMarketScreen(
   val unitLabel = when (selectedCurrency) {
     "JPY" -> "100 JPY → MXN"
     "EUR" -> "1 EUR → MXN"
+    "HKD" -> "1 HKD → MXN"
     else -> "1 USD → MXN"
   }
   val googleFinancePair = when (selectedCurrency) {
     "JPY" -> "JPY-MXN"
     "EUR" -> "EUR-MXN"
+    "HKD" -> "HKD-MXN"
     else -> "USD-MXN"
   }
   val googleFinanceUrl = "https://www.google.com/finance/quote/$googleFinancePair"
@@ -145,6 +148,7 @@ fun CurrencyMarketScreen(
   val currentSpotUnit = when (selectedCurrency) {
     "JPY" -> rates.jpyToMxn * 100.0
     "EUR" -> rates.eurToMxn
+    "HKD" -> rates.hkdToMxn
     else -> rates.usdToMxn
   }
 
@@ -163,6 +167,7 @@ fun CurrencyMarketScreen(
   val accentColor = when (selectedCurrency) {
     "JPY" -> AmberAccent
     "EUR" -> VioletAccent
+    "HKD" -> CyanAccent
     else -> EmeraldAccent
   }
 
@@ -261,38 +266,65 @@ fun CurrencyMarketScreen(
             }
           }
 
-          // Quick Live Ticker Cards for USD, 100 JPY, EUR
-          Row(
+          // Quick Live Ticker Cards for USD, 100 JPY, EUR, HKD (siempre visibles todas)
+          Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            LivePairSelectorCard(
-              title = "USD / MXN",
-              subtitle = "Dólar EE.UU.",
-              value = FinancialEngine.money(rates.usdToMxn),
-              selected = selectedCurrency == "USD",
-              color = EmeraldAccent,
-              onClick = { selectedCurrency = "USD" },
-              modifier = Modifier.weight(1f)
-            )
-            LivePairSelectorCard(
-              title = "100 JPY / MXN",
-              subtitle = "Yen Japonés",
-              value = FinancialEngine.money(rates.jpyToMxn * 100.0),
-              selected = selectedCurrency == "JPY",
-              color = AmberAccent,
-              onClick = { selectedCurrency = "JPY" },
-              modifier = Modifier.weight(1f)
-            )
-            LivePairSelectorCard(
-              title = "EUR / MXN",
-              subtitle = "Euro",
-              value = FinancialEngine.money(rates.eurToMxn),
-              selected = selectedCurrency == "EUR",
-              color = VioletAccent,
-              onClick = { selectedCurrency = "EUR" },
-              modifier = Modifier.weight(1f)
-            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              LivePairSelectorCard(
+                title = "USD / MXN",
+                subtitle = "Dólar EE.UU.",
+                value = FinancialEngine.money(rates.usdToMxn),
+                selected = selectedCurrency == "USD",
+                color = EmeraldAccent,
+                onClick = { selectedCurrency = "USD" },
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("currency_history_card_USD")
+              )
+              LivePairSelectorCard(
+                title = "100 JPY / MXN",
+                subtitle = "Yen Japonés",
+                value = FinancialEngine.money(rates.jpyToMxn * 100.0),
+                selected = selectedCurrency == "JPY",
+                color = AmberAccent,
+                onClick = { selectedCurrency = "JPY" },
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("currency_history_card_JPY")
+              )
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              LivePairSelectorCard(
+                title = "EUR / MXN",
+                subtitle = "Euro",
+                value = FinancialEngine.money(rates.eurToMxn),
+                selected = selectedCurrency == "EUR",
+                color = VioletAccent,
+                onClick = { selectedCurrency = "EUR" },
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("currency_history_card_EUR")
+              )
+              LivePairSelectorCard(
+                title = "HKD / MXN",
+                subtitle = "Dólar Hong Kong (HK\$)",
+                value = FinancialEngine.money(rates.hkdToMxn),
+                selected = selectedCurrency == "HKD",
+                color = CyanAccent,
+                onClick = { selectedCurrency = "HKD" },
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("currency_history_card_HKD")
+              )
+            }
           }
         }
       }
@@ -586,6 +618,7 @@ fun CurrencyMarketScreen(
           val rawUnitRate = when (selectedCurrency) {
             "JPY" -> rates.jpyToMxn
             "EUR" -> rates.eurToMxn
+            "HKD" -> rates.hkdToMxn
             else -> rates.usdToMxn
           }.coerceAtLeast(0.0001)
           val inspectedRawRate = (inspectedPoint?.rateToMxn ?: rawUnitRate).coerceAtLeast(0.0001)

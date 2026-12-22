@@ -1209,10 +1209,10 @@ object BackupAndAiHelper {
           val titleLabel = if (includeNames) w.title else "Artículo #${idx + 1}"
           val releasePart = w.releaseDate.takeIf { it.isNotBlank() }?.let { " | salida $it" } ?: ""
           val pricePart = if (includeBalances) {
-            val formattedPrice = if (w.currency.equals("JPY", ignoreCase = true)) {
-              "¥${"%,.0f".format(java.util.Locale.US, w.price)}"
-            } else {
-              "${FinancialEngine.money(w.price)} ${w.currency}"
+            val formattedPrice = when (w.currency.trim().uppercase(java.util.Locale.US)) {
+              "JPY" -> "¥${"%,.0f".format(java.util.Locale.US, w.price)}"
+              "HKD" -> "HK\$${"%,.2f".format(java.util.Locale.US, w.price)} HKD"
+              else -> "${FinancialEngine.money(w.price)} ${w.currency}"
             }
             " | $formattedPrice"
           } else {

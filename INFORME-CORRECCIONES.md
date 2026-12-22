@@ -2612,3 +2612,98 @@ Configuration cache entry reused.
 4. Pulsar **Copiar contexto** (comprobar aviso `"Contexto copiado"` y que al pegar coincide exactamente con la vista previa) y **Exportar contexto** (guardar `contexto-copiloto-AAAA-MM-DD.txt` con el selector del sistema); confirmar que ninguna API key aparece en el texto y que ambos funcionan incluso sin clave configurada.
 5. Editar el campo de contexto libre en **Copiloto IA** (sin guardar) y pulsar Atrás: confirmar que aparece el diálogo **¿Salir sin guardar?** con las opciones Seguir editando, Descartar y Guardar y salir.
 6. Confirmar que los ajustes guardados previos (tema, barra superior, biometría/ocultar montos, respaldo automático, recordatorios y Logdebug) conservan exactamente su valor anterior.
+
+
+---
+
+## 36. Divisa HKD (dólar de Hong Kong) y banner personalizable (`v6.2.30` / `code 40`, BD `v11` sin migración)
+
+- **Versión (`app/build.gradle.kts:15-16`):** `versionCode = 40`, `versionName = "6.2.30"`.
+- **Base de datos:** Room **`CURRENT_VERSION = 11` sin migración** (la moneda ya se almacena como texto; sin cambios en `FlujoControlDatabase.kt`, `FlujoControlDao.kt` ni `app/schemas/`).
+- **Alcance respetado:** No se modificaron saldos, movimientos, tarjetas, `FinancialEngine.kt`, `Money.kt` ni las reglas JPY de tiendas japonesas (`StoreParserRules.RULES`, scripts de cambio a JPY ni parsers japoneses).
+
+### 36.1 Cambios implementados
+
+1. **Catálogo de divisas (`Entities.kt`, `FinancialEnums.kt`):**
+   - `WishlistCurrency` y `FinancialEnums.SUPPORTED_CURRENCIES` incorporan `"HKD"`.
+   - Comentario de `WishlistEntity.currency` actualizado para incluir `HKD`.
+2. **Tipos de cambio y preferencias de banner (`ExchangeRateRepository.kt`, `MainViewModel.kt`):**
+   - `ExchangeRateRepository` obtiene `HKD` de la misma respuesta `open.er-api.com/v6/latest/USD` (`mxn / hkdPerUsd`, con `safeHkdPerUsd = 7.78` si falta o es inválido) y persiste `rate_hkd_mxn_double`, con valor de respaldo offline **`DEFAULT_HKD_TO_MXN = 2.59`**.
+   - Se agregan `DEFAULT_*_TO_MXN`, `PREF_BANNER_VISIBLE_CURRENCIES = "banner_visible_currencies"`, `BANNER_SUPPORTED_CURRENCIES = ["USD", "JPY", "EUR", "HKD"]` y helpers `parseVisibleBannerCurrencies`, `readVisibleBannerCurrencies` y `saveVisibleBannerCurrencies` (por defecto todas visibles).
+   - `ExchangeRatesState`, `_exchangeRates`, `convertToMxn`, `refreshExchangeRates`, `fetchCurrencyHistory` y `buildSyntheticSeries` (`seedOffset = 2.4`) soportan `HKD`.
+   - `FlujoUiState.visibleBannerCurrencies` conectado reactivamente en `MainViewModel`, con `setBannerCurrencyVisible` y `toggleBannerCurrency` que impiden apagar la última divisa visible (aviso `"Debe quedar al menos una divisa visible en el banner"`).
+3. **Banner superior, Ajustes → Barra superior e Historial (`TelemetryStrip.kt`, `MainActivity.kt`, `SettingsSectionsComponents.kt`, `DataAndSettingsScreens.kt`, `CurrencyMarketScreen.kt`):**
+   - `CurrencyTickerStrip` muestra **`HK$ $%.2f`** junto a USD, `100¥` y EUR con tipografía/espaciado compacto cuando hay 4 divisas y `horizontalScroll` centrado para evitar recortes. Acepta `visibleCurrencies` y se oculta sin romper la barra si la lista quedara vacía.
+   - En **Ajustes → Barra superior** se agregan interruptores por divisa (`USD`, `JPY`, `EUR`, `HKD`) indicando `MXN` como referencia base; la elección se guarda localmente y persiste al reiniciar la app. El resumen dinámico del apartado refleja las divisas activas.
+   - `CurrencyMarketScreen` pasa a cuadrícula **2×2** (`USD`, `100 JPY`, `EUR`, `HKD` con par `HKD-MXN` en Google Finance y calculadora en tiempo real) mostrando **siempre las 4 divisas** aunque alguna esté oculta en el banner.
+4. **Preventas y deseos, tabla y diálogo de importación (`WishlistScreen.kt`, `WishlistOrderTable.kt`, `WishlistLinkImportDialog.kt`):**
+   - Badges de tasas en `WishlistScreen` en cuadrícula 2×2 incluyendo `1 HK$`.
+   - Selector manual de moneda (`WishlistFormDialog`) incluye `HKD` (`testTag("wishlist_currency_chip_HKD")`).
+   - `formatWishlistOriginalPrice` formatea `HKD` como `HK$1,299.00`; la columna en pesos muestra la conversión visual con la tasa sin alterar el monto ni la moneda guardados.
+   - Avisos de moneda ambigua/no soportada en `WishlistLinkImportDialog` actualizados a `"MXN, USD, JPY, EUR o HKD"` (los chips ya se generan desde `WishlistCurrency.entries`).
+5. **Importador de enlaces (`WishlistLinkImporter.kt`, `JapaneseStoreRules.kt`):**
+   - `normalizeCurrencyCode` reconoce `HKD`, `HK$`, `H.K.$`, `HKD$` y `Hong Kong Dollar` antes de la rama de dólares estadounidenses.
+   - `extractPriceFromVisibleText` prioriza `HK$` / `HKD` antes de `$` y guarda un precio ambiguo `$` solo como respaldo para que `"Precio: 1,299 HKD (envío $20)"` devuelva `1299.0 to "HKD"`.
+   - `parseGenericProduct` también lee moneda desde `metaPriceRaw` / `[itemprop=price]` y ejecuta respaldo de moneda si la lectura estructurada no trajo divisa.
+   - Actualizados regex de rango/ruido en ayudantes generales y `parseAliExpressProduct` (priorizando `HK$`/`HKD` sobre `US$`/`MXN`), y `pickCurrFromText` + escaneo de respaldo en `BUILD_STRUCTURED_EXTRACT_SCRIPT` de `JapaneseStoreRules.kt` **sin tocar ninguna regla ni script JPY japonés**.
+6. **Excel, contexto Copiloto, respaldo JSON y widget (`WishlistExcelExporter.kt`, `BackupAndAiHelper.kt`, `FlujoInsightsWidgetProvider.kt`, `flujo_insights_widget.xml`):**
+   - `WishlistExcelExporter` aplica formato numérico `"HK$"#,##0.00` en filas y totales de moneda única, conservando las 13 columnas y totales mixtos (`HKD 1,299.00 | JPY 6,800`).
+   - `BackupAndAiHelper.buildCopilotContext` formatea registros `HKD` como `HK$1,299.00 HKD`.
+   - Respaldo JSON v3 exporta y valida `HKD` vía `WishlistCurrency.isValid`, manteniendo compatibilidad con respaldos anteriores sin `HKD`.
+   - El widget de divisas (`FlujoInsightsWidgetProvider`) incluye `HK$ $%.2f` y permite hasta 2 líneas en `flujo_insights_widget.xml`.
+
+### 36.2 Archivos modificados / creados
+
+- `app/build.gradle.kts` (`versionCode = 40`, `versionName = "6.2.30"`)
+- `app/src/main/java/com/example/data/local/Entities.kt` (solo comentario)
+- `app/src/main/java/com/example/domain/FinancialEnums.kt`
+- `app/src/main/java/com/example/domain/ExchangeRateRepository.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/ui/components/TelemetryStrip.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/src/main/java/com/example/ui/screens/SettingsSectionsComponents.kt`
+- `app/src/main/java/com/example/ui/screens/DataAndSettingsScreens.kt`
+- `app/src/main/java/com/example/ui/screens/CurrencyMarketScreen.kt`
+- `app/src/main/java/com/example/ui/screens/WishlistScreen.kt`
+- `app/src/main/java/com/example/ui/screens/WishlistOrderTable.kt`
+- `app/src/main/java/com/example/ui/components/WishlistLinkImportDialog.kt`
+- `app/src/main/java/com/example/domain/WishlistLinkImporter.kt`
+- `app/src/main/java/com/example/domain/JapaneseStoreRules.kt` (solo `BUILD_STRUCTURED_EXTRACT_SCRIPT`)
+- `app/src/main/java/com/example/domain/WishlistExcelExporter.kt`
+- `app/src/main/java/com/example/domain/BackupAndAiHelper.kt`
+- `app/src/main/java/com/example/widget/FlujoInsightsWidgetProvider.kt`
+- `app/src/main/res/layout/flujo_insights_widget.xml`
+- `app/src/test/java/com/example/PhaseDivisaHkd642Test.kt` *(nuevo)*
+
+### 36.3 Verificación
+
+- **Suite creada (`PhaseDivisaHkd642Test.kt`):**
+  1. `t01_hkdRateOfflineFallback_liveFetch_andMxnConversion`: respaldo offline (`2.59`), refresco JSON en vivo, conversión `HK$ → MXN` y versión `6.2.30 / 40 / BD v11`.
+  2. `t02_linkImporter_parsesHkdAsHkdNotUsdOrMxn_andKeepsJapaneseJpyRules`: `HK$1,299`, `HK$1,299.00`, `HKD 1,299`, `1,299 HKD`, `$1,299.00 HKD`, `"Precio: 1,299 HKD (envío $20)"`, `itemprop="price"`, probe WebView y regla JPY (`hlj.com`).
+  3. `t03_manualHkdPreorder_showsOriginalHkDollarAndMxnInTable_excelAndCopilotContext`: tabla (`HK$1,299.00` + pesos MXN), chip `HKD` en diálogo manual, Excel `.xlsx` con 13 columnas y totales mixtos, y contexto Copiloto IA.
+  4. `t04_jsonBackup_exportsAndRestoresHkd_andLegacyBackupWithoutHkdRestores`: ida y vuelta JSON v3 con `HKD` y restauración de respaldo previo sin `HKD`.
+  5. `t05_customizableBannerSettings_hidesCurrencyPersistsAcrossRestart_andHistoryShowsAll`: ocultar `EUR` en Ajustes → Barra superior, persistencia con nuevo `MainViewModel`, bloqueo al intentar apagar la última divisa y presencia de las 4 divisas en `CurrencyMarketScreen`.
+- **Resultado al ejecutar en este entorno remoto:**
+  ```bash
+  ./gradlew testDebugUnitTest --tests "*PhaseDivisaHkd642Test*" --console=plain
+  ```
+  El comando falló antes de compilar por falta de acceso de red hacia `services.gradle.org` para descargar `gradle-9.3.1-bin.zip`:
+  ```text
+  java.net.UnknownHostException: services.gradle.org
+  ```
+  No se modificó `gradle-wrapper.properties` ni se intentó omitir la restricción de red.
+- **Validaciones estáticas realizadas:**
+  - Auditoría de todos los `$` en el `git diff` (sin interpolaciones ambiguas).
+  - Pruebas en Python de las regex de `WishlistLinkImporter.extractPriceFromVisibleText` y `pickCurrFromText` de `JapaneseStoreRules.kt` sobre todos los formatos `HK$`, `HKD`, `¥`, `US$`, `MX$` y `€`.
+  - Comprobación de que `Color(0x...)` no fue agregado fuera de `Color.kt`/`FlujoTokens.kt`, y que el diff de `JapaneseStoreRules.kt` solo modifica 2 líneas de `BUILD_STRUCTURED_EXTRACT_SCRIPT`.
+  - Revisión de balance de llaves/paréntesis e imports en todos los archivos Kotlin tocados y en `PhaseDivisaHkd642Test.kt`.
+- **Pendiente al abrir en AI Studio / entorno con Gradle:** Ejecutar `./gradlew testDebugUnitTest --tests "*PhaseDivisaHkd642Test*" --console=plain` y `compile_applet`.
+
+### 36.4 Checklist manual (`6.2.30 / código 40`)
+
+1. Confirmar en la barra superior que **`HK$`** aparece junto a `USD`, `100¥` y `EUR` con su tipo de cambio a MXN sin cortes ni superposiciones, y que tocar el banner abre el historial con las 4 divisas (`USD`, `100 JPY`, `EUR`, `HKD`).
+2. Entrar a **Ajustes → Barra superior**, apagar una divisa (p. ej. `EUR`) y confirmar que desaparece del banner; cerrar y reabrir la app para verificar que la selección se conserva; intentar apagar todas y comprobar que queda al menos una visible; abrir el historial y confirmar que las 4 siguen apareciendo.
+3. En **Preventas y deseos**, crear manualmente una preventa en **`HKD`** (ej. `1299.00`) y comprobar que la tabla muestra `HK$1,299.00` como precio original y su equivalente en pesos MXN en la columna actual, sin alterar el monto ni la moneda guardados.
+4. En **Importar enlaces**, importar un producto de tienda general con precio en `HK$` (ej. `HK$1,299.00`, `HKD 1,299` o `1,299 HKD`) y verificar que se guarda como **`HKD`** con monto **`1299.00`** (no como USD ni MXN, ni convertido).
+5. Probar un enlace de tienda japonesa (ej. HLJ / AmiAmi) y confirmar que sigue detectándose en **`JPY`**.
+6. Exportar Excel `.xlsx`, revisar la vista previa del contexto del Copiloto IA (modo Completo) y hacer respaldo/restauración JSON v3 comprobando que el registro en `HKD` conserva moneda y monto.

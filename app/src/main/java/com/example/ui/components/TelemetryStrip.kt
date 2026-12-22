@@ -10,6 +10,7 @@ import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -51,10 +53,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.example.domain.ExchangeRateRepository
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.BluePrimaryDark
+import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.RoseAccent
+import com.example.ui.theme.VioletAccent
 import java.util.Locale
 import kotlin.math.max
 import kotlinx.coroutines.Dispatchers
@@ -344,8 +349,19 @@ fun CurrencyTickerStrip(
   rates: com.example.viewmodel.ExchangeRatesState,
   onRefresh: () -> Unit,
   onOpenCurrencyHistory: () -> Unit,
-  modifier: Modifier = Modifier
+  modifier: Modifier = Modifier,
+  visibleCurrencies: Set<String> = ExchangeRateRepository.DEFAULT_BANNER_CURRENCIES
 ) {
+  val orderedVisible = ExchangeRateRepository.BANNER_SUPPORTED_CURRENCIES.filter { it in visibleCurrencies }
+  if (orderedVisible.isEmpty()) return
+
+  val isCompact = orderedVisible.size >= 4
+  val rowHorizontalPadding = if (isCompact) 5.dp else 8.dp
+  val labelFontSp = if (isCompact) 9.sp else 11.sp
+  val rateFontSp = if (isCompact) 9.5.sp else 11.sp
+  val pillFontSp = if (isCompact) 8.sp else 8.5.sp
+  val ratesSpacing = if (isCompact) 6.dp else 10.dp
+
   Surface(
     modifier = modifier
       .fillMaxWidth()
@@ -360,14 +376,14 @@ fun CurrencyTickerStrip(
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 8.dp),
+        .padding(horizontal = rowHorizontalPadding),
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically
     ) {
       // Live status indicator + label
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
       ) {
         Box(
           modifier = Modifier
@@ -377,7 +393,7 @@ fun CurrencyTickerStrip(
         )
         Text(
           text = "DIVISAS",
-          fontSize = 11.sp,
+          fontSize = labelFontSp,
           fontWeight = FontWeight.ExtraBold,
           color = BluePrimaryDark,
           maxLines = 1,
@@ -385,38 +401,39 @@ fun CurrencyTickerStrip(
         )
       }
 
-      // USD -> MXN
-      Text(
-        text = String.format(Locale.US, "USD $%.2f", rates.usdToMxn),
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        color = EmeraldAccent,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Clip
-      )
-
-      // 100 JPY -> MXN
-      Text(
-        text = String.format(Locale.US, "100¥ $%.2f", rates.jpyToMxn * 100.0),
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        color = AmberAccent,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Clip
-      )
-
-      // EUR -> MXN
-      Text(
-        text = String.format(Locale.US, "EUR $%.2f", rates.eurToMxn),
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        color = com.example.ui.theme.VioletAccent,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Clip
-      )
+      // Dynamic currency list (centered when it fits, horizontally scrollable under large font scales)
+      Box(
+        modifier = Modifier
+          .weight(1f)
+          .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center
+      ) {
+        Row(
+          modifier = Modifier.horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(ratesSpacing),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          orderedVisible.forEach { code ->
+            val (labelText, accent) = when (code) {
+              "USD" -> String.format(Locale.US, "USD $%.2f", rates.usdToMxn) to EmeraldAccent
+              "JPY" -> String.format(Locale.US, "100¥ $%.2f", rates.jpyToMxn * 100.0) to AmberAccent
+              "EUR" -> String.format(Locale.US, "EUR $%.2f", rates.eurToMxn) to VioletAccent
+              "HKD" -> String.format(Locale.US, "HK\$ $%.2f", rates.hkdToMxn) to CyanAccent
+              else -> return@forEach
+            }
+            Text(
+              text = labelText,
+              fontSize = rateFontSp,
+              fontWeight = FontWeight.Bold,
+              color = accent,
+              maxLines = 1,
+              softWrap = false,
+              overflow = TextOverflow.Clip,
+              modifier = Modifier.testTag("currency_ticker_item_$code")
+            )
+          }
+        }
+      }
 
       // Quick refresh pill
       Surface(
@@ -426,7 +443,7 @@ fun CurrencyTickerStrip(
       ) {
         Text(
           text = if (rates.isLoading) "..." else "↻ Hist.",
-          fontSize = 8.5.sp,
+          fontSize = pillFontSp,
           fontWeight = FontWeight.ExtraBold,
           color = BluePrimaryDark,
           maxLines = 1,

@@ -86,10 +86,11 @@ class FlujoInsightsWidgetProvider : AppWidgetProvider() {
       val rates = ExchangeRateRepository.readCachedRates(appContext)
       val ratesTitle = String.format(
         Locale.US,
-        "USD $%.2f • EUR $%.2f • JPY $%.3f",
+        "USD $%.2f • EUR $%.2f • JPY $%.3f • HK\$ $%.2f",
         rates.usdToMxn,
         rates.eurToMxn,
-        rates.jpyToMxn
+        rates.jpyToMxn,
+        rates.hkdToMxn
       )
       views.setTextViewText(R.id.widget_insights_rates_title, ratesTitle)
       views.setTextViewText(R.id.widget_insights_rates_updated, rates.label)
