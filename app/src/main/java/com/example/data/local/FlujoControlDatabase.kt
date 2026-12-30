@@ -598,6 +598,39 @@ abstract class FlujoControlDatabase : RoomDatabase() {
       MIGRATION_11_12
     )
 
+    private const val PREFS_NAME = "flujocontrol_native_prefs"
+    const val PREF_LAST_OPENED_DB_SCHEMA_VERSION = "lastOpenedDbSchemaVersion"
+
+    fun getLastOpenedDbSchemaVersion(context: Context): Int {
+      return try {
+        context.applicationContext
+          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+          .getInt(PREF_LAST_OPENED_DB_SCHEMA_VERSION, -1)
+      } catch (_: Throwable) {
+        -1
+      }
+    }
+
+    internal fun setLastOpenedDbSchemaVersion(context: Context, version: Int) {
+      runCatching {
+        context.applicationContext
+          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+          .edit()
+          .putInt(PREF_LAST_OPENED_DB_SCHEMA_VERSION, version)
+          .commit()
+      }
+    }
+
+    internal fun clearLastOpenedDbSchemaVersion(context: Context) {
+      runCatching {
+        context.applicationContext
+          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+          .edit()
+          .remove(PREF_LAST_OPENED_DB_SCHEMA_VERSION)
+          .commit()
+      }
+    }
+
     fun getDatabase(context: Context): FlujoControlDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE?.let { return@synchronized it }
@@ -605,10 +638,13 @@ abstract class FlujoControlDatabase : RoomDatabase() {
         AppLogger.initialize(appContext)
         val dbFile = appContext.getDatabasePath(PreMigrationBackupManager.DB_NAME)
 
-        // Fase 0 + 6.2.32: Respaldo JSON automático verificado ANTES de migrar (BD plana o cifrada).
-        // Si una migración está pendiente y el respaldo falla, lanza PreMigrationBackupException
-        // y NO abre/migra Room, preservando todos los archivos intactos en disco.
-        if (dbFile.exists() && dbFile.length() > 0L) {
+        // Fase 0 + 6.2.32 + 6.2.33: Respaldo JSON automático verificado ANTES de migrar (BD plana o cifrada).
+        // Si ya se abrió con éxito la versión actual (>= CURRENT_VERSION), se salta por completo la
+        // apertura en solo lectura y la sonda de SQLCipher para no bloquear arranques sanos.
+        // Si no hay versión guardada o es menor a CURRENT_VERSION, se ejecuta la comprobación completa
+        // y si hay migración pendiente cuyo respaldo falla, lanza PreMigrationBackupException sin migrar.
+        val lastOpenedSchemaVersion = getLastOpenedDbSchemaVersion(appContext)
+        if (dbFile.exists() && dbFile.length() > 0L && lastOpenedSchemaVersion < CURRENT_VERSION) {
           PreMigrationBackupManager.ensurePreMigrationBackupBeforeMigration(
             context = appContext,
             targetVersion = CURRENT_VERSION
@@ -653,6 +689,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
           )
         }
 
+        setLastOpenedDbSchemaVersion(appContext, CURRENT_VERSION)
         INSTANCE = verifiedInstance
         verifiedInstance
       }
@@ -753,6 +790,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
         } catch (e: Throwable) {
           AppLogger.e("DbPromotion", "Fallo al escribir respaldo JSON previo a la promoción", e)
           if (!priorValidBackupExists) {
+            clearLastOpenedDbSchemaVersion(appContext)
             return PromotionResult.Failed(
               reason = "No se pudo guardar el respaldo JSON previo y no existe otro respaldo válido. La base de datos primaria no se tocó.",
               cause = e
@@ -762,12 +800,14 @@ abstract class FlujoControlDatabase : RoomDatabase() {
       } else if (!priorValidBackupExists) {
         val msg = "No existe respaldo JSON válido previo ni contenido de respaldo para promover de forma segura."
         AppLogger.e("DbPromotion", msg)
+        clearLastOpenedDbSchemaVersion(appContext)
         return PromotionResult.Failed(reason = msg)
       }
 
       if (!recoveryFile.exists()) {
         val msg = "La base de datos de recuperación no existe en disco; no se modificó la base de datos primaria."
         AppLogger.e("DbPromotion", msg)
+        clearLastOpenedDbSchemaVersion(appContext)
         return PromotionResult.Failed(reason = msg)
       }
 
@@ -833,6 +873,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
 
         // 5. Reabrir como base de datos primaria
         val promotedDb = getDatabase(appContext)
+        setLastOpenedDbSchemaVersion(appContext, CURRENT_VERSION)
         AppLogger.i(
           "DbPromotion",
           "BD de recuperación promovida a primaria. Archivo original preservado como ${corruptedRenamedFile?.name ?: "ninguno"}."
@@ -857,6 +898,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
 
         // Ronda 4.1 Punto 6: Distinguir fallo ocurrido DESPUÉS de mover a primaria vs ANTES sin archivo de recuperación
         if (movedRecoveryToPrimary) {
+          clearLastOpenedDbSchemaVersion(appContext)
           return PromotionResult.Failed(
             reason = "Los datos restaurados ya fueron movidos a la base de datos primaria (${primaryFile.name}), pero falló su reapertura (${e.message ?: e.javaClass.simpleName}). Tu archivo original sigue intacto como ${corruptedRenamedFile?.name ?: "_corrupto_"} y tu respaldo JSON está disponible para reintentar.",
             cause = e
@@ -865,6 +907,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
 
         // Punto 0c: NUNCA abrir DB_NAME vacía si recoveryFile NO existe antes del movimiento
         if (!recoveryFile.exists()) {
+          clearLastOpenedDbSchemaVersion(appContext)
           return PromotionResult.Failed(
             reason = "Falló la promoción antes de mover los archivos y el archivo de recuperación ya no está disponible. Tus archivos originales (${corruptedRenamedFile?.name ?: "_corrupto_"}) y tu respaldo JSON siguen intactos; selecciona de nuevo el respaldo para restaurar.",
             cause = e
@@ -889,12 +932,14 @@ abstract class FlujoControlDatabase : RoomDatabase() {
           synchronized(this) {
             INSTANCE = fallbackDb
           }
+          clearLastOpenedDbSchemaVersion(appContext)
           PromotionResult.RecoveredOnly(
             database = fallbackDb,
             reason = "No se pudo promover a primaria (${e.message ?: e.javaClass.simpleName}), pero tus datos siguen cargados de forma segura en la base de recuperación y tu archivo original está intacto. Atención: vuelve a restaurar tras reiniciar la app si el bloqueo persiste."
           )
         } catch (fallbackError: Throwable) {
           AppLogger.e("DbPromotion", "Fallo también al reabrir la BD de recuperación", fallbackError)
+          clearLastOpenedDbSchemaVersion(appContext)
           PromotionResult.Failed(
             reason = "No se pudo completar la promoción ni reabrir la recuperación. Tus datos permanecen protegidos en _corrupto_ y el respaldo JSON.",
             cause = fallbackError

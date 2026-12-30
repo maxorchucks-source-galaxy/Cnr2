@@ -18,8 +18,12 @@ data class NiceYAxisScale(
   val intervalCount: Int
     get() = (ticksAscending.size - 1).coerceAtLeast(1)
 
-  fun formattedLabelsDescending(): List<String> =
-    ticksDescending.map { ChartScaleFormatter.formatCompactCurrency(it) }
+  fun formattedLabelsDescending(hideAmounts: Boolean = false): List<String> =
+    if (hideAmounts) {
+      List(ticksDescending.size) { ChartScaleFormatter.MASKED_Y_AXIS_LABEL }
+    } else {
+      ticksDescending.map { ChartScaleFormatter.formatCompactCurrency(it) }
+    }
 }
 
 data class TrendLegendItem<T>(
@@ -32,6 +36,8 @@ data class TrendLegendItem<T>(
  * y construcción de entradas de leyenda sin recortes para Tendencias.
  */
 object ChartScaleFormatter {
+
+  const val MASKED_Y_AXIS_LABEL = "••••••"
 
   private val NICE_STEP_FACTORS = listOf(1.0, 2.0, 2.5, 5.0, 10.0)
 

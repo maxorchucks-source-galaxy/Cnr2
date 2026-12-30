@@ -1473,7 +1473,8 @@ fun ChartsScreen(
               buckets = buckets,
               selectedCategories = orderedSelectedCats,
               palette = palette,
-              isExpandedLandscape = false
+              isExpandedLandscape = false,
+              hideAmounts = state.hideAmountsOnHome
             )
           }
         }
@@ -2469,7 +2470,8 @@ private fun FullscreenLandscapeChartOverlay(
                     buckets = buckets,
                     selectedCategories = orderedSelectedCats,
                     palette = palette,
-                    isExpandedLandscape = true
+                    isExpandedLandscape = true,
+                    hideAmounts = hideAmounts
                   )
                 }
               }
@@ -2698,7 +2700,7 @@ private fun NativeBarChartCanvas(
   val yScale = remember(rawMaxVal) {
     ChartScaleFormatter.computeNiceYAxisScale(rawMaxVal)
   }
-  val yLabels = remember(yScale) { yScale.formattedLabelsDescending() }
+  val yLabels = remember(yScale, hideAmounts) { yScale.formattedLabelsDescending(hideAmounts) }
   val gridColor = MaterialTheme.colorScheme.outlineVariant
   val highlightBandColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
   var canvasPixelSize by remember { mutableStateOf(IntSize.Zero) }
@@ -2738,11 +2740,12 @@ private fun NativeBarChartCanvas(
         Column(
           modifier = Modifier
             .fillMaxHeight()
-            .padding(end = 8.dp),
+            .padding(end = 8.dp)
+            .testTag("charts_bar_y_axis"),
           verticalArrangement = Arrangement.SpaceBetween,
           horizontalAlignment = Alignment.End
         ) {
-          yLabels.forEach { label ->
+          yLabels.forEachIndexed { idx, label ->
             Text(
               text = label,
               fontSize = 11.sp,
@@ -2750,7 +2753,8 @@ private fun NativeBarChartCanvas(
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.End,
               maxLines = 1,
-              softWrap = false
+              softWrap = false,
+              modifier = Modifier.testTag("charts_bar_y_label_$idx")
             )
           }
         }
@@ -3357,7 +3361,8 @@ private fun NativeMultiCategoryLineChartCanvas(
   buckets: List<ChartBucket>,
   selectedCategories: List<String>,
   palette: List<Color>,
-  isExpandedLandscape: Boolean = false
+  isExpandedLandscape: Boolean = false,
+  hideAmounts: Boolean = false
 ) {
   if (buckets.isEmpty() || selectedCategories.isEmpty()) {
     Text(
@@ -3385,7 +3390,7 @@ private fun NativeMultiCategoryLineChartCanvas(
   val yScale = remember(rawMaxVal) {
     ChartScaleFormatter.computeNiceYAxisScale(rawMaxVal)
   }
-  val yLabels = remember(yScale) { yScale.formattedLabelsDescending() }
+  val yLabels = remember(yScale, hideAmounts) { yScale.formattedLabelsDescending(hideAmounts) }
   val gridColor = MaterialTheme.colorScheme.outlineVariant
   val guideColor = MaterialTheme.colorScheme.primary
   var touchedBucketIndex by remember(buckets, legendEntries) { mutableStateOf<Int?>(null) }
@@ -3422,11 +3427,12 @@ private fun NativeMultiCategoryLineChartCanvas(
         Column(
           modifier = Modifier
             .fillMaxHeight()
-            .padding(end = 8.dp),
+            .padding(end = 8.dp)
+            .testTag("trends_line_y_axis"),
           verticalArrangement = Arrangement.SpaceBetween,
           horizontalAlignment = Alignment.End
         ) {
-          yLabels.forEach { label ->
+          yLabels.forEachIndexed { idx, label ->
             Text(
               text = label,
               fontSize = 11.sp,
@@ -3434,7 +3440,8 @@ private fun NativeMultiCategoryLineChartCanvas(
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.End,
               maxLines = 1,
-              softWrap = false
+              softWrap = false,
+              modifier = Modifier.testTag("trends_line_y_label_$idx")
             )
           }
         }
@@ -3618,7 +3625,7 @@ private fun NativeMultiCategoryLineChartCanvas(
                   ) {
                     Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(entry.color))
                     Text(
-                      text = "${entry.category}: ${FinancialEngine.money0(amt)}",
+                      text = "${entry.category}: ${if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else FinancialEngine.money0(amt)}",
                       fontSize = 11.sp,
                       fontWeight = FontWeight.SemiBold,
                       color = MaterialTheme.colorScheme.onSurface

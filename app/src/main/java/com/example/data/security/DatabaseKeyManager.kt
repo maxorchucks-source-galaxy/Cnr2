@@ -289,10 +289,19 @@ object DatabaseKeyManager {
     destSealedFile.writeBytes(out)
   }
 
+  @Volatile
+  internal var nativeSqlCipherProbeCountForTests: Int = 0
+    private set
+
+  internal fun resetNativeSqlCipherProbeCountForTests() {
+    nativeSqlCipherProbeCountForTests = 0
+  }
+
   /**
    * Sonda si SQLCipher nativo (`libsqlcipher.so`) está disponible y operativo en este dispositivo/ABI.
    */
   internal fun isNativeSqlCipherAvailable(context: Context): Boolean {
+    nativeSqlCipherProbeCountForTests += 1
     val appContext = context.applicationContext
     val probePassphrase = ByteArray(16).also { SecureRandom().nextBytes(it) }
     val probeFile = File(appContext.cacheDir, "sqlcipher_abi_probe_${System.nanoTime()}.db")

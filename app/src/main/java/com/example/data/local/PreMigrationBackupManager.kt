@@ -44,6 +44,18 @@ object PreMigrationBackupManager {
   @Volatile
   internal var testPreMigrationBackupFailureInjector: (() -> Unit)? = null
 
+  @Volatile
+  internal var preMigrationCheckInvocationCountForTests: Int = 0
+    private set
+
+  @Volatile
+  internal var testReadOnlyOpenHookForTests: (() -> Unit)? = null
+
+  internal fun resetTestCounters() {
+    preMigrationCheckInvocationCountForTests = 0
+    testReadOnlyOpenHookForTests = null
+  }
+
   fun recordMigrationError(message: String) {
     lastMigrationError = message
   }
@@ -78,6 +90,7 @@ object PreMigrationBackupManager {
     dbName: String,
     block: (ReadOnlyDbSession) -> T
   ): T {
+    testReadOnlyOpenHookForTests?.invoke()
     val appContext = context.applicationContext
     val dbFile = appContext.getDatabasePath(dbName)
     if (!dbFile.exists() || dbFile.length() == 0L) {
@@ -210,6 +223,7 @@ object PreMigrationBackupManager {
     dbName: String = DB_NAME,
     forceBackup: Boolean = false
   ): File? {
+    preMigrationCheckInvocationCountForTests += 1
     val appContext = context.applicationContext
     val dbFile = appContext.getDatabasePath(dbName)
     if (!dbFile.exists() || dbFile.length() == 0L) return null

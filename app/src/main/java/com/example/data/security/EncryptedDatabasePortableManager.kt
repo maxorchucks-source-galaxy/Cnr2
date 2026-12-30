@@ -85,12 +85,23 @@ object EncryptedDatabasePortableManager {
     val movementsSumCents: Long
   )
 
+  @Volatile
+  internal var testPostPromotionVerificationFailureInjector: (() -> Unit)? = null
+
   sealed class EncryptedDbImportResult {
     data class Success(
       val accountsCount: Int,
       val movementsCount: Int,
       val previousPrimaryBackupName: String?,
       val migratedFromVersion: Int?
+    ) : EncryptedDbImportResult()
+
+    data class SuccessWithWarning(
+      val accountsCount: Int,
+      val movementsCount: Int,
+      val previousPrimaryBackupName: String?,
+      val migratedFromVersion: Int?,
+      val warningMessage: String
     ) : EncryptedDbImportResult()
 
     data class Failed(
@@ -776,8 +787,24 @@ object EncryptedDatabasePortableManager {
 
       when (promotion) {
         is FlujoControlDatabase.PromotionResult.Success -> {
-          // Paso E: Re-verificar conteos y sumas contra la vista previa + refrescar widgets y notificación
-          verifyRoomCountsAndSums(promotion.database, expectedPreview)
+          // Paso E: Re-verificar conteos y sumas contra la vista previa + refrescar widgets y notificación.
+          // Como la BD primaria YA fue promovida, un fallo de verificación posterior devuelve
+          // SuccessWithWarning (nunca Failed) para que la UI avise y recargue los datos importados.
+          var actualAccountsCount = expectedPreview.accountsCount
+          var actualMovementsCount = expectedPreview.movementsCount
+          var postVerifyError: Throwable? = null
+          try {
+            testPostPromotionVerificationFailureInjector?.invoke()
+            verifyRoomCountsAndSums(promotion.database, expectedPreview)
+          } catch (e: Throwable) {
+            postVerifyError = e
+            runCatching {
+              val dao = promotion.database.dao()
+              actualAccountsCount = dao.getAllAccountsList().size
+              actualMovementsCount = dao.getAllMovementsList().size
+            }
+          }
+
           runCatching {
             FlujoQuickWidgetProvider.refreshAllWidgets(appContext, refreshNotification = true)
           }
@@ -789,16 +816,42 @@ object EncryptedDatabasePortableManager {
           } else {
             null
           }
-          SecurityAuditLogger.recordEvent(
-            "DB_PORTABLE_IMPORT_OK",
-            "BD cifrada importada y promovida (cuentas=${expectedPreview.accountsCount}, movimientos=${expectedPreview.movementsCount}, previo=${promotion.corruptedBackupFileName ?: "ninguno"})."
-          )
-          EncryptedDbImportResult.Success(
-            accountsCount = expectedPreview.accountsCount,
-            movementsCount = expectedPreview.movementsCount,
-            previousPrimaryBackupName = promotion.corruptedBackupFileName,
-            migratedFromVersion = migratedFrom
-          )
+          if (postVerifyError != null) {
+            val detail = postVerifyError.message ?: postVerifyError.javaClass.simpleName
+            val warningMsg =
+              "La base de datos sí se importó, pero la verificación posterior no cuadró ($detail). " +
+                "Revisa tus cuentas y saldos."
+            runCatching {
+              AppLogger.w(
+                "EncryptedDbPortable",
+                "BD importada y promovida con aviso en verificación posterior: $detail (previo=${promotion.corruptedBackupFileName ?: "ninguno"})"
+              )
+              SecurityAuditLogger.recordEvent(
+                "DB_PORTABLE_IMPORT_WARN",
+                "BD cifrada importada con advertencia de verificación posterior (cuentas=$actualAccountsCount, movimientos=$actualMovementsCount, previo=${promotion.corruptedBackupFileName ?: "ninguno"})."
+              )
+            }
+            EncryptedDbImportResult.SuccessWithWarning(
+              accountsCount = actualAccountsCount,
+              movementsCount = actualMovementsCount,
+              previousPrimaryBackupName = promotion.corruptedBackupFileName,
+              migratedFromVersion = migratedFrom,
+              warningMessage = warningMsg
+            )
+          } else {
+            runCatching {
+              SecurityAuditLogger.recordEvent(
+                "DB_PORTABLE_IMPORT_OK",
+                "BD cifrada importada y promovida (cuentas=${expectedPreview.accountsCount}, movimientos=${expectedPreview.movementsCount}, previo=${promotion.corruptedBackupFileName ?: "ninguno"})."
+              )
+            }
+            EncryptedDbImportResult.Success(
+              accountsCount = expectedPreview.accountsCount,
+              movementsCount = expectedPreview.movementsCount,
+              previousPrimaryBackupName = promotion.corruptedBackupFileName,
+              migratedFromVersion = migratedFrom
+            )
+          }
         }
         is FlujoControlDatabase.PromotionResult.RecoveredOnly -> {
           EncryptedDbImportResult.Failed(promotion.reason)
