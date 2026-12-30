@@ -122,6 +122,7 @@ import com.example.data.security.AppLogger
 import com.example.data.security.EncryptedBackupCodec
 import com.example.domain.FinancialEngine
 import com.example.domain.FinancialEnums
+import com.example.domain.HomePrivacyAndSummaryFormatter
 import com.example.ui.components.FlujoAccountDropdownSelector
 import com.example.ui.components.FlujoAmoledCard
 import com.example.ui.components.FlujoOptionDropdownSelector
@@ -136,7 +137,10 @@ import com.example.ui.theme.RoseAccent
 import com.example.ui.theme.VioletAccent
 import com.example.ui.theme.buildFlujoM3ColorScheme
 import com.example.viewmodel.FlujoUiState
+import com.example.widget.WidgetCustomThemeColors
+import com.example.widget.WidgetPreferences
 import com.example.widget.WidgetSkin
+import com.example.widget.WidgetThemePart
 import kotlin.math.roundToInt
 
 @Composable
@@ -654,6 +658,8 @@ fun SettingsScreen(
   onSelectQuickAddIncomeAccount: (String) -> Unit = {},
   onSelectQuickAddTransferPair: (String, String) -> Unit = { _, _ -> },
   onSelectWidgetSkin: (WidgetSkin) -> Unit = {},
+  onUpdateCustomWidgetThemePart: (WidgetThemePart, String) -> Unit = { _, _ -> },
+  onResetCustomWidgetTheme: () -> Unit = {},
   onToggleAppLogDebug: (Boolean) -> Unit = {},
   onToggleHideAmountsOnHome: (Boolean) -> Unit = {},
   onToggleAutoBackup: (Boolean) -> Unit = {},
@@ -2993,8 +2999,24 @@ fun SettingsScreen(
       }
     }
 
-    // 5. WIDGET SKIN & MODULES CONFIGURATION (Ronda 4 Punto 3)
+    // 5. WIDGET SKIN & CUSTOM 11-PART THEME EDITOR (Ronda 4 Punto 3 / v6.2.31 §5)
     if (currentSection == SettingsSection.APPEARANCE) item {
+      var editingWidgetPart by remember { mutableStateOf<WidgetThemePart?>(null) }
+      val activePreviewColors = remember(state.widgetSkin, state.customWidgetTheme) {
+        if (state.widgetSkin == WidgetSkin.CUSTOM) {
+          state.customWidgetTheme
+        } else {
+          WidgetPreferences.presetToCustomColors(state.widgetSkin)
+        }
+      }
+      val lowContrastWarnings = remember(state.widgetSkin, state.customWidgetTheme) {
+        if (state.widgetSkin == WidgetSkin.CUSTOM) {
+          WidgetPreferences.evaluateLowContrastWarnings(state.customWidgetTheme, minRatio = 3.0)
+        } else {
+          emptyList()
+        }
+      }
+
       FlujoAmoledCard(
         borderColor = BluePrimaryDark.copy(alpha = 0.55f),
         cornerRadius = 18.dp,
@@ -3002,27 +3024,28 @@ fun SettingsScreen(
       ) {
         Column(
           modifier = Modifier.fillMaxWidth(),
-          verticalArrangement = Arrangement.spacedBy(10.dp)
+          verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
           Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
             Icon(Icons.Default.Widgets, contentDescription = null, tint = BluePrimaryDark)
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
               Text(
                 text = "Estilo (Skin) de Widgets",
                 fontWeight = FontWeight.ExtraBold,
                 fontSize = 15.sp
               )
               Text(
-                text = "Aplica a los widgets 2×1, 4×1 y 4×2 (Salud financiera, Avisos, Metas, Gráficos, Calendario, Asesor y Divisas) con contraste WCAG AA.",
+                text = "Aplica a los 4 widgets (Compacto, Rápido, Resumen e Insights/Gráfica) respetando esquinas redondeadas.",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
               )
             }
           }
 
+          // Selector de preset (Oscuro AMOLED, Claro M3, Acento Zafiro, Personalizado)
           FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -3042,7 +3065,161 @@ fun SettingsScreen(
               )
             }
           }
+
+          // Vista previa en vivo del widget efectivo
+          WidgetThemeLivePreviewCard(
+            colors = activePreviewColors,
+            hideAmounts = state.hideAmountsOnHome
+          )
+
+          // Aviso suave (no bloqueante) cuando algún texto tiene contraste muy bajo
+          if (lowContrastWarnings.isNotEmpty()) {
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = AmberAccent.copy(alpha = 0.14f),
+              border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.55f)),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("widget_theme_low_contrast_warning")
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Warning,
+                  contentDescription = null,
+                  tint = AmberAccent,
+                  modifier = Modifier.size(18.dp)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                  Text(
+                    text = "Aviso de contraste bajo",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                  )
+                  Text(
+                    text = lowContrastWarnings.joinToString(" • ") { w ->
+                      "${w.pairLabel} (${String.format(java.util.Locale.US, "%.1f", w.ratio)}:1)"
+                    },
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                  )
+                }
+              }
+            }
+          }
+
+          HorizontalDivider()
+
+          // Encabezado de colores personalizables por parte + botón Restablecer
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+              Text(
+                text = "Colores por parte (Personalizado)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold
+              )
+              Text(
+                text = "Editar cualquier parte cambia a Personalizado. Volver a un preset conserva tus colores guardados.",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+              )
+            }
+            OutlinedButton(
+              onClick = onResetCustomWidgetTheme,
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+              modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("widget_theme_reset_btn")
+            ) {
+              Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Restablecer", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+          }
+
+          // Lista de las 11 partes editables
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            WidgetThemePart.entries.forEach { part ->
+              val currentHex = state.customWidgetTheme.hexFor(part)
+              val swatchColor = FinancialEngine.parseHexColor(currentHex)
+              Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .clip(RoundedCornerShape(12.dp))
+                  .clickable { editingWidgetPart = part }
+                  .testTag("widget_theme_part_${part.key}")
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                  Box(
+                    modifier = Modifier
+                      .size(28.dp)
+                      .clip(CircleShape)
+                      .background(swatchColor)
+                      .border(1.5.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                  )
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = part.displayName,
+                      fontSize = 12.5.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                      text = part.description,
+                      fontSize = 11.sp,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                  }
+                  Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                  ) {
+                    Text(
+                      text = currentHex.uppercase(),
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.ExtraBold,
+                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                  }
+                }
+              }
+            }
+          }
         }
+      }
+
+      editingWidgetPart?.let { part ->
+        WidgetPartColorPickerDialog(
+          part = part,
+          initialHex = state.customWidgetTheme.hexFor(part),
+          onDismiss = { editingWidgetPart = null },
+          onApply = { cleanHex ->
+            onUpdateCustomWidgetThemePart(part, cleanHex)
+            editingWidgetPart = null
+          }
+        )
       }
     }
 
@@ -4263,4 +4440,363 @@ private fun SettingsContextToggleRow(
     )
   }
 }
+
+@Composable
+private fun WidgetThemeLivePreviewCard(
+  colors: WidgetCustomThemeColors,
+  hideAmounts: Boolean
+) {
+  val bgColor = FinancialEngine.parseHexColor(colors.backgroundHex)
+  val surfaceColor = FinancialEngine.parseHexColor(colors.cardSurfaceHex)
+  val primaryTextColor = FinancialEngine.parseHexColor(colors.primaryTextHex)
+  val secondaryTextColor = FinancialEngine.parseHexColor(colors.secondaryTextHex)
+  val positiveColor = FinancialEngine.parseHexColor(colors.positiveTextHex)
+  val negativeColor = FinancialEngine.parseHexColor(colors.negativeTextHex)
+  val accentColor = FinancialEngine.parseHexColor(colors.accentTextHex)
+  val btnBgColor = FinancialEngine.parseHexColor(colors.buttonBackgroundHex)
+  val btnContentColor = FinancialEngine.parseHexColor(colors.buttonContentHex)
+  val borderColor = FinancialEngine.parseHexColor(colors.borderHex)
+  val chartBarColor = FinancialEngine.parseHexColor(colors.chartBarHex)
+
+  Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Text(
+      text = "Vista previa en vivo",
+      fontSize = 11.sp,
+      fontWeight = FontWeight.Bold,
+      color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Surface(
+      shape = RoundedCornerShape(20.dp),
+      color = bgColor,
+      border = BorderStroke(1.5.dp, borderColor),
+      modifier = Modifier
+        .fillMaxWidth()
+        .testTag("widget_theme_live_preview")
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            text = "FlujoControl • Vista previa",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = accentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+          Text(
+            text = "Hoy",
+            fontSize = 10.sp,
+            color = secondaryTextColor
+          )
+        }
+
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = surfaceColor,
+          border = BorderStroke(1.dp, borderColor.copy(alpha = 0.65f)),
+          modifier = Modifier.fillMaxWidth()
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text("Disponible", fontSize = 10.sp, color = secondaryTextColor)
+              Text(
+                text = if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else "+$12,450.50",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = positiveColor
+              )
+              Text(
+                text = if (hideAmounts) "Gastos: ${HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT}" else "Deuda: -$3,210.00",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = negativeColor
+              )
+            }
+            Column(
+              horizontalAlignment = Alignment.End,
+              verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+              Text("Gastos 7d", fontSize = 10.sp, color = primaryTextColor, fontWeight = FontWeight.Bold)
+              Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.Bottom,
+                modifier = Modifier.height(26.dp)
+              ) {
+                listOf(0.45f, 0.85f, 0.30f, 1f, 0.60f).forEach { frac ->
+                  Box(
+                    modifier = Modifier
+                      .width(8.dp)
+                      .height((24f * frac).dp)
+                      .clip(RoundedCornerShape(3.dp))
+                      .background(chartBarColor)
+                  )
+                }
+              }
+            }
+          }
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            text = "Próx: Renta (01-05)",
+            fontSize = 11.sp,
+            color = primaryTextColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+          )
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = btnBgColor,
+            border = BorderStroke(1.dp, borderColor.copy(alpha = 0.6f))
+          ) {
+            Text(
+              text = "+ Movimiento",
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+              color = btnContentColor,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WidgetPartColorPickerDialog(
+  part: WidgetThemePart,
+  initialHex: String,
+  onDismiss: () -> Unit,
+  onApply: (String) -> Unit
+) {
+  val startingHex = remember(initialHex) {
+    WidgetPreferences.sanitizeHexOrNull(initialHex) ?: "#2563EB"
+  }
+  var hexInput by remember(startingHex) { mutableStateOf(startingHex) }
+  var selectedHue by remember(startingHex) {
+    mutableFloatStateOf(
+      FinancialEngine.colorToHsv(FinancialEngine.parseHexColor(startingHex))[0]
+    )
+  }
+
+  val validHex = WidgetPreferences.sanitizeHexOrNull(hexInput)
+  val previewColor = FinancialEngine.parseHexColor(validHex ?: startingHex)
+  val onPreview = M3ThemePalettes.pickBestOnColor(previewColor, Color.White, Color.Black)
+  val hueShades = remember(selectedHue.roundToInt()) {
+    FinancialEngine.generateShadesForHue(selectedHue)
+  }
+  val quickSwatches = remember {
+    listOf(
+      "#0F172A", "#1E293B", "#334155", "#64748B", "#CBD5E1", "#F8FAFC", "#FFFFFF",
+      "#10B981", "#34D399", "#047857", "#EF4444", "#F87171", "#B91C1C",
+      "#2563EB", "#60A5FA", "#38BDF8", "#FBBF24", "#A855F7"
+    )
+  }
+
+  FlujoSafeModalDialog(
+    onDismiss = onDismiss,
+    title = part.displayName,
+    subtitle = part.description,
+    footer = {
+      OutlinedButton(
+        onClick = onDismiss,
+        modifier = Modifier
+          .heightIn(min = 48.dp)
+          .testTag("widget_part_picker_cancel")
+      ) {
+        Text("Cancelar", fontWeight = FontWeight.SemiBold)
+      }
+      Spacer(modifier = Modifier.width(8.dp))
+      Button(
+        enabled = validHex != null,
+        onClick = { validHex?.let(onApply) },
+        colors = ButtonDefaults.buttonColors(
+          containerColor = previewColor,
+          contentColor = onPreview
+        ),
+        modifier = Modifier
+          .heightIn(min = 48.dp)
+          .testTag("widget_part_picker_apply")
+      ) {
+        Text("Aplicar", fontWeight = FontWeight.Bold)
+      }
+    }
+  ) {
+    // Plain Column (NO LazyColumn): FlujoSafeModalDialog already wraps content in verticalScroll.
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = previewColor,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(48.dp)
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Text(
+            text = "${part.displayName}: ${validHex ?: "Hex inválido"}",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = onPreview,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+      }
+
+      // Espectro de matiz
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+          text = "Espectro de tono (${selectedHue.roundToInt()}°)",
+          fontSize = 12.sp,
+          fontWeight = FontWeight.Bold
+        )
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(32.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Brush.horizontalGradient(HueSpectrumColors))
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), RoundedCornerShape(50)),
+          contentAlignment = Alignment.Center
+        ) {
+          Slider(
+            value = selectedHue,
+            onValueChange = { newHue ->
+              selectedHue = newHue
+              hexInput = FinancialEngine.hsvToHex(newHue, 0.85f, 0.90f)
+            },
+            valueRange = 0f..360f,
+            colors = SliderDefaults.colors(
+              thumbColor = Color.White,
+              activeTrackColor = Color.Transparent,
+              inactiveTrackColor = Color.Transparent
+            ),
+            modifier = Modifier.fillMaxWidth()
+          )
+        }
+      }
+
+      // Tonos del matiz seleccionado
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        hueShades.forEach { shadeHex ->
+          val shadeColor = FinancialEngine.parseHexColor(shadeHex)
+          val onShade = M3ThemePalettes.pickBestOnColor(shadeColor, Color.White, Color.Black)
+          val isSel = validHex.equals(shadeHex, ignoreCase = true)
+          Surface(
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .size(36.dp)
+              .clip(CircleShape)
+              .clickable { hexInput = shadeHex.uppercase() },
+            shape = CircleShape,
+            color = shadeColor,
+            border = BorderStroke(
+              width = if (isSel) 2.5.dp else 1.dp,
+              color = if (isSel) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant
+            )
+          ) {
+            if (isSel) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(Icons.Default.Check, contentDescription = null, tint = onShade, modifier = Modifier.size(16.dp))
+              }
+            }
+          }
+        }
+      }
+
+      // Paleta rápida neutros y semánticos
+      Text(
+        text = "Paleta rápida",
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold
+      )
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        quickSwatches.forEach { swatchHex ->
+          val color = FinancialEngine.parseHexColor(swatchHex)
+          val onColor = M3ThemePalettes.pickBestOnColor(color, Color.White, Color.Black)
+          val isSel = validHex.equals(swatchHex, ignoreCase = true)
+          Surface(
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .size(34.dp)
+              .clip(CircleShape)
+              .clickable {
+                hexInput = swatchHex
+                selectedHue = FinancialEngine.colorToHsv(color)[0]
+              },
+            shape = CircleShape,
+            color = color,
+            border = BorderStroke(
+              width = if (isSel) 2.5.dp else 1.dp,
+              color = if (isSel) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant
+            )
+          ) {
+            if (isSel) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(Icons.Default.Check, contentDescription = null, tint = onColor, modifier = Modifier.size(15.dp))
+              }
+            }
+          }
+        }
+      }
+
+      // Entrada hexadecimal validada
+      OutlinedTextField(
+        value = hexInput,
+        onValueChange = { raw ->
+          hexInput = raw.trim().uppercase().take(7)
+          WidgetPreferences.sanitizeHexOrNull(hexInput)?.let { clean ->
+            selectedHue = FinancialEngine.colorToHsv(FinancialEngine.parseHexColor(clean))[0]
+          }
+        },
+        label = { Text("Código hexadecimal (#RRGGBB)") },
+        placeholder = { Text("#0F172A") },
+        singleLine = true,
+        isError = validHex == null,
+        supportingText = {
+          Text(
+            text = if (validHex == null) {
+              "Usa un formato válido de 6 dígitos, por ejemplo #1E293B."
+            } else {
+              "Al aplicar se activará Personalizado y se actualizarán los 4 widgets."
+            }
+          )
+        },
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("widget_part_hex_input")
+      )
+    }
+  }
+}
+
 

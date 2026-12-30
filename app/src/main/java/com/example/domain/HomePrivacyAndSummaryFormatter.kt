@@ -1,9 +1,10 @@
 package com.example.domain
 
 import androidx.compose.runtime.Immutable
+import kotlin.math.min
 
 /**
- * Helpers puros de formato para privacidad en Inicio, píldoras de resumen y barra superior (Ronda 1 / 6.2.5).
+ * Helpers puros de formato para privacidad en Inicio, píldoras de resumen y barra superior (Ronda 1 / 6.2.5 / 6.2.31).
  * No modifica ninguna fórmula financiera ni cálculos de métricas.
  */
 object HomePrivacyAndSummaryFormatter {
@@ -27,6 +28,19 @@ object HomePrivacyAndSummaryFormatter {
     return if (includeDecimals) FinancialEngine.money(amount) else FinancialEngine.money0(amount)
   }
 
+  /**
+   * Formatea centavos exactos (`Cents`/`Long`) directamente mediante `Money.formatCents2`
+   * o `Money.formatCents0`, sin pasar por `Double`.
+   */
+  fun formatHomeAmountCents(
+    amountCents: Cents,
+    hideAmounts: Boolean,
+    includeDecimals: Boolean = true
+  ): String {
+    if (hideAmounts) return MASKED_HOME_AMOUNT
+    return if (includeDecimals) Money.formatCents2(amountCents) else Money.formatCents0(amountCents)
+  }
+
   fun formatLabeledHomeAmount(
     label: String,
     amount: Double,
@@ -41,6 +55,19 @@ object HomePrivacyAndSummaryFormatter {
   ): SummaryPillContent = SummaryPillContent(
     label = label,
     amountText = formatHomeAmount(amount, hideAmounts = hideAmounts, includeDecimals = false)
+  )
+
+  /**
+   * Construye el contenido de la píldora de cabecera con centavos exactos sin redondear
+   * ni pasar por `Double` (v6.2.31 §2).
+   */
+  fun buildSummaryPillContent(
+    label: String,
+    amountCents: Cents,
+    hideAmounts: Boolean
+  ): SummaryPillContent = SummaryPillContent(
+    label = label,
+    amountText = formatHomeAmountCents(amountCents, hideAmounts = hideAmounts, includeDecimals = true)
   )
 
   fun composeSummaryPillText(
@@ -68,14 +95,27 @@ object HomePrivacyAndSummaryFormatter {
   }
 
   /**
-   * Tamaño de fuente dinámico para cantidades de hasta 7+ dígitos dentro de píldoras compactas
-   * sin truncar con "...".
+   * Tamaño de fuente dinámico para cantidades de hasta 7+ dígitos (incluyendo centavos y signo negativo)
+   * dentro de píldoras compactas sin truncar con "...".
    */
-  fun resolvePillAmountFontSizeSp(amountText: String): Float = when {
-    amountText.length >= 13 -> 11.5f
-    amountText.length >= 11 -> 12.5f
-    amountText.length >= 9 -> 13.5f
-    else -> 14.5f
+  fun resolvePillAmountFontSizeSp(amountText: String): Float =
+    resolvePillAmountFontSizeSp(amountText = amountText, availableWidthDp = 160f)
+
+  fun resolvePillAmountFontSizeSp(
+    amountText: String,
+    availableWidthDp: Float
+  ): Float {
+    val base = when {
+      amountText.length >= 15 -> 10.5f
+      amountText.length >= 14 -> 11.0f
+      amountText.length >= 12 -> 11.5f
+      amountText.length >= 10 -> 12.5f
+      amountText.length >= 8 -> 13.5f
+      else -> 14.5f
+    }
+    val usableDp = (availableWidthDp - 20f).coerceAtLeast(80f)
+    val maxByWidth = usableDp / (amountText.length.coerceAtLeast(1) * 0.62f)
+    return min(base, maxByWidth).coerceIn(10.0f, 14.5f)
   }
 
   fun formatUnreadBellBadge(unreadCount: Int): String? = when {

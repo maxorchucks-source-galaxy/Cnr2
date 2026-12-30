@@ -5,11 +5,11 @@ import android.appwidget.AppWidgetProvider
 import android.content.Context
 import android.widget.RemoteViews
 import com.example.R
-import com.example.ReminderNotificationWorker
 import com.example.data.local.FlujoControlDatabase
 import com.example.data.security.AppLogger
 import com.example.domain.AppScreen
 import com.example.domain.FinancialEngine
+import com.example.domain.HomePrivacyAndSummaryFormatter
 import com.example.domain.formatMxn0
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,11 +21,7 @@ import kotlin.math.roundToInt
 /**
  * Widget Resumen Integral (4×2):
  * Reutiliza `FinancialEngine.computeMetrics`, `computeHealthScoreBreakdown` y `buildAdvice`
- * para mostrar:
- * 1) Salud financiera (0-100 + 5 pilares) -> abre Asesor financiero (`COACH`)
- * 2) Próximos avisos -> abre `OBLIGATIONS`
- * 3) Metas de ahorro (principal + barra de progreso) -> abre `GOALS`
- * 4) Último consejo del asesor guardado/generado localmente (sin IA en background) -> abre `AICOPILOT`
+ * con privacidad unificada `hideAmountsOnHome` y tema personalizable por partes.
  */
 class FlujoSummaryWidgetProvider : AppWidgetProvider() {
 
@@ -75,7 +71,7 @@ class FlujoSummaryWidgetProvider : AppWidgetProvider() {
       val metrics = FinancialEngine.computeMetrics(accounts, movements, obligations, budgets, goals)
       val breakdown = FinancialEngine.computeHealthScoreBreakdown(metrics, budgets, goals)
       val advice = FinancialEngine.buildAdvice(accounts, budgets, goals, metrics).firstOrNull()
-      val hideAmounts = ReminderNotificationWorker.isHideNotificationAmountsEnabled(appContext)
+      val hideAmounts = WidgetPreferences.shouldMaskWidgetAmounts(appContext)
 
       val pillarsText = "Ahorro ${breakdown.pillarSavings} • Liq ${breakdown.pillarLiquidity}\n" +
         "Uso ${breakdown.pillarUtilization} • Punt ${breakdown.pillarPunctuality} • Ppto ${breakdown.pillarBudget}"
@@ -99,7 +95,7 @@ class FlujoSummaryWidgetProvider : AppWidgetProvider() {
         goalPct = (ratio * 100.0).roundToInt().coerceIn(0, 100)
         goalTitle = "${primaryGoal.name} ($goalPct%)"
         goalSub = if (hideAmounts) {
-          "Progreso: $goalPct%"
+          "${HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT} ($goalPct%)"
         } else {
           "${primaryGoal.savedCents.formatMxn0()} / ${primaryGoal.targetCents.formatMxn0()}"
         }
@@ -109,8 +105,10 @@ class FlujoSummaryWidgetProvider : AppWidgetProvider() {
         goalSub = "Crea una meta para ahorrar"
       }
 
-      val advisorTitle = advice?.title ?: "Asesor financiero"
-      val advisorBody = advice?.body ?: "Revisa tus métricas agregadas sin enviar datos fuera del equipo."
+      val rawAdvisorTitle = advice?.title ?: "Asesor financiero"
+      val rawAdvisorBody = advice?.body ?: "Revisa tus métricas agregadas sin enviar datos fuera del equipo."
+      val advisorTitle = if (hideAmounts) WidgetPreferences.maskAmountsInFreeText(rawAdvisorTitle) else rawAdvisorTitle
+      val advisorBody = if (hideAmounts) WidgetPreferences.maskAmountsInFreeText(rawAdvisorBody) else rawAdvisorBody
 
       return SummaryWidgetData(
         score = breakdown.totalScore,
@@ -129,6 +127,7 @@ class FlujoSummaryWidgetProvider : AppWidgetProvider() {
       skin: WidgetSkin = WidgetPreferences.getSkin(context)
     ): RemoteViews {
       val appContext = context.applicationContext
+      val resolvedTheme = WidgetPreferences.resolveTheme(appContext, skinOverride = skin)
       val data = try {
         loadSummaryData(appContext)
       } catch (_: Exception) {
@@ -154,9 +153,10 @@ class FlujoSummaryWidgetProvider : AppWidgetProvider() {
       views.setTextViewText(R.id.widget_summary_advisor_title, data.advisorTitle)
       views.setTextViewText(R.id.widget_summary_advisor_body, data.advisorBody)
 
+      val useNegativeScore = resolvedTheme.isCustom && data.score < 50
       WidgetPreferences.applySkinContainerAndText(
         views = views,
-        skin = skin,
+        skin = resolvedTheme.skin,
         rootId = R.id.widget_root_container,
         primaryTextIds = listOf(
           R.id.widget_summary_notices_text,
@@ -167,14 +167,29 @@ class FlujoSummaryWidgetProvider : AppWidgetProvider() {
           R.id.widget_summary_pillars,
           R.id.widget_summary_advisor_body
         ),
-        positiveTextIds = listOf(
-          R.id.widget_summary_health_score,
-          R.id.widget_summary_goal_label
-        ),
+        positiveTextIds = if (useNegativeScore) {
+          listOf(R.id.widget_summary_goal_label)
+        } else {
+          listOf(R.id.widget_summary_health_score, R.id.widget_summary_goal_label)
+        },
+        negativeTextIds = if (useNegativeScore) {
+          listOf(R.id.widget_summary_health_score)
+        } else {
+          emptyList()
+        },
         accentTextIds = listOf(
           R.id.widget_summary_notices_label,
           R.id.widget_summary_advisor_title
-        )
+        ),
+        resolvedTheme = resolvedTheme,
+        bgImageId = R.id.widget_bg_image,
+        surfaceBgImageIds = listOf(
+          R.id.widget_summary_obligations_bg,
+          R.id.widget_summary_goal_bg,
+          R.id.widget_summary_advisor_bg
+        ),
+        bgWidthPx = 640,
+        bgHeightPx = 300
       )
 
       views.setOnClickPendingIntent(

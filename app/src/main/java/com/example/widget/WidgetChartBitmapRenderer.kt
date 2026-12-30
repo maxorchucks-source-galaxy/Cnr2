@@ -7,8 +7,10 @@ import android.graphics.RectF
 import com.example.data.local.AccountEntity
 import com.example.data.local.MovementEntity
 import com.example.data.local.ObligationEntity
+import com.example.domain.Cents
 import com.example.domain.FinancialEngine
-import com.example.domain.toPesos
+import com.example.domain.HomePrivacyAndSummaryFormatter
+import com.example.domain.formatMxn0
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
@@ -16,11 +18,53 @@ import java.util.Locale
 import kotlin.math.max
 
 /**
- * Renderizador estático a Bitmap para módulos gráficos de RemoteViews (sin Canvas Compose en launcher):
- * - Gráfica de gastos de los últimos 7 / 30 días usando `FinancialEngine.categorizeForMetrics`.
- * - Cuadrícula mensual de calendario marcando días de corte, límite de pago y obligaciones programadas.
+ * Renderizador estático a Bitmap para módulos gráficos y paneles redondeados de RemoteViews
+ * (sin Canvas Compose en launcher, compatible con minSdk 26+).
  */
 object WidgetChartBitmapRenderer {
+
+  fun renderRoundedPanelBitmap(
+    fillColor: Int,
+    borderColor: Int,
+    widthPx: Int = 640,
+    heightPx: Int = 240,
+    cornerRadiusPx: Float = 36f,
+    strokeWidthPx: Float = 3f
+  ): Bitmap {
+    val safeW = widthPx.coerceAtLeast(64)
+    val safeH = heightPx.coerceAtLeast(48)
+    val bmp = Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val inset = strokeWidthPx / 2f
+    val rect = RectF(inset, inset, safeW - inset, safeH - inset)
+    val radius = cornerRadiusPx.coerceAtMost(minOf(safeW, safeH) / 2f)
+
+    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = fillColor
+      style = Paint.Style.FILL
+    }
+    canvas.drawRoundRect(rect, radius, radius, fillPaint)
+
+    if (strokeWidthPx > 0f) {
+      val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = borderColor
+        style = Paint.Style.STROKE
+        strokeWidth = strokeWidthPx
+      }
+      canvas.drawRoundRect(rect, radius, radius, strokePaint)
+    }
+    return bmp
+  }
+
+  fun formatExpenseChartHeader(
+    daysCount: Int,
+    totalRecentCents: Cents,
+    hideAmounts: Boolean
+  ): String = if (hideAmounts) {
+    "Gastos ${daysCount}d: ${HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT}"
+  } else {
+    "Gastos ${daysCount}d: ${totalRecentCents.formatMxn0()}"
+  }
 
   fun renderRecentExpenseBarsBitmap(
     movements: List<MovementEntity>,
@@ -29,16 +73,29 @@ object WidgetChartBitmapRenderer {
     widthPx: Int = 360,
     heightPx: Int = 130,
     today: LocalDate = FinancialEngine.todayLocalDate(),
-    accounts: List<AccountEntity> = emptyList()
+    accounts: List<AccountEntity> = emptyList(),
+    hideAmounts: Boolean = false,
+    theme: WidgetResolvedTheme? = null
   ): Bitmap {
+    val effectiveTheme = theme ?: WidgetPreferences.resolvePresetTheme(skin)
     val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(120), heightPx.coerceAtLeast(64), Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
 
+    val bgRect = RectF(1f, 1f, widthPx - 1f, heightPx - 1f)
     val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.cardSurfaceHex
+      color = effectiveTheme.cardSurfaceColor
       style = Paint.Style.FILL
     }
-    canvas.drawRoundRect(RectF(0f, 0f, widthPx.toFloat(), heightPx.toFloat()), 18f, 18f, bgPaint)
+    canvas.drawRoundRect(bgRect, 18f, 18f, bgPaint)
+
+    if (effectiveTheme.isCustom) {
+      val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = effectiveTheme.borderColor
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+      }
+      canvas.drawRoundRect(bgRect, 18f, 18f, borderPaint)
+    }
 
     val bucketDates = (0 until daysCount).map { offset ->
       today.minusDays((daysCount - 1 - offset).toLong())
@@ -58,27 +115,28 @@ object WidgetChartBitmapRenderer {
 
     val maxCents = max(1L, dailyExpenseCents.maxOrNull() ?: 0L)
     val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.chartBarHex
+      color = effectiveTheme.chartBarColor
       style = Paint.Style.FILL
     }
     val emptyBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.secondaryTextHex
-      alpha = 60
+      color = effectiveTheme.secondaryTextColor
+      alpha = 70
       style = Paint.Style.FILL
     }
     val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.secondaryTextHex
+      color = effectiveTheme.secondaryTextColor
       textSize = 20f
       textAlign = Paint.Align.CENTER
     }
     val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.primaryTextHex
+      color = effectiveTheme.primaryTextColor
       textSize = 22f
       isFakeBoldText = true
     }
 
-    val totalRecentPesos = dailyExpenseCents.sum().toPesos()
-    canvas.drawText("Gastos ${daysCount}d: ${FinancialEngine.money0(totalRecentPesos)}", 14f, 26f, headerPaint)
+    val totalRecentCents = dailyExpenseCents.sum()
+    val headerText = formatExpenseChartHeader(daysCount, totalRecentCents, hideAmounts)
+    canvas.drawText(headerText, 14f, 26f, headerPaint)
 
     val chartTop = 38f
     val chartBottom = heightPx - 26f
@@ -88,15 +146,20 @@ object WidgetChartBitmapRenderer {
 
     for (i in 0 until daysCount) {
       val centerX = 12f + slotW * i + slotW / 2f
-      val fraction = dailyExpenseCents[i].toFloat() / maxCents.toFloat()
-      val barH = if (dailyExpenseCents[i] > 0L) max(8f, usableHeight * fraction) else 6f
+      val barH = if (hideAmounts) {
+        12f
+      } else {
+        val fraction = dailyExpenseCents[i].toFloat() / maxCents.toFloat()
+        if (dailyExpenseCents[i] > 0L) max(8f, usableHeight * fraction) else 6f
+      }
       val rect = RectF(
         centerX - barW / 2f,
         chartBottom - barH,
         centerX + barW / 2f,
         chartBottom
       )
-      canvas.drawRoundRect(rect, 6f, 6f, if (dailyExpenseCents[i] > 0L) barPaint else emptyBarPaint)
+      val useActivePaint = !hideAmounts && dailyExpenseCents[i] > 0L
+      canvas.drawRoundRect(rect, 6f, 6f, if (useActivePaint) barPaint else emptyBarPaint)
       val dayLabel = String.format(Locale.US, "%02d", bucketDates[i].dayOfMonth)
       canvas.drawText(dayLabel, centerX, heightPx - 6f, labelPaint)
     }
@@ -110,20 +173,32 @@ object WidgetChartBitmapRenderer {
     skin: WidgetSkin,
     widthPx: Int = 360,
     heightPx: Int = 150,
-    today: LocalDate = FinancialEngine.todayLocalDate()
+    today: LocalDate = FinancialEngine.todayLocalDate(),
+    theme: WidgetResolvedTheme? = null
   ): Bitmap {
+    val effectiveTheme = theme ?: WidgetPreferences.resolvePresetTheme(skin)
     val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(160), heightPx.coerceAtLeast(100), Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
 
+    val bgRect = RectF(1f, 1f, widthPx - 1f, heightPx - 1f)
     val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.cardSurfaceHex
+      color = effectiveTheme.cardSurfaceColor
       style = Paint.Style.FILL
     }
-    canvas.drawRoundRect(RectF(0f, 0f, widthPx.toFloat(), heightPx.toFloat()), 18f, 18f, bgPaint)
+    canvas.drawRoundRect(bgRect, 18f, 18f, bgPaint)
+
+    if (effectiveTheme.isCustom) {
+      val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = effectiveTheme.borderColor
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+      }
+      canvas.drawRoundRect(bgRect, 18f, 18f, borderPaint)
+    }
 
     val ym = YearMonth.from(today)
     val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.primaryTextHex
+      color = effectiveTheme.primaryTextColor
       textSize = 22f
       isFakeBoldText = true
     }
@@ -159,7 +234,7 @@ object WidgetChartBitmapRenderer {
     val rowH = ((heightPx - startY - 6f) / 7f).coerceAtLeast(12f)
 
     val dowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.secondaryTextHex
+      color = effectiveTheme.secondaryTextColor
       textSize = 15f
       textAlign = Paint.Align.CENTER
       isFakeBoldText = true
@@ -169,21 +244,21 @@ object WidgetChartBitmapRenderer {
     }
 
     val dayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.primaryTextHex
+      color = effectiveTheme.primaryTextColor
       textSize = 16f
       textAlign = Paint.Align.CENTER
     }
     val todayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.accentTextHex
+      color = effectiveTheme.accentTextColor
       alpha = 70
       style = Paint.Style.FILL
     }
     val payDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.positiveTextHex
+      color = effectiveTheme.positiveTextColor
       style = Paint.Style.FILL
     }
     val cutoffDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = skin.warningHex
+      color = if (effectiveTheme.isCustom) effectiveTheme.negativeTextColor else effectiveTheme.warningColor
       style = Paint.Style.FILL
     }
 

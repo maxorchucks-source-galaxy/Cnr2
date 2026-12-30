@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -107,6 +108,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -152,8 +154,10 @@ import com.example.data.security.ExportShareHelper
 import com.example.data.security.NotificationIdGenerator
 import com.example.data.security.SecurityAuditLogger
 import com.example.domain.AppScreen
+import com.example.domain.Cents
 import com.example.domain.FinancialEngine
 import com.example.domain.HomePrivacyAndSummaryFormatter
+import com.example.domain.toCents
 import com.example.ui.components.AccountFormDialog
 import com.example.ui.components.AdjustBalanceDialog
 import com.example.ui.components.ConfirmObligationDialog
@@ -1721,6 +1725,8 @@ fun FlujoControlNativeApp(
           NativeTopBar(
             liquid = state.metrics.liquid,
             debt = state.metrics.debt,
+            liquidCents = state.metrics.liquidCents,
+            debtCents = state.metrics.debtCents,
             hideAmounts = state.hideAmountsOnHome,
             isDarkTheme = state.isDarkTheme,
             showTelemetryBar = state.showTelemetryBar,
@@ -1995,6 +2001,10 @@ fun FlujoControlNativeApp(
                   "text/csv"
                 )
               }
+            },
+            onEditMovement = { mov ->
+              editingMovement = mov
+              showMovementDialog = true
             }
           )
 
@@ -2213,6 +2223,8 @@ fun FlujoControlNativeApp(
             onSelectQuickAddIncomeAccount = { vm.setQuickAddIncomeAccount(it) },
             onSelectQuickAddTransferPair = { fromId, toId -> vm.setQuickAddTransferPair(fromId, toId) },
             onSelectWidgetSkin = { skin -> vm.setWidgetSkin(skin) },
+            onUpdateCustomWidgetThemePart = { part, hex -> vm.setCustomWidgetThemePart(part, hex) },
+            onResetCustomWidgetTheme = { vm.resetCustomWidgetTheme() },
             onToggleAppLogDebug = { debugEnabled -> vm.setAppLogDebugEnabled(debugEnabled) },
             onSaveAiConfigWithContext = { userName, apiKey, model, priority, personalContext, provider, contextMode, ctxIncludeAccountNames, ctxIncludeBalances, ctxIncludeMovements, ctxMovementsLimit, ctxIncludeObligations, ctxIncludeGoals ->
               vm.saveAiConfig(
@@ -2443,6 +2455,8 @@ fun FlujoControlNativeApp(
 internal fun NativeTopBar(
   liquid: Double,
   debt: Double,
+  liquidCents: Cents? = null,
+  debtCents: Cents? = null,
   hideAmounts: Boolean = false,
   isDarkTheme: Boolean,
   showTelemetryBar: Boolean,
@@ -2460,11 +2474,13 @@ internal fun NativeTopBar(
 ) {
   val density = LocalDensity.current
   val badgeText = HomePrivacyAndSummaryFormatter.formatUnreadBellBadge(unreadNotificationsCount)
-  val liquidPill = remember(liquid, hideAmounts) {
-    HomePrivacyAndSummaryFormatter.buildSummaryPillContent("DISPONIBLE HOY", liquid, hideAmounts)
+  val effectiveLiquidCents = liquidCents ?: liquid.toCents()
+  val effectiveDebtCents = debtCents ?: debt.toCents()
+  val liquidPill = remember(effectiveLiquidCents, hideAmounts) {
+    HomePrivacyAndSummaryFormatter.buildSummaryPillContent("DISPONIBLE HOY", effectiveLiquidCents, hideAmounts)
   }
-  val debtPill = remember(debt, hideAmounts) {
-    HomePrivacyAndSummaryFormatter.buildSummaryPillContent("DEUDAS", debt, hideAmounts)
+  val debtPill = remember(effectiveDebtCents, hideAmounts) {
+    HomePrivacyAndSummaryFormatter.buildSummaryPillContent("DEUDAS", effectiveDebtCents, hideAmounts)
   }
 
   Surface(
@@ -2607,10 +2623,11 @@ internal fun NativeTopBar(
           }
         }
 
-        // Row 2: Píldoras de resumen en 2 líneas (etiqueta arriba, monto íntegro sin cortes abajo)
+        // Row 2: Píldoras de resumen en 2 líneas (etiqueta arriba, monto íntegro con centavos y dígitos tabulares abajo)
         Row(
           modifier = Modifier
             .fillMaxWidth()
+            .height(IntrinsicSize.Max)
             .padding(horizontal = 2.dp),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
           verticalAlignment = Alignment.CenterVertically
@@ -2620,14 +2637,18 @@ internal fun NativeTopBar(
             accentColor = EmeraldAccent,
             testTag = "topbar_pill_liquid",
             amountTestTag = "topbar_pill_liquid_amount",
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+              .weight(1f)
+              .fillMaxHeight()
           )
           SummaryTopPill(
             pill = debtPill,
             accentColor = RoseAccent,
             testTag = "topbar_pill_debt",
             amountTestTag = "topbar_pill_debt_amount",
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+              .weight(1f)
+              .fillMaxHeight()
           )
         }
 
@@ -2658,39 +2679,58 @@ private fun SummaryTopPill(
   amountTestTag: String,
   modifier: Modifier = Modifier
 ) {
-  val amountFontSp = HomePrivacyAndSummaryFormatter.resolvePillAmountFontSizeSp(pill.amountText)
   Surface(
     modifier = modifier.testTag(testTag),
     shape = RoundedCornerShape(10.dp),
     color = accentColor.copy(alpha = 0.12f),
     border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
   ) {
-    Column(
+    BoxWithConstraints(
       modifier = Modifier
         .fillMaxWidth()
+        .fillMaxHeight()
         .padding(horizontal = 10.dp, vertical = 6.dp),
-      verticalArrangement = Arrangement.spacedBy(2.dp)
+      contentAlignment = Alignment.CenterStart
     ) {
-      Text(
-        text = pill.label,
-        fontSize = 10.sp,
-        letterSpacing = 0.4.sp,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        fontWeight = FontWeight.Bold,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Clip
+      val initialSp = HomePrivacyAndSummaryFormatter.resolvePillAmountFontSizeSp(
+        amountText = pill.amountText,
+        availableWidthDp = maxWidth.value + 20f
       )
-      Text(
-        text = pill.amountText,
-        fontSize = amountFontSp.sp,
-        fontWeight = FontWeight.ExtraBold,
-        color = accentColor,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Clip,
-        modifier = Modifier.testTag(amountTestTag)
-      )
+      var fittedFontSp by remember(pill.amountText, maxWidth) {
+        mutableFloatStateOf(initialSp)
+      }
+      Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+      ) {
+        Text(
+          text = pill.label,
+          fontSize = 10.sp,
+          letterSpacing = 0.4.sp,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          fontWeight = FontWeight.Bold,
+          maxLines = 1,
+          softWrap = false,
+          overflow = TextOverflow.Clip
+        )
+        Text(
+          text = pill.amountText,
+          style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+          fontSize = fittedFontSp.sp,
+          lineHeight = (fittedFontSp + 3f).sp,
+          fontWeight = FontWeight.ExtraBold,
+          color = accentColor,
+          maxLines = 1,
+          softWrap = false,
+          overflow = TextOverflow.Clip,
+          onTextLayout = { result ->
+            if (result.didOverflowWidth && fittedFontSp > 9.5f) {
+              fittedFontSp = (fittedFontSp - 0.5f).coerceAtLeast(9.5f)
+            }
+          },
+          modifier = Modifier.testTag(amountTestTag)
+        )
+      }
     }
   }
 }

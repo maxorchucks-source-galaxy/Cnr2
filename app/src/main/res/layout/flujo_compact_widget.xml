@@ -1,55 +1,92 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root_container"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:background="@drawable/widget_bg_dark"
-    android:gravity="center_vertical"
-    android:orientation="horizontal"
-    android:padding="10dp">
+    android:background="@drawable/widget_bg_dark">
+
+    <ImageView
+        android:id="@+id/widget_bg_image"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:layout_alignStart="@+id/widget_content_container"
+        android:layout_alignTop="@+id/widget_content_container"
+        android:layout_alignEnd="@+id/widget_content_container"
+        android:layout_alignBottom="@+id/widget_content_container"
+        android:importantForAccessibility="no"
+        android:scaleType="fitXY"
+        android:visibility="gone" />
 
     <LinearLayout
-        android:id="@+id/widget_compact_open"
-        android:layout_width="0dp"
+        android:id="@+id/widget_content_container"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_weight="1"
-        android:orientation="vertical"
-        android:paddingEnd="8dp">
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="10dp">
 
-        <TextView
-            android:id="@+id/widget_compact_title"
-            android:layout_width="match_parent"
+        <LinearLayout
+            android:id="@+id/widget_compact_open"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="Disponible"
-            android:textColor="#CBD5E1"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:paddingEnd="8dp">
 
-        <TextView
-            android:id="@+id/widget_compact_balance"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="$0"
-            android:textColor="#34D399"
-            android:textSize="15sp"
-            android:textStyle="bold" />
+            <TextView
+                android:id="@+id/widget_compact_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Disponible"
+                android:textColor="#CBD5E1"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/widget_compact_balance"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="$0"
+                android:textColor="#34D399"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <RelativeLayout
+            android:id="@+id/btn_compact_expense"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:background="@drawable/widget_btn_expense"
+            android:minWidth="80dp">
+
+            <ImageView
+                android:id="@+id/btn_compact_expense_bg"
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_alignStart="@+id/btn_compact_expense_label"
+                android:layout_alignTop="@+id/btn_compact_expense_label"
+                android:layout_alignEnd="@+id/btn_compact_expense_label"
+                android:layout_alignBottom="@+id/btn_compact_expense_label"
+                android:importantForAccessibility="no"
+                android:scaleType="fitXY"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/btn_compact_expense_label"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:gravity="center"
+                android:minWidth="80dp"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="＋ Gasto"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </RelativeLayout>
     </LinearLayout>
-
-    <TextView
-        android:id="@+id/btn_compact_expense"
-        android:layout_width="wrap_content"
-        android:layout_height="48dp"
-        android:background="@drawable/widget_btn_expense"
-        android:gravity="center"
-        android:minWidth="80dp"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
-        android:text="＋ Gasto"
-        android:textColor="#FFFFFF"
-        android:textSize="12sp"
-        android:textStyle="bold" />
-</LinearLayout>
+</RelativeLayout>

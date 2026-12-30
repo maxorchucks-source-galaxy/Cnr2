@@ -39,6 +39,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.Description
@@ -78,6 +79,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -91,6 +93,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,9 +106,16 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import com.example.data.local.MovementEntity
+import com.example.domain.CategoryDrilldownResult
+import com.example.domain.Cents
 import com.example.domain.ChartScaleFormatter
 import com.example.domain.FinancialEngine
+import com.example.domain.HomePrivacyAndSummaryFormatter
+import com.example.domain.InteractiveChartHelper
 import com.example.domain.MetricsFlowKind
+import com.example.domain.Money
+import com.example.domain.formatMxn
+import com.example.domain.toCents
 import com.example.domain.toPesos
 import com.example.ui.components.FlujoAccountDropdownSelector
 import com.example.ui.components.FlujoAmoledCard
@@ -132,16 +143,23 @@ private data class ChartBucket(
   val income: Double,
   val expense: Double,
   val transfer: Double,
-  val categoryAmounts: Map<String, Double>
+  val categoryAmounts: Map<String, Double>,
+  val incomeCents: Cents = income.toCents(),
+  val expenseCents: Cents = expense.toCents(),
+  val transferCents: Cents = transfer.toCents(),
+  val movementCount: Int = 0
 ) {
   val net: Double get() = income - expense
+  val netCents: Cents get() = incomeCents - expenseCents
 }
 
 private data class CategoryRankItem(
   val name: String,
   val amount: Double,
   val count: Int,
-  val dominantFlow: String // EXPENSE, INCOME, TRANSFER
+  val dominantFlow: String, // EXPENSE, INCOME, TRANSFER
+  val normalizedKey: String = FinancialEngine.normalizeCategoryKey(name),
+  val amountCents: Cents = amount.toCents()
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -153,7 +171,8 @@ fun ChartsScreen(
   onExportCsvReport: (List<MovementEntity>) -> Unit,
   onShareCsvReport: (List<MovementEntity>) -> Unit = {},
   onExportHtmlWithHorizon: ((periodLabel: String, startDate: String, endDate: String, accountId: String, customHorizonMonths: Int?) -> Unit)? = null,
-  onShareHtmlWithHorizon: ((periodLabel: String, startDate: String, endDate: String, accountId: String, customHorizonMonths: Int?) -> Unit)? = null
+  onShareHtmlWithHorizon: ((periodLabel: String, startDate: String, endDate: String, accountId: String, customHorizonMonths: Int?) -> Unit)? = null,
+  onEditMovement: (MovementEntity) -> Unit = {}
 ) {
   val todayIso = remember { FinancialEngine.todayISO() }
   val default30DaysAgo = remember {
@@ -302,17 +321,23 @@ fun ChartsScreen(
     )
   }
 
+  // Drilldown modal target when user taps a ranking category card (§3 v6.2.31)
+  var drilldownTarget by remember(selectedPeriod, selectedAccountId, selectedCategoryFlow, effectiveStart, effectiveEnd) {
+    mutableStateOf<CategoryRankItem?>(null)
+  }
+
   // Build ranked categories for the selected flow: EXPENSE, INCOME, TRANSFER, ALL
   val rankedCategories: List<CategoryRankItem> = remember(flowFilteredMovements, state.accountCategories, selectedAccountId, selectedCategoryFlow, accountsById) {
     val grouped = flowFilteredMovements.groupBy { m ->
       FinancialEngine.normalizeCategoryKey(normalizeCategoryName(m.category))
     }
-    val list = grouped.map { (_, movList) ->
+    val list = grouped.map { (normKey, movList) ->
       val displayCatName = movList
         .groupingBy { normalizeCategoryName(it.category) }
         .eachCount()
         .maxByOrNull { it.value }?.key ?: "Sin categoría"
-      val sum = movList.sumOf { FinancialEngine.categorizeForMetrics(it, accountsById).amountCents.toPesos() as Double }
+      val totalCents = movList.sumOf { FinancialEngine.categorizeForMetrics(it, accountsById).amountCents }
+      val sum = totalCents.toPesos()
       val expSum = movList.sumOf {
         val cat = FinancialEngine.categorizeForMetrics(it, accountsById)
         if (cat.countsAsExpense) cat.amountCents.toPesos() else 0.0
@@ -334,9 +359,11 @@ fun ChartsScreen(
         name = displayCatName,
         amount = sum,
         count = movList.size,
-        dominantFlow = dom
+        dominantFlow = dom,
+        normalizedKey = normKey,
+        amountCents = totalCents
       )
-    }.sortedByDescending { it.amount }
+    }.sortedByDescending { it.amountCents }
     list
   }
 
@@ -889,7 +916,12 @@ fun ChartsScreen(
               }
             }
 
-            NativeBarChartCanvas(buckets = buckets, isExpandedLandscape = false)
+            NativeBarChartCanvas(
+              buckets = buckets,
+              isExpandedLandscape = false,
+              hideAmounts = state.hideAmountsOnHome,
+              selectionResetKey = "$selectedPeriod|$selectedAccountId|$effectiveStart|$effectiveEnd"
+            )
           }
         }
       }
@@ -1136,7 +1168,9 @@ fun ChartsScreen(
                   categories = rankedCategories,
                   total = activeCategoryTotal,
                   palette = palette,
-                  isExpandedLandscape = false
+                  isExpandedLandscape = false,
+                  hideAmounts = state.hideAmountsOnHome,
+                  selectionResetKey = "$selectedPeriod|$selectedAccountId|$selectedCategoryFlow|$effectiveStart|$effectiveEnd"
                 )
               }
 
@@ -1144,13 +1178,20 @@ fun ChartsScreen(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
               }
 
-              // Category Bars with Circular Colored Icon, Count (N), Amount +/- and Framed % Bar (Screenshot 5)
+              // Category Bars with Circular Colored Icon, Count (N), Amount +/- and Framed % Bar (tocar abre movimientos)
               if (categoryChartSubMode == "BOTH" || categoryChartSubMode == "BARS") {
-                Text(
-                  text = "Ranking de Categorías de Mayor a Menor (${rankedCategories.sumOf { it.count }} movs)",
-                  fontWeight = FontWeight.Bold,
-                  fontSize = 13.sp
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                  Text(
+                    text = "Ranking de Categorías de Mayor a Menor (${rankedCategories.sumOf { it.count }} movs)",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                  )
+                  Text(
+                    text = "Toca una categoría para ver los movimientos exactos que forman su total.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                  )
+                }
 
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                   rankedCategories.forEachIndexed { idx, item ->
@@ -1170,11 +1211,25 @@ fun ChartsScreen(
                       "TRANSFER" -> CyanAccent
                       else -> RoseAccent
                     }
+                    val formattedCardAmount = if (state.hideAmountsOnHome) {
+                      HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT
+                    } else {
+                      item.amountCents.formatMxn()
+                    }
 
                     Surface(
                       shape = RoundedCornerShape(14.dp),
                       color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
-                      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { drilldownTarget = item }
+                        .semantics {
+                          contentDescription = "${item.name}, ${item.count} movimientos, $formattedCardAmount. Toca para ver detalle"
+                        }
+                        .testTag("ranking_category_card_${item.normalizedKey}")
                     ) {
                       Row(
                         modifier = Modifier
@@ -1222,9 +1277,10 @@ fun ChartsScreen(
                               horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                               Text(
-                                text = "%,.2f".format(Locale.US, item.amount),
+                                text = formattedCardAmount,
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 14.sp,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                                 color = MaterialTheme.colorScheme.onSurface
                               )
                               Text(
@@ -1232,6 +1288,12 @@ fun ChartsScreen(
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 14.sp,
                                 color = signColor
+                              )
+                              Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
                               )
                             }
                           }
@@ -1285,10 +1347,16 @@ fun ChartsScreen(
                       color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Column(horizontalAlignment = Alignment.End) {
+                      val totalCents = rankedCategories.sumOf { it.amountCents }
                       Text(
-                        text = "${"%,.2f".format(Locale.US, rankedCategories.sumOf { it.amount })} =",
+                        text = if (state.hideAmountsOnHome) {
+                          HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT
+                        } else {
+                          "${totalCents.formatMxn()} ="
+                        },
                         fontSize = 16.sp,
                         fontWeight = FontWeight.ExtraBold,
+                        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                         color = primaryAccent
                       )
                       Text(
@@ -1935,8 +2003,228 @@ fun ChartsScreen(
       activeCategoryTotal = activeCategoryTotal,
       orderedSelectedCats = orderedSelectedCats,
       customCatIconMap = customCatIconMap,
-      palette = palette
+      palette = palette,
+      hideAmounts = state.hideAmountsOnHome,
+      selectionResetKey = "$selectedPeriod|$selectedAccountId|$selectedCategoryFlow|$effectiveStart|$effectiveEnd",
+      onSelectCategory = { item -> drilldownTarget = item }
     )
+  }
+
+  // Minimalist Drilldown Dialog for Ranking Category (§3 v6.2.31)
+  drilldownTarget?.let { target ->
+    val drilldownResult = remember(
+      state.movements,
+      accountsById,
+      effectiveStart,
+      effectiveEnd,
+      selectedAccountId,
+      selectedCategoryFlow,
+      target.normalizedKey,
+      target.name,
+      periodLabel,
+      target.dominantFlow
+    ) {
+      InteractiveChartHelper.resolveCategoryDrilldownMovements(
+        allMovements = state.movements,
+        accountsById = accountsById,
+        startDate = effectiveStart,
+        endDate = effectiveEnd,
+        selectedAccountId = selectedAccountId,
+        selectedCategoryFlow = selectedCategoryFlow,
+        normalizedCategoryKey = target.normalizedKey,
+        categoryDisplayName = target.name,
+        periodLabel = periodLabel,
+        dominantFlow = target.dominantFlow
+      )
+    }
+    CategoryMovementsDrilldownDialog(
+      result = drilldownResult,
+      accountsById = accountsById,
+      hideAmounts = state.hideAmountsOnHome,
+      onDismiss = { drilldownTarget = null },
+      onRowClick = { mov -> onEditMovement(mov) }
+    )
+  }
+}
+
+@Composable
+private fun CategoryMovementsDrilldownDialog(
+  result: CategoryDrilldownResult,
+  accountsById: Map<String, AccountEntity>,
+  hideAmounts: Boolean,
+  onDismiss: () -> Unit,
+  onRowClick: (MovementEntity) -> Unit
+) {
+  val totalFormatted = if (hideAmounts) {
+    HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT
+  } else {
+    result.totalCents.formatMxn()
+  }
+  val flowAccent = when (result.dominantFlow) {
+    "INCOME" -> EmeraldAccent
+    "TRANSFER" -> CyanAccent
+    else -> RoseAccent
+  }
+  val countLabel = if (result.movementCount == 1) "1 movimiento" else "${result.movementCount} movimientos"
+
+  FlujoSafeModalDialog(
+    title = result.categoryName,
+    subtitle = "${result.periodLabel} • $countLabel",
+    onDismiss = onDismiss,
+    footer = {
+      Button(
+        onClick = onDismiss,
+        modifier = Modifier
+          .heightIn(min = 48.dp)
+          .testTag("drilldown_close_btn")
+      ) {
+        Text("Cerrar", fontWeight = FontWeight.Bold)
+      }
+    }
+  ) {
+    // Summary total card matching the ranking card total to the exact cent
+    Surface(
+      shape = RoundedCornerShape(14.dp),
+      color = flowAccent.copy(alpha = 0.12f),
+      border = BorderStroke(1.dp, flowAccent.copy(alpha = 0.45f)),
+      modifier = Modifier
+        .fillMaxWidth()
+        .testTag("drilldown_summary_header")
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+          Text(
+            text = "Total de la categoría",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+          )
+          Text(
+            text = result.accountFilterLabel,
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+        Text(
+          text = totalFormatted,
+          fontSize = 17.sp,
+          fontWeight = FontWeight.ExtraBold,
+          color = flowAccent,
+          style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+          modifier = Modifier.testTag("drilldown_total_amount")
+        )
+      }
+    }
+
+    if (result.movements.isEmpty()) {
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("drilldown_empty_state")
+      ) {
+        Text(
+          text = "No hay movimientos en esta categoría para los filtros seleccionados.",
+          fontSize = 12.sp,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
+          modifier = Modifier.padding(16.dp)
+        )
+      }
+    } else {
+      // Plain Column (NO LazyColumn): FlujoSafeModalDialog already wraps content in verticalScroll.
+      Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        result.movements.forEach { mov ->
+          val catMetric = FinancialEngine.categorizeForMetrics(mov, accountsById)
+          val fromAcc = accountsById[mov.accountId]?.name ?: "Cuenta"
+          val toAcc = mov.toAccountId?.let { accountsById[it]?.name }
+          val accountLine = if (!toAcc.isNullOrBlank()) "$fromAcc → $toAcc" else fromAcc
+          val signPrefix = when {
+            catMetric.countsAsIncome -> "+"
+            catMetric.countsAsTransfer || catMetric.countsAsSaving -> "⇄ "
+            else -> "-"
+          }
+          val rowColor = when {
+            catMetric.countsAsIncome -> EmeraldAccent
+            catMetric.countsAsTransfer || catMetric.countsAsSaving -> CyanAccent
+            else -> RoseAccent
+          }
+          val rowAmountText = if (hideAmounts) {
+            HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT
+          } else {
+            "$signPrefix${catMetric.amountCents.formatMxn()}"
+          }
+          val titleText = mov.title.ifBlank { normalizeCategoryName(mov.category) }
+
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(min = 52.dp)
+              .clip(RoundedCornerShape(12.dp))
+              .clickable { onRowClick(mov) }
+              .semantics {
+                contentDescription = "$titleText, $accountLine, ${mov.date}, $rowAmountText. Toca para editar"
+              }
+              .testTag("drilldown_movement_row_${mov.id}")
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              Column(
+                modifier = Modifier
+                  .weight(1f)
+                  .padding(end = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+              ) {
+                Text(
+                  text = titleText,
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                  text = "$accountLine • ${mov.date}",
+                  fontSize = 11.sp,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
+              Text(
+                text = rowAmountText,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = rowColor,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false
+              )
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -1955,7 +2243,10 @@ private fun FullscreenLandscapeChartOverlay(
   activeCategoryTotal: Double,
   orderedSelectedCats: List<String>,
   customCatIconMap: Map<String, String>,
-  palette: List<Color>
+  palette: List<Color>,
+  hideAmounts: Boolean = false,
+  selectionResetKey: String = "",
+  onSelectCategory: (CategoryRankItem) -> Unit = {}
 ) {
   BackHandler(enabled = true) {
     onExit()
@@ -2128,7 +2419,9 @@ private fun FullscreenLandscapeChartOverlay(
                 "DATE_BARS" -> {
                   NativeBarChartCanvas(
                     buckets = buckets,
-                    isExpandedLandscape = true
+                    isExpandedLandscape = true,
+                    hideAmounts = hideAmounts,
+                    selectionResetKey = selectionResetKey
                   )
                 }
                 "CATEGORY_DONUT" -> {
@@ -2145,7 +2438,9 @@ private fun FullscreenLandscapeChartOverlay(
                       categories = rankedCategories,
                       total = activeCategoryTotal,
                       palette = palette,
-                      isExpandedLandscape = true
+                      isExpandedLandscape = true,
+                      hideAmounts = hideAmounts,
+                      selectionResetKey = selectionResetKey
                     )
                   }
                 }
@@ -2163,7 +2458,9 @@ private fun FullscreenLandscapeChartOverlay(
                       categories = rankedCategories,
                       total = activeCategoryTotal,
                       customCatIconMap = customCatIconMap,
-                      palette = palette
+                      palette = palette,
+                      hideAmounts = hideAmounts,
+                      onSelectCategory = onSelectCategory
                     )
                   }
                 }
@@ -2189,7 +2486,9 @@ private fun NativeCategoryBarsLandscape(
   categories: List<CategoryRankItem>,
   total: Double,
   customCatIconMap: Map<String, String>,
-  palette: List<Color>
+  palette: List<Color>,
+  hideAmounts: Boolean = false,
+  onSelectCategory: (CategoryRankItem) -> Unit = {}
 ) {
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val columns = if (maxWidth >= 520.dp) 2 else 1
@@ -2220,9 +2519,21 @@ private fun NativeCategoryBarsLandscape(
               "TRANSFER" -> CyanAccent
               else -> RoseAccent
             }
+            val formattedAmt = if (hideAmounts) {
+              HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT
+            } else {
+              item.amountCents.formatMxn()
+            }
 
             Surface(
-              modifier = Modifier.weight(1f),
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { onSelectCategory(item) }
+                .semantics {
+                  contentDescription = "${item.name}, ${item.count} movimientos, $formattedAmt. Toca para ver detalle"
+                },
               shape = RoundedCornerShape(12.dp),
               color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
               border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
@@ -2268,9 +2579,10 @@ private fun NativeCategoryBarsLandscape(
                       modifier = Modifier.weight(1f)
                     )
                     Text(
-                      text = "${"%,.2f".format(Locale.US, item.amount)} $signChar",
+                      text = "$formattedAmt $signChar",
                       fontWeight = FontWeight.ExtraBold,
                       fontSize = 13.sp,
+                      style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                       color = signColor
                     )
                   }
@@ -2372,7 +2684,9 @@ private fun KpiMiniBox(
 @Composable
 private fun NativeBarChartCanvas(
   buckets: List<ChartBucket>,
-  isExpandedLandscape: Boolean = false
+  isExpandedLandscape: Boolean = false,
+  hideAmounts: Boolean = false,
+  selectionResetKey: String = ""
 ) {
   if (buckets.isEmpty()) {
     Text("Sin datos para graficar.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -2386,7 +2700,9 @@ private fun NativeBarChartCanvas(
   }
   val yLabels = remember(yScale) { yScale.formattedLabelsDescending() }
   val gridColor = MaterialTheme.colorScheme.outlineVariant
+  val highlightBandColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
   var canvasPixelSize by remember { mutableStateOf(IntSize.Zero) }
+  var selectedIdx by remember(selectionResetKey, buckets) { mutableStateOf<Int?>(null) }
 
   BoxWithConstraints(
     modifier = if (isExpandedLandscape) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
@@ -2398,7 +2714,12 @@ private fun NativeBarChartCanvas(
     }
 
     Column(
-      modifier = if (isExpandedLandscape) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+      modifier = (if (isExpandedLandscape) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
+        .pointerInput(selectedIdx) {
+          if (selectedIdx != null) {
+            detectTapGestures(onTap = { selectedIdx = null })
+          }
+        },
       verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
       Row(
@@ -2445,6 +2766,17 @@ private fun NativeBarChartCanvas(
               .fillMaxWidth()
               .weight(1f)
               .onSizeChanged { canvasPixelSize = it }
+              .testTag("date_bar_chart_canvas")
+              .pointerInput(buckets) {
+                detectTapGestures { offset ->
+                  val hit = InteractiveChartHelper.hitTestBarColumn(
+                    tapX = offset.x,
+                    canvasWidth = size.width.toFloat(),
+                    barCount = buckets.size
+                  )
+                  selectedIdx = if (hit == null || selectedIdx == hit) null else hit
+                }
+              }
           ) {
             val w = size.width
             val h = size.height
@@ -2454,6 +2786,21 @@ private fun NativeBarChartCanvas(
             val baselineY = h - bottomInset
             val intervals = yScale.intervalCount
             val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+
+            val scaleMax = yScale.maxAxisValue.coerceAtLeast(1.0)
+            val count = buckets.size.coerceAtLeast(1)
+            val slotWidth = w / count
+
+            selectedIdx?.let { sel ->
+              if (sel in buckets.indices) {
+                drawRoundRect(
+                  color = highlightBandColor,
+                  topLeft = Offset(sel * slotWidth + 2.dp.toPx(), topInset),
+                  size = Size((slotWidth - 4.dp.toPx()).coerceAtLeast(4f), drawableHeight),
+                  cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                )
+              }
+            }
 
             for (step in 0..intervals) {
               val ratio = step.toFloat() / intervals.toFloat()
@@ -2467,13 +2814,11 @@ private fun NativeBarChartCanvas(
               )
             }
 
-            val scaleMax = yScale.maxAxisValue.coerceAtLeast(1.0)
-            val count = buckets.size.coerceAtLeast(1)
-            val slotWidth = w / count
             val barWidth = (slotWidth * 0.25f).coerceIn(3.dp.toPx(), if (isExpandedLandscape) 26.dp.toPx() else 16.dp.toPx())
             val barGap = (slotWidth * 0.04f).coerceIn(1.5.dp.toPx(), 4.dp.toPx())
 
             buckets.forEachIndexed { index, b ->
+              val barAlpha = if (selectedIdx == null || selectedIdx == index) 1f else 0.28f
               val hasTransfer = b.transfer > 0.0
               val barsInGroup = if (hasTransfer) 3 else 2
               val totalGroupW = barsInGroup * barWidth + (barsInGroup - 1) * barGap
@@ -2491,7 +2836,7 @@ private fun NativeBarChartCanvas(
 
               if (incH > 0f) {
                 drawRoundRect(
-                  color = BluePrimaryDark,
+                  color = BluePrimaryDark.copy(alpha = barAlpha),
                   topLeft = Offset(xBase, baselineY - incH),
                   size = Size(barWidth, incH),
                   cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
@@ -2499,7 +2844,7 @@ private fun NativeBarChartCanvas(
               }
               if (expH > 0f) {
                 drawRoundRect(
-                  color = RoseAccent,
+                  color = RoseAccent.copy(alpha = barAlpha),
                   topLeft = Offset(xBase + barWidth + barGap, baselineY - expH),
                   size = Size(barWidth, expH),
                   cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
@@ -2507,7 +2852,7 @@ private fun NativeBarChartCanvas(
               }
               if (trfH > 0f) {
                 drawRoundRect(
-                  color = CyanAccent,
+                  color = CyanAccent.copy(alpha = barAlpha),
                   topLeft = Offset(xBase + (barWidth + barGap) * 2f, baselineY - trfH),
                   size = Size(barWidth, trfH),
                   cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
@@ -2522,8 +2867,6 @@ private fun NativeBarChartCanvas(
       Row(
         modifier = Modifier.fillMaxWidth()
       ) {
-        // Reserve invisible matching width or rely on weight/spacing? Better: put X-Axis row under canvas, OR measure Y column!
-        // Since Y-axis labels are short compact values ("$15 mil"), render invisible spacer matching longest label + 8.dp
         val longestYLabel = remember(yLabels) { yLabels.maxByOrNull { it.length } ?: "$0" }
         Box(modifier = Modifier.padding(end = 8.dp)) {
           Text(
@@ -2539,20 +2882,82 @@ private fun NativeBarChartCanvas(
           modifier = Modifier.weight(1f),
           horizontalArrangement = Arrangement.SpaceBetween
         ) {
-          val visibleBuckets = if (buckets.size > maxTicks) {
+          val visibleIndices = if (buckets.size > maxTicks) {
             val step = max(1, buckets.size / (maxTicks - 1))
-            buckets.filterIndexed { idx, _ -> idx % step == 0 || idx == buckets.lastIndex }
+            buckets.indices.filter { idx -> idx % step == 0 || idx == buckets.lastIndex }
           } else {
-            buckets
+            buckets.indices.toList()
           }
-          visibleBuckets.forEach { b ->
+          visibleIndices.forEach { idx ->
+            val b = buckets[idx]
+            val isSel = selectedIdx == idx
             Text(
               text = b.label,
               fontSize = 11.sp,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.Normal,
+              color = if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,
-              softWrap = false
+              softWrap = false,
+              modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { selectedIdx = if (selectedIdx == idx) null else idx }
+                .padding(horizontal = 4.dp, vertical = 4.dp)
             )
+          }
+        }
+      }
+
+      selectedIdx?.let { sel ->
+        val b = buckets.getOrNull(sel)
+        if (b != null) {
+          val incTxt = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(b.incomeCents, hideAmounts)
+          val expTxt = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(b.expenseCents, hideAmounts)
+          val netTxt = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(b.netCents, hideAmounts)
+          val countTxt = if (b.movementCount == 1) "1 mov" else "${b.movementCount} movs"
+          Surface(
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("date_bar_selection_panel"),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+          ) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 8.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(b.fullTitle, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                  Text(countTxt, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                IconButton(
+                  onClick = { selectedIdx = null },
+                  modifier = Modifier.size(48.dp)
+                ) {
+                  Icon(Icons.Default.Close, contentDescription = "Cerrar selección del periodo")
+                }
+              }
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                DashboardBarStatChip("Ingreso", incTxt, BluePrimaryDark, Modifier.weight(1f))
+                DashboardBarStatChip("Gasto", expTxt, RoseAccent, Modifier.weight(1f))
+                DashboardBarStatChip(
+                  "Neto",
+                  netTxt,
+                  if (b.netCents >= 0L) EmeraldAccent else RoseAccent,
+                  Modifier.weight(1f)
+                )
+              }
+            }
           }
         }
       }
@@ -2578,10 +2983,76 @@ private fun NativeDonutChartWithTable(
   categories: List<CategoryRankItem>,
   total: Double,
   palette: List<Color>,
-  isExpandedLandscape: Boolean = false
+  isExpandedLandscape: Boolean = false,
+  hideAmounts: Boolean = false,
+  selectionResetKey: String = ""
 ) {
+  val totalCents = remember(categories) { categories.sumOf { it.amountCents } }
+  val hitSlices = remember(categories) {
+    categories.map { com.example.domain.DashboardDonutSlice(it.name, it.amountCents, it.count) }
+  }
+  var selectedIdx by remember(selectionResetKey, categories) { mutableStateOf<Int?>(null) }
+  val selectedItem = selectedIdx?.let { categories.getOrNull(it) }
+  val totalText = if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else totalCents.formatMxn()
+
+  val selectionDetailCard: @Composable () -> Unit = {
+    selectedItem?.let { item ->
+      val idx = selectedIdx ?: 0
+      val accent = palette[idx % palette.size]
+      val pct = if (totalCents > 0L) (item.amountCents.toDouble() / totalCents.toDouble()) * 100.0 else 0.0
+      val amtTxt = if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else item.amountCents.formatMxn()
+      val countTxt = if (item.count == 1) "1 movimiento" else "${item.count} movimientos"
+      Surface(
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("donut_selection_panel"),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.65f))
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(item.name, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+              text = amtTxt,
+              fontSize = 15.sp,
+              fontWeight = FontWeight.ExtraBold,
+              color = accent,
+              style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum")
+            )
+            Text(
+              text = "${"%.2f".format(Locale.US, pct)}% • $countTxt",
+              fontSize = 11.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+          }
+          IconButton(
+            onClick = { selectedIdx = null },
+            modifier = Modifier.size(48.dp)
+          ) {
+            Icon(Icons.Default.Close, contentDescription = "Cerrar selección de dona")
+          }
+        }
+      }
+    }
+  }
+
   if (isExpandedLandscape) {
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+      modifier = Modifier
+        .fillMaxSize()
+        .pointerInput(selectedIdx) {
+          if (selectedIdx != null) {
+            detectTapGestures(onTap = { selectedIdx = null })
+          }
+        }
+    ) {
       val wideSplit = maxWidth >= 520.dp
       val donutOuterSize = if (wideSplit) {
         min(maxHeight * 0.78f, maxWidth * 0.36f).coerceIn(130.dp, 260.dp)
@@ -2595,27 +3066,59 @@ private fun NativeDonutChartWithTable(
           modifier = Modifier.size(donutOuterSize),
           contentAlignment = Alignment.Center
         ) {
-          Canvas(modifier = Modifier.size(donutCanvasSize)) {
+          Canvas(
+            modifier = Modifier
+              .size(donutCanvasSize)
+              .pointerInput(hitSlices) {
+                detectTapGestures { offset ->
+                  val strokePx = (size.width.coerceAtMost(size.height) * 0.22f).coerceIn(18.dp.toPx(), 34.dp.toPx())
+                  val hit = InteractiveChartHelper.hitTestDonutSlice(
+                    tapX = offset.x,
+                    tapY = offset.y,
+                    canvasWidth = size.width.toFloat(),
+                    canvasHeight = size.height.toFloat(),
+                    strokeWidthPx = strokePx,
+                    slices = hitSlices
+                  )
+                  selectedIdx = if (hit == null || selectedIdx == hit) null else hit
+                }
+              }
+          ) {
             val strokePx = (size.minDimension * 0.22f).coerceIn(18.dp.toPx(), 34.dp.toPx())
             var startAngle = -90f
             categories.forEachIndexed { idx, item ->
-              val sweep = if (total > 0.0) ((item.amount / total) * 360.0).toFloat() else 0f
+              val sweep = if (totalCents > 0L) ((item.amountCents.toDouble() / totalCents.toDouble()) * 360.0).toFloat() else 0f
+              val isSel = selectedIdx == idx
+              val alphaVal = if (selectedIdx == null || isSel) 1f else 0.25f
               drawArc(
-                color = palette[idx % palette.size],
+                color = palette[idx % palette.size].copy(alpha = alphaVal),
                 startAngle = startAngle,
                 sweepAngle = sweep,
                 useCenter = false,
-                style = Stroke(width = strokePx, cap = StrokeCap.Butt)
+                style = Stroke(width = if (isSel) strokePx + 4.dp.toPx() else strokePx, cap = StrokeCap.Butt)
               )
               startAngle += sweep
             }
           }
           Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("TOTAL", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
             Text(
-              text = FinancialEngine.money0(total),
-              fontSize = 15.sp,
-              fontWeight = FontWeight.ExtraBold
+              text = selectedItem?.name?.take(12) ?: "TOTAL",
+              fontSize = 11.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+            Text(
+              text = if (selectedItem != null) {
+                if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else selectedItem.amountCents.formatMxn()
+              } else {
+                totalText
+              },
+              fontSize = 13.sp,
+              fontWeight = FontWeight.ExtraBold,
+              style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+              maxLines = 1
             )
           }
         }
@@ -2624,13 +3127,22 @@ private fun NativeDonutChartWithTable(
       val tableBlock: @Composable (Modifier) -> Unit = { mod ->
         Column(
           modifier = mod.verticalScroll(rememberScrollState()),
-          verticalArrangement = Arrangement.spacedBy(8.dp)
+          verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+          selectionDetailCard()
           categories.forEachIndexed { idx, item ->
-            val pct = if (total > 0.0) (item.amount / total) * 100.0 else 0.0
+            val pct = if (totalCents > 0L) (item.amountCents.toDouble() / totalCents.toDouble()) * 100.0 else 0.0
             val color = palette[idx % palette.size]
+            val isSel = selectedIdx == idx
+            val rowAmt = if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else item.amountCents.formatMxn()
             Row(
-              modifier = Modifier.fillMaxWidth(),
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (isSel) color.copy(alpha = 0.14f) else Color.Transparent)
+                .clickable { selectedIdx = if (selectedIdx == idx) null else idx }
+                .padding(horizontal = 6.dp, vertical = 6.dp)
+                .alpha(if (selectedIdx == null || isSel) 1f else 0.42f),
               horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically
             ) {
@@ -2655,9 +3167,10 @@ private fun NativeDonutChartWithTable(
               }
 
               Text(
-                text = "%,.2f".format(Locale.US, item.amount),
+                text = rowAmt,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                 textAlign = TextAlign.End,
                 modifier = Modifier.weight(0.9f)
               )
@@ -2699,7 +3212,13 @@ private fun NativeDonutChartWithTable(
   }
 
   Column(
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier
+      .fillMaxWidth()
+      .pointerInput(selectedIdx) {
+        if (selectedIdx != null) {
+          detectTapGestures(onTap = { selectedIdx = null })
+        }
+      },
     horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.spacedBy(12.dp)
   ) {
@@ -2707,40 +3226,81 @@ private fun NativeDonutChartWithTable(
       modifier = Modifier.size(175.dp),
       contentAlignment = Alignment.Center
     ) {
-      Canvas(modifier = Modifier.size(155.dp)) {
+      Canvas(
+        modifier = Modifier
+          .size(155.dp)
+          .pointerInput(hitSlices) {
+            detectTapGestures { offset ->
+              val hit = InteractiveChartHelper.hitTestDonutSlice(
+                tapX = offset.x,
+                tapY = offset.y,
+                canvasWidth = size.width.toFloat(),
+                canvasHeight = size.height.toFloat(),
+                strokeWidthPx = 36f,
+                slices = hitSlices
+              )
+              selectedIdx = if (hit == null || selectedIdx == hit) null else hit
+            }
+          }
+      ) {
         var startAngle = -90f
         categories.forEachIndexed { idx, item ->
-          val sweep = if (total > 0.0) ((item.amount / total) * 360.0).toFloat() else 0f
+          val sweep = if (totalCents > 0L) ((item.amountCents.toDouble() / totalCents.toDouble()) * 360.0).toFloat() else 0f
+          val isSel = selectedIdx == idx
+          val alphaVal = if (selectedIdx == null || isSel) 1f else 0.25f
           drawArc(
-            color = palette[idx % palette.size],
+            color = palette[idx % palette.size].copy(alpha = alphaVal),
             startAngle = startAngle,
             sweepAngle = sweep,
             useCenter = false,
-            style = Stroke(width = 36f, cap = StrokeCap.Butt)
+            style = Stroke(width = if (isSel) 44f else 36f, cap = StrokeCap.Butt)
           )
           startAngle += sweep
         }
       }
       Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("TOTAL", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
         Text(
-          text = FinancialEngine.money0(total),
-          fontSize = 14.sp,
-          fontWeight = FontWeight.ExtraBold
+          text = selectedItem?.name?.take(10) ?: "TOTAL",
+          fontSize = 11.sp,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          fontWeight = FontWeight.Bold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+        Text(
+          text = if (selectedItem != null) {
+            if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else selectedItem.amountCents.formatMxn()
+          } else {
+            totalText
+          },
+          fontSize = 12.sp,
+          fontWeight = FontWeight.ExtraBold,
+          style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+          maxLines = 1
         )
       }
     }
 
+    selectionDetailCard()
+
     // Aligned Table: [Color Square] Category Name | Amount | % Share
     Column(
       modifier = Modifier.fillMaxWidth(),
-      verticalArrangement = Arrangement.spacedBy(5.dp)
+      verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
       categories.forEachIndexed { idx, item ->
-        val pct = if (total > 0.0) (item.amount / total) * 100.0 else 0.0
+        val pct = if (totalCents > 0L) (item.amountCents.toDouble() / totalCents.toDouble()) * 100.0 else 0.0
         val color = palette[idx % palette.size]
+        val isSel = selectedIdx == idx
+        val rowAmt = if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else item.amountCents.formatMxn()
         Row(
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isSel) color.copy(alpha = 0.14f) else Color.Transparent)
+            .clickable { selectedIdx = if (selectedIdx == idx) null else idx }
+            .padding(horizontal = 4.dp, vertical = 5.dp)
+            .alpha(if (selectedIdx == null || isSel) 1f else 0.42f),
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
@@ -2758,18 +3318,19 @@ private fun NativeDonutChartWithTable(
             Text(
               text = item.name,
               fontSize = 12.sp,
-              fontWeight = FontWeight.SemiBold,
+              fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.SemiBold,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis
             )
           }
 
           Text(
-            text = "%,.2f".format(Locale.US, item.amount),
+            text = rowAmt,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
             textAlign = TextAlign.End,
-            modifier = Modifier.weight(0.9f)
+            modifier = Modifier.weight(0.95f)
           )
 
           Text(
@@ -3147,7 +3708,8 @@ private fun buildIntelligentBuckets(
   diffDays: Int,
   accountsById: Map<String, AccountEntity> = emptyMap()
 ): List<ChartBucket> {
-  val totalsMap = linkedMapOf<String, Triple<Double, Double, Double>>() // key -> (inc, exp, trf)
+  val totalsCentsMap = linkedMapOf<String, Triple<Cents, Cents, Cents>>() // key -> (incCents, expCents, trfCents)
+  val countsMap = linkedMapOf<String, Int>()
   val catMapPerBucket = linkedMapOf<String, MutableMap<String, Double>>()
   val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
@@ -3181,8 +3743,9 @@ private fun buildIntelligentBuckets(
       while (!cursor.after(endCal) && safety < 120) {
         val iso = sdf.format(cursor.time)
         val k = bucketKey(iso)
-        if (!totalsMap.containsKey(k)) {
-          totalsMap[k] = Triple(0.0, 0.0, 0.0)
+        if (!totalsCentsMap.containsKey(k)) {
+          totalsCentsMap[k] = Triple(0L, 0L, 0L)
+          countsMap[k] = 0
           catMapPerBucket[k] = mutableMapOf()
         }
         when {
@@ -3221,15 +3784,18 @@ private fun buildIntelligentBuckets(
 
   validAllMovements.sortedBy { it.date }.forEach { m ->
     val k = bucketKey(m.date)
-    val prev = totalsMap[k] ?: Triple(0.0, 0.0, 0.0)
+    val prev = totalsCentsMap[k] ?: Triple(0L, 0L, 0L)
     val catMetric = FinancialEngine.categorizeForMetrics(m, accountsById)
-    val amt = catMetric.amountCents.toPesos()
+    val amtCents = catMetric.amountCents
     if (catMetric.countsAsIncome) {
-      totalsMap[k] = Triple(prev.first + amt, prev.second, prev.third)
+      totalsCentsMap[k] = Triple(prev.first + amtCents, prev.second, prev.third)
+      countsMap[k] = (countsMap[k] ?: 0) + 1
     } else if (catMetric.countsAsExpense) {
-      totalsMap[k] = Triple(prev.first, prev.second + amt, prev.third)
+      totalsCentsMap[k] = Triple(prev.first, prev.second + amtCents, prev.third)
+      countsMap[k] = (countsMap[k] ?: 0) + 1
     } else if (catMetric.countsAsTransfer || catMetric.countsAsSaving) {
-      totalsMap[k] = Triple(prev.first, prev.second, prev.third + amt)
+      totalsCentsMap[k] = Triple(prev.first, prev.second, prev.third + amtCents)
+      countsMap[k] = (countsMap[k] ?: 0) + 1
     }
     if (!catMapPerBucket.containsKey(k)) {
       catMapPerBucket[k] = mutableMapOf()
@@ -3245,13 +3811,14 @@ private fun buildIntelligentBuckets(
     mapForBucket[catName] = (mapForBucket[catName] ?: 0.0) + amt
   }
 
-  if (totalsMap.isEmpty()) {
+  if (totalsCentsMap.isEmpty()) {
     val ym = FinancialEngine.ymOfOrNull(startDate) ?: FinancialEngine.ymOf(FinancialEngine.todayISO())
-    totalsMap[ym] = Triple(0.0, 0.0, 0.0)
+    totalsCentsMap[ym] = Triple(0L, 0L, 0L)
+    countsMap[ym] = 0
     catMapPerBucket[ym] = mutableMapOf()
   }
 
-  return totalsMap.entries.map { (k, triple) ->
+  return totalsCentsMap.entries.map { (k, triple) ->
     val shortLabel = when {
       diffDays <= 14 && k.length >= 10 -> k.substring(5)
       diffDays <= 62 && k.length >= 10 -> "Sem ${k.substring(5)}"
@@ -3268,10 +3835,14 @@ private fun buildIntelligentBuckets(
       key = k,
       label = shortLabel,
       fullTitle = fullTitle,
-      income = triple.first,
-      expense = triple.second,
-      transfer = triple.third,
-      categoryAmounts = catMapPerBucket[k] ?: emptyMap()
+      income = triple.first.toPesos(),
+      expense = triple.second.toPesos(),
+      transfer = triple.third.toPesos(),
+      categoryAmounts = catMapPerBucket[k] ?: emptyMap(),
+      incomeCents = triple.first,
+      expenseCents = triple.second,
+      transferCents = triple.third,
+      movementCount = countsMap[k] ?: 0
     )
   }
 }

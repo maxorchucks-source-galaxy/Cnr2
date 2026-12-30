@@ -1,160 +1,231 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root_container"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:background="@drawable/widget_bg_dark"
-    android:orientation="vertical"
-    android:padding="12dp">
+    android:background="@drawable/widget_bg_dark">
 
-    <!-- Fila 1: Título, Saldo y Puntaje Salud Financiera -->
+    <ImageView
+        android:id="@+id/widget_bg_image"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:layout_alignStart="@+id/widget_content_container"
+        android:layout_alignTop="@+id/widget_content_container"
+        android:layout_alignEnd="@+id/widget_content_container"
+        android:layout_alignBottom="@+id/widget_content_container"
+        android:importantForAccessibility="no"
+        android:scaleType="fitXY"
+        android:visibility="gone" />
+
     <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingBottom="6dp">
-
-        <LinearLayout
-            android:id="@+id/widget_summary_health_area"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/widget_summary_title"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Salud Financiera • Resumen"
-                android:textColor="#CBD5E1"
-                android:textSize="11sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/widget_summary_health_score"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Salud: 50/100"
-                android:textColor="#34D399"
-                android:textSize="14sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-
-        <TextView
-            android:id="@+id/widget_summary_pillars"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:gravity="end"
-            android:maxLines="2"
-            android:text="Ahorro 10 • Liq 10\nUso 10 • Punt 10 • Ppto 10"
-            android:textColor="#94A3B8"
-            android:textSize="10sp" />
-    </LinearLayout>
-
-    <!-- Fila 2: Próximos avisos y Meta principal -->
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:paddingBottom="6dp">
-
-        <LinearLayout
-            android:id="@+id/widget_summary_obligations_area"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginEnd="6dp"
-            android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/widget_summary_notices_label"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Próximos avisos"
-                android:textColor="#60A5FA"
-                android:textSize="10sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/widget_summary_notices_text"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:ellipsize="end"
-                android:maxLines="2"
-                android:text="Sin avisos próximos"
-                android:textColor="#F8FAFC"
-                android:textSize="11sp" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:id="@+id/widget_summary_goal_area"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/widget_summary_goal_label"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="Meta de ahorro"
-                android:textColor="#34D399"
-                android:textSize="10sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/widget_summary_goal_text"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="Sin metas activas"
-                android:textColor="#F8FAFC"
-                android:textSize="11sp" />
-
-            <ProgressBar
-                android:id="@+id/widget_summary_goal_progress"
-                style="?android:attr/progressBarStyleHorizontal"
-                android:layout_width="match_parent"
-                android:layout_height="6dp"
-                android:layout_marginTop="4dp"
-                android:max="100"
-                android:progress="0" />
-        </LinearLayout>
-    </LinearLayout>
-
-    <!-- Fila 3: Consejo financiero guardado -->
-    <LinearLayout
-        android:id="@+id/widget_summary_advisor_area"
+        android:id="@+id/widget_content_container"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:paddingTop="4dp">
+        android:padding="12dp">
 
-        <TextView
-            android:id="@+id/widget_summary_advisor_title"
+        <!-- Fila 1: Título, Saldo y Puntaje Salud Financiera -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="Asesor financiero"
-            android:textColor="#60A5FA"
-            android:textSize="10sp"
-            android:textStyle="bold" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingBottom="6dp">
 
-        <TextView
-            android:id="@+id/widget_summary_advisor_body"
+            <LinearLayout
+                android:id="@+id/widget_summary_health_area"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/widget_summary_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Salud Financiera • Resumen"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/widget_summary_health_score"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Salud: 50/100"
+                    android:textColor="#34D399"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/widget_summary_pillars"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:gravity="end"
+                android:maxLines="2"
+                android:text="Ahorro 10 • Liq 10\nUso 10 • Punt 10 • Ppto 10"
+                android:textColor="#94A3B8"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <!-- Fila 2: Próximos avisos y Meta principal -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:maxLines="2"
-            android:text="Todo en orden. Revisa tu proyección mensual en la app."
-            android:textColor="#CBD5E1"
-            android:textSize="11sp" />
+            android:orientation="horizontal"
+            android:paddingBottom="6dp">
+
+            <RelativeLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="4dp"
+                android:layout_weight="1">
+
+                <ImageView
+                    android:id="@+id/widget_summary_obligations_bg"
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_alignStart="@+id/widget_summary_obligations_area"
+                    android:layout_alignTop="@+id/widget_summary_obligations_area"
+                    android:layout_alignEnd="@+id/widget_summary_obligations_area"
+                    android:layout_alignBottom="@+id/widget_summary_obligations_area"
+                    android:importantForAccessibility="no"
+                    android:scaleType="fitXY"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:id="@+id/widget_summary_obligations_area"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="6dp">
+
+                    <TextView
+                        android:id="@+id/widget_summary_notices_label"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Próximos avisos"
+                        android:textColor="#60A5FA"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/widget_summary_notices_text"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:maxLines="2"
+                        android:text="Sin avisos próximos"
+                        android:textColor="#F8FAFC"
+                        android:textSize="11sp" />
+                </LinearLayout>
+            </RelativeLayout>
+
+            <RelativeLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:layout_weight="1">
+
+                <ImageView
+                    android:id="@+id/widget_summary_goal_bg"
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_alignStart="@+id/widget_summary_goal_area"
+                    android:layout_alignTop="@+id/widget_summary_goal_area"
+                    android:layout_alignEnd="@+id/widget_summary_goal_area"
+                    android:layout_alignBottom="@+id/widget_summary_goal_area"
+                    android:importantForAccessibility="no"
+                    android:scaleType="fitXY"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:id="@+id/widget_summary_goal_area"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="6dp">
+
+                    <TextView
+                        android:id="@+id/widget_summary_goal_label"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="Meta de ahorro"
+                        android:textColor="#34D399"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/widget_summary_goal_text"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="Sin metas activas"
+                        android:textColor="#F8FAFC"
+                        android:textSize="11sp" />
+
+                    <ProgressBar
+                        android:id="@+id/widget_summary_goal_progress"
+                        style="?android:attr/progressBarStyleHorizontal"
+                        android:layout_width="match_parent"
+                        android:layout_height="6dp"
+                        android:layout_marginTop="4dp"
+                        android:max="100"
+                        android:progress="0" />
+                </LinearLayout>
+            </RelativeLayout>
+        </LinearLayout>
+
+        <!-- Fila 3: Consejo financiero guardado -->
+        <RelativeLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <ImageView
+                android:id="@+id/widget_summary_advisor_bg"
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_alignStart="@+id/widget_summary_advisor_area"
+                android:layout_alignTop="@+id/widget_summary_advisor_area"
+                android:layout_alignEnd="@+id/widget_summary_advisor_area"
+                android:layout_alignBottom="@+id/widget_summary_advisor_area"
+                android:importantForAccessibility="no"
+                android:scaleType="fitXY"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:id="@+id/widget_summary_advisor_area"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="6dp">
+
+                <TextView
+                    android:id="@+id/widget_summary_advisor_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="Asesor financiero"
+                    android:textColor="#60A5FA"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/widget_summary_advisor_body"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="2"
+                    android:text="Todo en orden. Revisa tu proyección mensual en la app."
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp" />
+            </LinearLayout>
+        </RelativeLayout>
     </LinearLayout>
-</LinearLayout>
+</RelativeLayout>
