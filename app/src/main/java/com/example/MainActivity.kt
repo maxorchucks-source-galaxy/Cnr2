@@ -549,6 +549,9 @@ class MainActivity : FragmentActivity() {
 
     setContent {
       var dbRetryKey by remember { mutableIntStateOf(0) }
+      var encryptedDbImportWarning by remember {
+        mutableStateOf<EncryptedDatabasePortableManager.EncryptedDbImportResult.SuccessWithWarning?>(null)
+      }
       var errorScreenStatusMessage by remember { mutableStateOf<String?>(null) }
       var errorScreenEncryptedPayload by remember { mutableStateOf<String?>(null) }
       var errorScreenPasswordInput by remember { mutableStateOf("") }
@@ -1361,6 +1364,17 @@ class MainActivity : FragmentActivity() {
                             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                             dbRetryKey += 1
                           }
+                          is EncryptedDatabasePortableManager.EncryptedDbImportResult.SuccessWithWarning -> {
+                            encryptedDbImportPreview = null
+                            pendingEncryptedDbFile = null
+                            cleanupPendingEncryptedDbImport()
+                            encryptedDbImportWarning = importRes
+                            val toastMsg = "La base de datos sí se importó (${importRes.accountsCount} cuentas, ${importRes.movementsCount} movimientos), " +
+                              "pero la verificación posterior no cuadró. Revisa tus saldos." +
+                              (importRes.previousPrimaryBackupName?.let { " Archivo anterior: $it." } ?: "")
+                            Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_LONG).show()
+                            dbRetryKey += 1
+                          }
                           is EncryptedDatabasePortableManager.EncryptedDbImportResult.Failed -> {
                             Toast.makeText(this@MainActivity, importRes.reason, Toast.LENGTH_LONG).show()
                           }
@@ -1385,6 +1399,43 @@ class MainActivity : FragmentActivity() {
                   }
                 ) {
                   Text("Cancelar")
+                }
+              }
+            )
+          }
+
+          encryptedDbImportWarning?.let { warning ->
+            AlertDialog(
+              onDismissRequest = { encryptedDbImportWarning = null },
+              title = {
+                Text("Base de datos importada con aviso", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+              },
+              text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                  Text(
+                    text = "La base de datos sí se importó (${warning.accountsCount} cuentas, ${warning.movementsCount} movimientos).",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                  )
+                  Text(
+                    text = warning.warningMessage,
+                    fontSize = 12.sp
+                  )
+                  warning.previousPrimaryBackupName?.let { prevName ->
+                    Text(
+                      text = "Archivo anterior conservado: $prevName",
+                      fontSize = 11.sp,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                  }
+                }
+              },
+              confirmButton = {
+                Button(
+                  onClick = { encryptedDbImportWarning = null },
+                  modifier = Modifier.testTag("dismiss_import_warning_btn")
+                ) {
+                  Text("Entendido", fontWeight = FontWeight.Bold)
                 }
               }
             )

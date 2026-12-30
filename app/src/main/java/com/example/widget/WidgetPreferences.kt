@@ -264,12 +264,32 @@ object WidgetPreferences {
     return result
   }
 
+  const val PREF_HAS_CUSTOM_WIDGET_THEME = "pref_widget_has_custom_theme"
+
+  fun hasSavedCustomTheme(context: Context): Boolean {
+    val prefs = try {
+      context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    } catch (_: Throwable) {
+      return false
+    }
+    if (prefs.getBoolean(PREF_HAS_CUSTOM_WIDGET_THEME, false)) return true
+    return WidgetThemePart.entries.any { prefs.contains(customPartPrefKey(it)) }
+  }
+
   fun setCustomPartColor(context: Context, part: WidgetThemePart, rawHex: String): Boolean {
     val clean = sanitizeHexOrNull(rawHex) ?: return false
-    context.applicationContext
-      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-      .edit()
-      .putString(customPartPrefKey(part), clean)
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val editor = prefs.edit()
+    if (!hasSavedCustomTheme(context)) {
+      val seeded = presetToCustomColors(getSkin(context)).withPart(part, clean)
+      WidgetThemePart.entries.forEach { p ->
+        editor.putString(customPartPrefKey(p), seeded.hexFor(p))
+      }
+    } else {
+      editor.putString(customPartPrefKey(part), clean)
+    }
+    editor
+      .putBoolean(PREF_HAS_CUSTOM_WIDGET_THEME, true)
       .putString(PREF_WIDGET_SKIN, WidgetSkin.CUSTOM.key)
       .apply()
     return true
@@ -289,6 +309,7 @@ object WidgetPreferences {
     sanitized.forEach { (part, hex) ->
       editor.putString(customPartPrefKey(part), hex)
     }
+    editor.putBoolean(PREF_HAS_CUSTOM_WIDGET_THEME, true)
     if (activateCustom) {
       editor.putString(PREF_WIDGET_SKIN, WidgetSkin.CUSTOM.key)
     }
@@ -301,8 +322,9 @@ object WidgetPreferences {
     val editor = context.applicationContext
       .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
+    editor.remove(PREF_HAS_CUSTOM_WIDGET_THEME)
     WidgetThemePart.entries.forEach { part ->
-      editor.putString(customPartPrefKey(part), defaults.hexFor(part))
+      editor.remove(customPartPrefKey(part))
     }
     editor.apply()
     return defaults

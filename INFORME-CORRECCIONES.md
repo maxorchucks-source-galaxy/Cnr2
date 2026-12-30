@@ -2851,3 +2851,65 @@ Configuration cache entry reused.
 6. Ejecutar **Importar base de datos cifrada** con la contraseña correcta: revisar vista previa, confirmar y verificar saldos y archivo previo conservado.
 7. Intentar importar el archivo `.flujodb` con una **contraseña incorrecta** y verificar que muestra error claro y que los datos actuales no cambiaron.
 
+
+---
+
+## 39. Corrección de arranque en frío, importación `.flujodb` y detalles 6.2.31 (`6.2.33 / code 43`, BD `v12` sin migración)
+
+- **Rama y base:** `feat/correccion-arranque-6.2.33` creada desde `origin/main` (`d211b0d`, `6.2.32 / versionCode 42 / BD v12`).
+- **Versión y BD:** `versionCode = 43`, `versionName = "6.2.33"`, `CURRENT_VERSION = 12` **sin migración de esquema**. No se modificó a mano `app/schemas/com.example.data.local.FlujoControlDatabase/12.json` ni su `identityHash` (`50296a44812758d8920aa03e07c66e8e`). Tampoco se tocaron saldos, montos, tarjetas manuales, preventas, reglas JPY/HKD ni matemática financiera.
+
+### 39.1 Cambios realizados
+
+1. **§1 — Arranque en frío sin comprobación pre-migración ni sonda SQLCipher cuando la BD ya está en `v12`:**
+   - `FlujoControlDatabase.kt`: se agregó la preferencia `lastOpenedDbSchemaVersion` en `flujocontrol_native_prefs` con helpers `getLastOpenedDbSchemaVersion`, `setLastOpenedDbSchemaVersion` y `clearLastOpenedDbSchemaVersion`.
+   - En `getDatabase()`, si `lastOpenedDbSchemaVersion >= CURRENT_VERSION`, se omite por completo `PreMigrationBackupManager.ensurePreMigrationBackupBeforeMigration()` (sin abrir la BD en solo lectura y sin correr `DatabaseKeyManager.isNativeSqlCipherAvailable`).
+   - `lastOpenedDbSchemaVersion` se escribe con `CURRENT_VERSION` **únicamente** después de que `candidate.openHelper.writableDatabase` abre correctamente en `getDatabase()`, y tras una promoción exitosa (`PromotionResult.Success`) en `promoteRecoveryDatabaseToPrimary()`.
+   - Si no hay valor guardado o es `< CURRENT_VERSION`, se conserva el comportamiento completo: inspeccionar versión real en disco, respaldar/verificar si hay migración pendiente (`1 until CURRENT_VERSION`) y abortar la migración si el respaldo falla; si en disco ya es `>= CURRENT_VERSION`, no genera respaldo y guarda el valor tras abrir bien.
+   - En todos los retornos `PromotionResult.RecoveredOnly` y `PromotionResult.Failed` de `promoteRecoveryDatabaseToPrimary()` se borra `lastOpenedDbSchemaVersion` para evitar que un valor obsoleto salte una migración futura.
+   - `DatabaseKeyManager.kt` y `PreMigrationBackupManager.kt`: se añadieron contadores/hooks internos exclusivamente para pruebas (`nativeSqlCipherProbeCountForTests`, `preMigrationCheckInvocationCountForTests`, `testReadOnlyOpenHookForTests`).
+2. **§2 — Importación `.flujodb`: distinguir `SuccessWithWarning` cuando la BD ya se promovió:**
+   - `EncryptedDatabasePortableManager.kt`: se añadió `EncryptedDbImportResult.SuccessWithWarning(accountsCount, movementsCount, previousPrimaryBackupName, migratedFromVersion, warningMessage)` y el hook de prueba `testPostPromotionVerificationFailureInjector`.
+   - En `importEncryptedDatabaseAndPromote()`, la verificación posterior (`verifyRoomCountsAndSums`) dentro de `PromotionResult.Success` quedó aislada en su propio `try/catch`: si falla tras promover, igualmente refresca widgets y notificación permanente y devuelve `SuccessWithWarning` (nunca `Failed`). Los rechazos previos a promover (contraseña, integridad, esquema, respaldo previo, re-cifrado, validación en recuperación, `RecoveredOnly` y `Failed`) siguen devolviendo `Failed` con la BD actual intacta.
+   - `MainActivity.kt`: se maneja `SuccessWithWarning` limpiando el estado pendiente, recargando `MainViewModel` (`dbRetryKey += 1`), mostrando `Toast` y un `AlertDialog` persistente fuera de `key(dbRetryKey)` que informa explícitamente que **la base de datos sí se importó**, el aviso para revisar saldos y el archivo previo conservado (sin decir jamás "no se modificó ningún dato").
+3. **§3 — Detalles de `6.2.31`:**
+   - **Tema de widgets desde preset:** `WidgetPreferences.kt` incorpora la marca `pref_widget_has_custom_theme` y `hasSavedCustomTheme()`. Al editar una parte desde un preset sin personalizado previo, `setCustomPartColor()` siembra primero las 11 partes desde `presetToCustomColors(getSkin(context))` y aplica el color elegido, evitando que las otras 10 salten a oscuro. Si ya existe personalizado guardado, volver a un preset no lo borra y editar no lo resiembra. `resetCustomThemeColors()` borra la marca y las claves de parte para permitir sembrar de nuevo desde otro preset. En `DataAndSettingsScreens.kt`, la lista de 11 partes y el `initialHex` de `WidgetPartColorPickerDialog` usan `activePreviewColors.hexFor(part)` para coincidir con la vista previa.
+   - **Eje Y con saldos ocultos:** `ChartScaleFormatter.kt` añade `MASKED_Y_AXIS_LABEL = "••••••"` y `formattedLabelsDescending(hideAmounts: Boolean = false)`. Se conectó en `DashboardScreen.kt` (barras de 6 meses) y en `ChartsScreen.kt` (`NativeBarChartCanvas` con `testTag` `charts_bar_y_axis` / `charts_bar_y_label_$idx`, y `NativeMultiCategoryLineChartCanvas` tanto en compacto como en ampliado, incluyendo el tooltip táctil), preservando la cuadrícula y el resto de la gráfica.
+4. **Compatibilidad de prueba previa:**
+   - En `PhasePanelWidgets631Test.kt` (`t01`), las aserciones exactas `6.2.31` / `41` / `11` se relajaron a `>= 41` y `>= 11` para poder ejecutarla junto con `PhaseCorreccion633Test` y `PhaseHoraExportDb632Test` sobre `6.2.33 / 43 / BD v12`.
+
+### 39.2 Estado real de compilación y pruebas
+
+- **Nueva suite:** `app/src/test/java/com/example/PhaseCorreccion633Test.kt` (`case1`, `case2`, `case3`, `case4`, `case5a`, `case5b`).
+- **Comando ejecutado:**
+  ```bash
+  ./gradlew testDebugUnitTest --tests "*PhaseCorreccion633Test*" --tests "*PhasePanelWidgets631Test*" --tests "*PhaseHoraExportDb632Test*" --console=plain
+  ```
+- **Resultado real en este entorno remoto:** **No pudo compilar ni ejecutarse** por falta de red hacia `services.gradle.org` al descargar `gradle-9.3.1-bin.zip`:
+  ```text
+  Downloading https://services.gradle.org/distributions/gradle-9.3.1-bin.zip
+
+  Exception in thread "main" java.net.UnknownHostException: services.gradle.org
+  ```
+  No se modificó `gradle/wrapper/gradle-wrapper.properties`. No se afirma que las pruebas hayan pasado.
+- **Auditoría estática realizada (Python):**
+  - Balance sintáctico de `()[]{}` fuera de cadenas/comentarios: OK en los 12 archivos `.kt` modificados/creados.
+  - `app/schemas/com.example.data.local.FlujoControlDatabase/12.json` intacto (sin diff).
+  - `gradle/wrapper/gradle-wrapper.properties` intacto (sin diff).
+  - Versiones confirmadas: `versionCode = 43`, `versionName = "6.2.33"`, `CURRENT_VERSION = 12`.
+  - Cero `Color(0x` nuevos en `app/src/main/java/com/example/ui/`.
+  - `promoteRecoveryDatabaseToPrimary`: `setLastOpenedDbSchemaVersion(appContext, CURRENT_VERSION)` en `Success` y `clearLastOpenedDbSchemaVersion(appContext)` antes de todos los retornos `RecoveredOnly` y `Failed`.
+  - `EncryptedDbImportResult` manejado exhaustivamente en `MainActivity.kt` (`Success`, `SuccessWithWarning`, `Failed`), sin `"no se modificó ningún dato"` en la rama post-promoción y con `dbRetryKey += 1`.
+  - `EncryptedDatabasePortableManager`: cero retornos `Failed` dentro de la rama `PromotionResult.Success`.
+  - `WidgetPreferences`: `PREF_HAS_CUSTOM_WIDGET_THEME`, siembra desde `presetToCustomColors(getSkin(context))` y limpieza en `resetCustomThemeColors()`.
+  - Sin cadenas sospechosas con `$ ` sin escapar en líneas añadidas.
+- **Pendiente de validar en entorno con red / Android:** compilación Kotlin/KSP (`compile_applet` / confirmación de `identityHash` de `12.json`), ejecución real de las 3 suites Robolectric y pruebas manuales en dispositivo físico.
+
+### 39.3 Checklist manual (`6.2.33 / code 43 / BD v12`)
+
+- [ ] Respaldo `.flujo` manual antes de instalar 6.2.33.
+- [ ] Primer arranque sobre la BD actual: migra, saldos iguales.
+- [ ] Cerrar y reabrir la app: arranque normal sin pantalla de error.
+- [ ] Exportar `.flujodb`, importarlo de vuelta y probar contraseña incorrecta sin que cambie nada.
+- [ ] Editar un color de widget desde el preset Claro y revisar el resto.
+- [ ] Ocultar saldos y revisar widgets y eje Y de las gráficas.
