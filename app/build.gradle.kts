@@ -12,8 +12,8 @@ android {
     applicationId = "com.aistudio.flujocontrol.pro"
     minSdk = 26
     targetSdk = 36
-    versionCode = 41
-    versionName = "6.2.31"
+    versionCode = 42
+    versionName = "6.2.32"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

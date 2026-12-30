@@ -125,6 +125,7 @@ object BackupAndAiHelper {
       val o = JSONObject()
       o.put("id", m.id)
       o.put("date", m.date)
+      MovementTimeFormatter.sanitizeTimeOrNull(m.time)?.let { o.put("time", it) }
       o.put("type", m.type)
       o.put("amount", m.amount)
       o.put("accountId", m.accountId)
@@ -489,7 +490,8 @@ object BackupAndAiHelper {
             category = o.optString("category", "Otros gastos"),
             obligationId = o.optString("obligationId", "").takeIf { it.isNotBlank() },
             goalId = o.optString("goalId", "").takeIf { it.isNotBlank() },
-            receipt = o.optString("receipt", "").takeIf { it.isNotBlank() }
+            receipt = o.optString("receipt", "").takeIf { it.isNotBlank() },
+            time = MovementTimeFormatter.sanitizeTimeOrNull(o.optString("time", "").takeIf { it.isNotBlank() })
           )
         )
       }
@@ -1148,7 +1150,7 @@ object BackupAndAiHelper {
     val sortedMovements = if (includeMovements) {
       movements
         .filter { !FinancialEngine.isInstallmentPlanTraceMovement(it) }
-        .sortedWith(compareByDescending<MovementEntity> { it.date }.thenByDescending { it.id })
+        .sortedWith(MovementTimeFormatter.RECENT_FIRST_COMPARATOR)
         .take(safeLimit)
     } else {
       emptyList()
@@ -1163,7 +1165,7 @@ object BackupAndAiHelper {
       val accLabel = accountMap[mov.accountId]?.let { acc ->
         if (includeNames) acc.name else acc.type
       } ?: mov.accountId
-      "- ${mov.date} | ${mov.title} (${mov.category}) | $sign${FinancialEngine.money(kotlin.math.abs(mov.amount))} | $accLabel"
+      "- ${MovementTimeFormatter.formatDateAndTime(mov.date, mov.time)} | ${mov.title} (${mov.category}) | $sign${FinancialEngine.money(kotlin.math.abs(mov.amount))} | $accLabel"
     }
 
     val upcoming14 = if (includeObligations) metrics.next14 else emptyList()

@@ -52,6 +52,7 @@ import com.example.domain.HtmlReportGenerator
 import com.example.domain.ImportDraftStatus
 import com.example.domain.ImportFallbackModePrefs
 import com.example.domain.ImportedWishlistDraft
+import com.example.domain.MovementTimeFormatter
 import com.example.domain.PersistentDomainCurrencyCookieJar
 import com.example.domain.SharedPrefsDomainCurrencyCookieStorage
 import com.example.domain.SharedPrefsImportFallbackModePrefs
@@ -1785,9 +1786,11 @@ class MainViewModel(
     category: String,
     obligationId: String? = null,
     goalId: String? = null,
-    receipt: String? = null
+    receipt: String? = null,
+    time: String? = MovementTimeFormatter.nowHHmm()
   ) {
     if (amount == 0.0 || accountId.isBlank()) return
+    val resolvedTime = MovementTimeFormatter.sanitizeTimeOrNull(time) ?: MovementTimeFormatter.nowHHmm()
     viewModelScope.launch {
       try {
         val cleanMov = MovementEntity(
@@ -1801,7 +1804,8 @@ class MainViewModel(
           category = category.ifBlank { "Otros gastos" },
           obligationId = obligationId,
           goalId = goalId,
-          receipt = receipt
+          receipt = receipt,
+          time = resolvedTime
         )
         withContext(Dispatchers.IO) {
           dao.addMovementTransaction(cleanMov, allowOverdraft = _allowOverdraft.value)
@@ -1814,13 +1818,13 @@ class MainViewModel(
       } catch (e: AccountingValidationException) {
         AppLogger.w("Movements", "Validación contable al registrar movimiento: ${e.message}")
         showError(e.message ?: "No se pudo registrar el movimiento por validación contable.") {
-          addMovement(date, type, amount, accountId, toAccountId, title, category, obligationId, goalId, receipt)
+          addMovement(date, type, amount, accountId, toAccountId, title, category, obligationId, goalId, receipt, resolvedTime)
         }
       } catch (e: Exception) {
         AppLogger.e("Movements", "Error inesperado al registrar movimiento", e)
         SecurityAuditLogger.recordEvent("MOVEMENT_ADD_ERROR", "Error inesperado al registrar movimiento: ${e.javaClass.simpleName}: ${e.message}")
         showError("Ocurrió un error inesperado al registrar el movimiento. Inténtalo de nuevo.") {
-          addMovement(date, type, amount, accountId, toAccountId, title, category, obligationId, goalId, receipt)
+          addMovement(date, type, amount, accountId, toAccountId, title, category, obligationId, goalId, receipt, resolvedTime)
         }
       }
     }
@@ -1834,7 +1838,9 @@ class MainViewModel(
     accountId: String,
     toAccountId: String? = null,
     title: String,
-    category: String
+    category: String,
+    time: String? = null,
+    updateTimeExplicitly: Boolean = false
   ) {
     if (movementId.isBlank() || amount == 0.0 || accountId.isBlank()) return
     viewModelScope.launch {
@@ -1851,12 +1857,18 @@ class MainViewModel(
         )
         val ok = withContext(Dispatchers.IO) {
           val prev = dao.getMovementById(movementId)
+          val resolvedTime = if (updateTimeExplicitly) {
+            MovementTimeFormatter.sanitizeTimeOrNull(time)
+          } else {
+            prev?.time
+          }
           dao.updateMovementTransaction(
             oldId = movementId,
             updatedMov = updatedMov.copy(
               obligationId = prev?.obligationId,
               goalId = prev?.goalId,
-              receipt = prev?.receipt
+              receipt = prev?.receipt,
+              time = resolvedTime
             ),
             allowOverdraft = _allowOverdraft.value
           )
@@ -1867,12 +1879,12 @@ class MainViewModel(
         }
       } catch (e: AccountingValidationException) {
         showError(e.message ?: "No se pudo actualizar el movimiento.") {
-          updateMovement(movementId, date, type, amount, accountId, toAccountId, title, category)
+          updateMovement(movementId, date, type, amount, accountId, toAccountId, title, category, time, updateTimeExplicitly)
         }
       } catch (e: Exception) {
         SecurityAuditLogger.recordEvent("MOVEMENT_UPDATE_ERROR", "Error inesperado al actualizar movimiento: ${e.javaClass.simpleName}: ${e.message}")
         showError("Ocurrió un error inesperado al actualizar el movimiento.") {
-          updateMovement(movementId, date, type, amount, accountId, toAccountId, title, category)
+          updateMovement(movementId, date, type, amount, accountId, toAccountId, title, category, time, updateTimeExplicitly)
         }
       }
     }
@@ -2234,7 +2246,8 @@ class MainViewModel(
             amountCents = amount.toCents(),
             paymentDateIso = normalizedDate,
             category = category,
-            allowOverdraft = _allowOverdraft.value
+            allowOverdraft = _allowOverdraft.value,
+            paymentTimeHHmm = MovementTimeFormatter.nowHHmm()
           )
           AppLogger.i(
             "PayCard",
@@ -2277,7 +2290,8 @@ class MainViewModel(
           amount = diff,
           accountId = account.id,
           title = "Ajuste conciliación (${account.name})",
-          category = if (diff >= 0) "Otros ingresos" else "Otros gastos"
+          category = if (diff >= 0) "Otros ingresos" else "Otros gastos",
+          time = MovementTimeFormatter.nowHHmm()
         )
         withContext(Dispatchers.IO) {
           dao.adjustAccountBalanceTransaction(account, realBalance, mov)
@@ -2397,6 +2411,7 @@ class MainViewModel(
           val isDone = (obligation.frequency == "ONCE") ||
             (obligation.totalInstallments != null && nextPaid >= obligation.totalInstallments)
 
+          val confirmTime = MovementTimeFormatter.nowHHmm()
           val mov = if (!isIncome && (obligation.type == "DEBT_INSTALLMENT" || linkedDebtAcc?.isDebtType == true)) {
             val targetDebtAcc = linkedDebtAcc
               ?: throw AccountingValidationException("Selecciona o vincula la cuenta de deuda destino para registrar el abono.")
@@ -2417,7 +2432,8 @@ class MainViewModel(
               toAccountId = targetDebtAcc.id,
               title = movTitle,
               category = resolvedCat,
-              obligationId = obligation.id
+              obligationId = obligation.id,
+              time = confirmTime
             )
           } else {
             val movType = if (isIncome) "INCOME" else "EXPENSE"
@@ -2429,7 +2445,8 @@ class MainViewModel(
               accountId = acc.id,
               title = obligation.title,
               category = resolvedCat,
-              obligationId = obligation.id
+              obligationId = obligation.id,
+              time = confirmTime
             )
           }
 
@@ -2530,7 +2547,8 @@ class MainViewModel(
           dao.saveGoalWithInitialDepositTransaction(
             goal = goal,
             sourceAccountId = sourceAccountId,
-            allowOverdraft = _allowOverdraft.value
+            allowOverdraft = _allowOverdraft.value,
+            currentTimeHHmm = MovementTimeFormatter.nowHHmm()
           )
         }
         showToast("Meta guardada")
@@ -2553,7 +2571,8 @@ class MainViewModel(
           dao.deleteGoalSafeTransaction(
             goalId = id,
             returnToAccountId = returnToAccountId,
-            transferToGoalId = transferToGoalId
+            transferToGoalId = transferToGoalId,
+            currentTimeHHmm = MovementTimeFormatter.nowHHmm()
           )
         }
         showToast("Meta eliminada")
@@ -2651,7 +2670,8 @@ class MainViewModel(
             amount = finalMxnAmount,
             accountId = fromAccountId,
             title = "Compra ${if (item.type == "PREORDER") "preorden" else "deseo"}: ${item.title}",
-            category = "Compras"
+            category = "Compras",
+            time = MovementTimeFormatter.nowHHmm()
           )
         } else {
           null
@@ -3972,7 +3992,8 @@ class MainViewModel(
             amount = 28000.0,
             accountId = "acc_debit_1",
             title = "Sueldo quincenal 1",
-            category = "Sueldo"
+            category = "Sueldo",
+            time = "09:00"
           ),
           MovementEntity(
             id = FinancialEngine.uid(),
@@ -3981,7 +4002,8 @@ class MainViewModel(
             amount = 7500.0,
             accountId = "acc_debit_1",
             title = "Renta departamento",
-            category = "Vivienda"
+            category = "Vivienda",
+            time = "10:30"
           ),
           MovementEntity(
             id = FinancialEngine.uid(),
@@ -3990,7 +4012,8 @@ class MainViewModel(
             amount = 2450.0,
             accountId = "acc_tdc_1",
             title = "Supermercado mensual",
-            category = "Alimentación"
+            category = "Alimentación",
+            time = "13:15"
           ),
           MovementEntity(
             id = FinancialEngine.uid(),
@@ -3999,7 +4022,8 @@ class MainViewModel(
             amount = 980.0,
             accountId = "acc_cash_1",
             title = "Gasolina y transporte",
-            category = "Transporte"
+            category = "Transporte",
+            time = "16:40"
           ),
           MovementEntity(
             id = FinancialEngine.uid(),
@@ -4008,7 +4032,8 @@ class MainViewModel(
             amount = 690.0,
             accountId = "acc_debit_1",
             title = "Internet y luz CFE",
-            category = "Servicios"
+            category = "Servicios",
+            time = "18:20"
           ),
           MovementEntity(
             id = FinancialEngine.uid(),
@@ -4017,7 +4042,8 @@ class MainViewModel(
             amount = 349.0,
             accountId = "acc_tdc_1",
             title = "Spotify + Streaming",
-            category = "Suscripciones"
+            category = "Suscripciones",
+            time = "20:00"
           )
         )
 
@@ -4173,17 +4199,18 @@ class MainViewModel(
     val state = uiState.value
     val accMap = state.accounts.associateBy { it.id }
     val list = movementsSubset ?: state.movements
-    val sb = StringBuilder(list.size * 64 + 64)
+    val sb = StringBuilder(list.size * 72 + 72)
     sb.append("\uFEFF") // UTF-8 BOM for Excel & Google Sheets
-    sb.appendLine("Fecha;Tipo;Concepto;Categoría;Cuenta;Monto")
+    sb.appendLine("Fecha;Hora;Tipo;Concepto;Categoría;Cuenta;Monto")
     list.forEach { m ->
       val safeDate = BackupAndAiHelper.escapeCsvCell(m.date)
+      val safeTime = BackupAndAiHelper.escapeCsvCell(MovementTimeFormatter.formatDisplayTime12h(m.time) ?: "")
       val safeType = BackupAndAiHelper.escapeCsvCell(FinancialEngine.movementTypeLabel(m.type))
       val safeTitle = BackupAndAiHelper.escapeCsvCell(m.title)
       val safeCat = BackupAndAiHelper.escapeCsvCell(m.category)
       val safeAccName = BackupAndAiHelper.escapeCsvCell(accMap[m.accountId]?.name ?: "Cuenta")
       val safeAmount = "%.2f".format(Locale.US, m.amount)
-      sb.appendLine("$safeDate;$safeType;$safeTitle;$safeCat;$safeAccName;$safeAmount")
+      sb.appendLine("$safeDate;$safeTime;$safeType;$safeTitle;$safeCat;$safeAccName;$safeAmount")
     }
     return sb.toString()
   }

@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
@@ -85,6 +86,7 @@ import com.example.data.local.ObligationEntity
 import com.example.domain.Cents
 import com.example.domain.FinancialEngine
 import com.example.domain.Money
+import com.example.domain.MovementTimeFormatter
 import com.example.domain.formatMxn
 import com.example.domain.toCents
 import com.example.ui.theme.AmberAccent
@@ -2353,7 +2355,17 @@ fun MovementFormDialog(
     toAccountId: String?,
     title: String,
     category: String
-  ) -> Unit
+  ) -> Unit = { _, _, _, _, _, _, _ -> },
+  onSaveMovementWithTime: ((
+    date: String,
+    time: String?,
+    type: String,
+    amount: Double,
+    accountId: String,
+    toAccountId: String?,
+    title: String,
+    category: String
+  ) -> Unit)? = null
 ) {
   val isEditing = initialMovement != null
   val activeAccounts = remember(accounts) { accounts.filter { it.status != "CANCELLED" } }
@@ -2423,6 +2435,13 @@ fun MovementFormDialog(
   }
   var title by remember(initialMovement?.id) { mutableStateOf(initialMovement?.title ?: "") }
   var date by remember(initialMovement?.id) { mutableStateOf(initialMovement?.date ?: FinancialEngine.todayISO()) }
+  var selectedTime by remember(initialMovement?.id) {
+    mutableStateOf(
+      if (isEditing) MovementTimeFormatter.sanitizeTimeOrNull(initialMovement?.time)
+      else MovementTimeFormatter.nowHHmm()
+    )
+  }
+  var timeManuallyEdited by remember(initialMovement?.id) { mutableStateOf(false) }
 
   val dynamicCats = remember(accountId, toAccountId, type, accountCategories, initialMovement?.category, destCandidates) {
     val destAcc = destCandidates.find { it.id == toAccountId }
@@ -2517,17 +2536,41 @@ fun MovementFormDialog(
           if (!isSaving && amt > 0.0 && accountId.isNotBlank()) {
             val destAcc = destCandidates.find { it.id == toAccountId }
             val resolvedCat = category.trim().ifBlank { "Sin categoría" }
-            onSaveMovement(
-              date,
-              type,
-              amt,
-              accountId,
-              if (type in listOf("TRANSFER", "CREDIT_PAYMENT")) toAccountId else null,
-              title.trim().ifBlank {
-                if (type == "CREDIT_PAYMENT" && destAcc != null) "Abono a ${destAcc.name}" else resolvedCat
-              },
-              resolvedCat
-            )
+            val resolvedToAccountId = if (type in listOf("TRANSFER", "CREDIT_PAYMENT")) toAccountId else null
+            val resolvedTitle = title.trim().ifBlank {
+              if (type == "CREDIT_PAYMENT" && destAcc != null) "Abono a ${destAcc.name}" else resolvedCat
+            }
+            val resolvedTime: String? = if (isEditing) {
+              if (timeManuallyEdited) selectedTime else initialMovement?.time
+            } else {
+              if (!timeManuallyEdited && date == FinancialEngine.todayISO()) {
+                MovementTimeFormatter.nowHHmm()
+              } else {
+                selectedTime ?: MovementTimeFormatter.nowHHmm()
+              }
+            }
+            if (onSaveMovementWithTime != null) {
+              onSaveMovementWithTime(
+                date,
+                resolvedTime,
+                type,
+                amt,
+                accountId,
+                resolvedToAccountId,
+                resolvedTitle,
+                resolvedCat
+              )
+            } else {
+              onSaveMovement(
+                date,
+                type,
+                amt,
+                accountId,
+                resolvedToAccountId,
+                resolvedTitle,
+                resolvedCat
+              )
+            }
             if (dismissOnSave) {
               onDismiss()
             }
@@ -2648,7 +2691,204 @@ fun MovementFormDialog(
         onDateSelectedIso = { date = it },
         fieldTestTag = "movement_date_input"
       )
+
+      FlujoTimePickerField(
+        valueHHmm = selectedTime,
+        label = if (isEditing && selectedTime == null) "Hora (Sin hora registrada)" else "Hora del movimiento",
+        allowClearToNull = isEditing && initialMovement?.time == null,
+        onTimeSelected = { chosen ->
+          selectedTime = chosen
+          timeManuallyEdited = true
+        },
+        fieldTestTag = "movement_time_input"
+      )
     }
+  }
+}
+
+@Composable
+fun FlujoTimePickerField(
+  valueHHmm: String?,
+  label: String = "Hora",
+  allowClearToNull: Boolean = false,
+  onTimeSelected: (String?) -> Unit,
+  fieldTestTag: String = "time_picker_field"
+) {
+  var showDialog by remember { mutableStateOf(false) }
+  val displayText = MovementTimeFormatter.formatDetailTimeLabel(valueHHmm)
+
+  OutlinedTextField(
+    value = displayText,
+    onValueChange = {},
+    readOnly = true,
+    label = { Text(label) },
+    leadingIcon = {
+      Icon(
+        imageVector = Icons.Default.Schedule,
+        contentDescription = "Hora"
+      )
+    },
+    trailingIcon = {
+      TextButton(onClick = { showDialog = true }) {
+        Text("Cambiar", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+      }
+    },
+    modifier = Modifier
+      .fillMaxWidth()
+      .clickable { showDialog = true }
+      .testTag(fieldTestTag),
+    singleLine = true
+  )
+
+  if (showDialog) {
+    val initialPair = MovementTimeFormatter.parseHourMinuteOrNull(valueHHmm)
+      ?: MovementTimeFormatter.parseHourMinuteOrNull(MovementTimeFormatter.nowHHmm())
+      ?: (12 to 0)
+    var isPm by remember(showDialog) { mutableStateOf(initialPair.first >= 12) }
+    var hour12 by remember(showDialog) {
+      val h = initialPair.first % 12
+      mutableStateOf(if (h == 0) 12 else h)
+    }
+    var minute by remember(showDialog) { mutableStateOf(initialPair.second) }
+    var hourText by remember(showDialog) { mutableStateOf(hour12.toString()) }
+    var minuteText by remember(showDialog) { mutableStateOf("%02d".format(Locale.US, minute)) }
+
+    val applyClock = { h24: Int, m: Int ->
+      val pm = h24 >= 12
+      val hMod = h24 % 12
+      val h12Val = if (hMod == 0) 12 else hMod
+      isPm = pm
+      hour12 = h12Val
+      minute = m.coerceIn(0, 59)
+      hourText = h12Val.toString()
+      minuteText = "%02d".format(Locale.US, minute)
+    }
+
+    AlertDialog(
+      onDismissRequest = { showDialog = false },
+      title = { Text("Seleccionar hora", fontWeight = FontWeight.ExtraBold) },
+      text = {
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+          val resolvedH24 = when {
+            isPm && hour12 < 12 -> hour12 + 12
+            !isPm && hour12 == 12 -> 0
+            else -> hour12
+          }
+          Text(
+            text = MovementTimeFormatter.formatDisplayTime12h(MovementTimeFormatter.formatHHmm(resolvedH24, minute))
+              ?: "Sin hora",
+            fontSize = 22.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = BluePrimaryDark
+          )
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            OutlinedTextField(
+              value = hourText,
+              onValueChange = { raw ->
+                val digits = raw.filter { it.isDigit() }.take(2)
+                hourText = digits
+                digits.toIntOrNull()?.let { parsed ->
+                  if (parsed in 1..12) hour12 = parsed
+                }
+              },
+              label = { Text("Hora (1-12)") },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+              singleLine = true,
+              modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+              value = minuteText,
+              onValueChange = { raw ->
+                val digits = raw.filter { it.isDigit() }.take(2)
+                minuteText = digits
+                digits.toIntOrNull()?.let { parsed ->
+                  if (parsed in 0..59) minute = parsed
+                }
+              },
+              label = { Text("Min (00-59)") },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+              singleLine = true,
+              modifier = Modifier.weight(1f)
+            )
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            FilterChip(
+              selected = !isPm,
+              onClick = { isPm = false },
+              label = { Text("a. m.", fontWeight = FontWeight.Bold) },
+              modifier = Modifier.weight(1f)
+            )
+            FilterChip(
+              selected = isPm,
+              onClick = { isPm = true },
+              label = { Text("p. m.", fontWeight = FontWeight.Bold) },
+              modifier = Modifier.weight(1f)
+            )
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            OutlinedButton(
+              onClick = {
+                val nowPair = MovementTimeFormatter.parseHourMinuteOrNull(MovementTimeFormatter.nowHHmm())
+                  ?: (12 to 0)
+                applyClock(nowPair.first, nowPair.second)
+              },
+              modifier = Modifier.weight(1f)
+            ) {
+              Text("Hora actual", fontSize = 12.sp)
+            }
+            if (allowClearToNull) {
+              OutlinedButton(
+                onClick = {
+                  onTimeSelected(null)
+                  showDialog = false
+                },
+                modifier = Modifier.weight(1f)
+              ) {
+                Text("Sin hora", fontSize = 12.sp)
+              }
+            }
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            val safeH12 = hourText.toIntOrNull()?.takeIf { it in 1..12 } ?: hour12
+            val safeMin = minuteText.toIntOrNull()?.takeIf { it in 0..59 } ?: minute
+            val h24 = when {
+              isPm && safeH12 < 12 -> safeH12 + 12
+              !isPm && safeH12 == 12 -> 0
+              else -> safeH12
+            }
+            onTimeSelected(MovementTimeFormatter.formatHHmm(h24, safeMin))
+            showDialog = false
+          }
+        ) {
+          Text("Aceptar", fontWeight = FontWeight.Bold)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showDialog = false }) {
+          Text("Cancelar")
+        }
+      }
+    )
   }
 }
 

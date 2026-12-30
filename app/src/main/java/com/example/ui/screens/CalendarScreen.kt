@@ -180,7 +180,9 @@ fun CalendarScreen(
           else -> false
         }
       }
-      val movs = state.movements.filter { it.date == dateIso }
+      val movs = state.movements
+        .filter { it.date == dateIso }
+        .sortedWith(com.example.domain.MovementTimeFormatter.RECENT_FIRST_COMPARATOR)
 
       map[d] = DayEventsBundle(
         dateIso = dateIso,
@@ -1122,8 +1124,9 @@ private fun SelectedDayDialog(
               ) {
                 Column(modifier = Modifier.weight(1f)) {
                   Text(mov.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                  val timePrefix = com.example.domain.MovementTimeFormatter.formatDisplayTime12h(mov.time)?.let { "$it • " } ?: ""
                   Text(
-                    "${mov.category} • $accName • ${FinancialEngine.movementTypeLabel(mov.type)}",
+                    "$timePrefix${mov.category} • $accName • ${FinancialEngine.movementTypeLabel(mov.type)}",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                   )

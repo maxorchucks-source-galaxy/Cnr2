@@ -3,16 +3,33 @@ package com.example.data.local
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import com.example.BuildConfig
+import com.example.data.security.AppLogger
+import com.example.data.security.DatabaseKeyManager
+import com.example.data.security.SecurityAuditLogger
+import com.example.domain.MovementTimeFormatter
 import java.io.File
+import net.sqlcipher.database.SQLiteDatabase as SqlCipherDatabase
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Fase 0 — Red de Seguridad:
- * Exporta un respaldo JSON completo al almacenamiento interno privado (context.filesDir)
- * antes de aplicar cualquier migración de Room y conserva los 2 últimos respaldos.
- * Si una migración falla, la base de datos original NO se borra y puede restaurarse
- * desde el respaldo pre-migración.
+ * Excepción explícita cuando falla el respaldo previo a una migración o reemplazo.
+ * Impide que Room migre o altere la base de datos sin red de seguridad verificada.
+ */
+class PreMigrationBackupException(
+  message: String,
+  cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
+/**
+ * Fase 0 + 6.2.32 — Red de Seguridad:
+ * Exporta un respaldo JSON completo y verificado al almacenamiento interno privado (`context.filesDir`)
+ * antes de aplicar cualquier migración de Room (tanto en SQLite plano como en BD cifrada con SQLCipher
+ * o `SQLCIPH1` en entorno debug/JVM) y conserva los 2 últimos respaldos.
+ *
+ * Nunca registra ni expone la passphrase de `DatabaseKeyManager`.
+ * Si el respaldo previo a una migración pendiente falla, NO se migra y los archivos quedan intactos.
  */
 object PreMigrationBackupManager {
 
@@ -24,6 +41,9 @@ object PreMigrationBackupManager {
   var lastMigrationError: String? = null
     private set
 
+  @Volatile
+  internal var testPreMigrationBackupFailureInjector: (() -> Unit)? = null
+
   fun recordMigrationError(message: String) {
     lastMigrationError = message
   }
@@ -32,11 +52,310 @@ object PreMigrationBackupManager {
     lastMigrationError = null
   }
 
+  private interface ReadOnlyDbSession : AutoCloseable {
+    val version: Int
+    fun rawQuery(sql: String): Cursor
+  }
+
+  private fun copyDbWithWalToTemp(dbFile: File, cacheDir: File, prefix: String): File {
+    val tempBase = File(cacheDir, "${prefix}_${System.nanoTime()}.db")
+    dbFile.copyTo(tempBase, overwrite = true)
+    val wal = File("${dbFile.absolutePath}-wal")
+    if (wal.exists()) wal.copyTo(File("${tempBase.absolutePath}-wal"), overwrite = true)
+    val shm = File("${dbFile.absolutePath}-shm")
+    if (shm.exists()) shm.copyTo(File("${tempBase.absolutePath}-shm"), overwrite = true)
+    return tempBase
+  }
+
+  private fun deleteTempDbAndSidecars(tempFile: File) {
+    runCatching { tempFile.delete() }
+    runCatching { File("${tempFile.absolutePath}-wal").delete() }
+    runCatching { File("${tempFile.absolutePath}-shm").delete() }
+  }
+
+  private fun <T> withReadOnlyDatabase(
+    context: Context,
+    dbName: String,
+    block: (ReadOnlyDbSession) -> T
+  ): T {
+    val appContext = context.applicationContext
+    val dbFile = appContext.getDatabasePath(dbName)
+    if (!dbFile.exists() || dbFile.length() == 0L) {
+      throw PreMigrationBackupException("No se encontró el archivo de base de datos ($dbName).")
+    }
+
+    // Caso A: SQLite en texto claro (legado previo a SQLCipher)
+    if (DatabaseKeyManager.isPlaintextSqliteFile(dbFile)) {
+      var plainDb: SQLiteDatabase? = null
+      var walTempCopy: File? = null
+      return try {
+        val openedDb = try {
+          SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+        } catch (roError: Exception) {
+          val walExists = File("${dbFile.absolutePath}-wal").exists()
+          if (!walExists) throw roError
+          val tempCopy = copyDbWithWalToTemp(dbFile, appContext.cacheDir, "premig_plain_wal")
+          walTempCopy = tempCopy
+          SQLiteDatabase.openDatabase(tempCopy.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+        }
+        plainDb = openedDb
+        val session = object : ReadOnlyDbSession {
+          override val version: Int get() = openedDb.version
+          override fun rawQuery(sql: String): Cursor = openedDb.rawQuery(sql, null)
+          override fun close() {
+            openedDb.close()
+          }
+        }
+        session.use(block)
+      } finally {
+        runCatching { plainDb?.close() }
+        walTempCopy?.let { deleteTempDbAndSidecars(it) }
+      }
+    }
+
+    // Caso B: SQLCIPH1 (solo entornos de prueba/debug JVM donde no hay JNI libsqlcipher.so)
+    if (DatabaseKeyManager.isJvmSealedFile(dbFile)) {
+      check(BuildConfig.DEBUG) {
+        "El formato SQLCIPH1 está restringido estrictamente a BuildConfig.DEBUG."
+      }
+      val passphrase = DatabaseKeyManager.getOrCreatePassphrase(appContext)
+      val tempPlain = File(appContext.cacheDir, "premig_ro_${System.nanoTime()}.db")
+      var tempDb: SQLiteDatabase? = null
+      return try {
+        DatabaseKeyManager.decryptJvmSealedFileToTempForDebug(dbFile, passphrase, tempPlain)
+        val openedTempDb = SQLiteDatabase.openDatabase(tempPlain.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+        tempDb = openedTempDb
+        val session = object : ReadOnlyDbSession {
+          override val version: Int get() = openedTempDb.version
+          override fun rawQuery(sql: String): Cursor = openedTempDb.rawQuery(sql, null)
+          override fun close() {
+            openedTempDb.close()
+          }
+        }
+        session.use(block)
+      } finally {
+        passphrase.fill(0)
+        runCatching { tempDb?.close() }
+        deleteTempDbAndSidecars(tempPlain)
+      }
+    }
+
+    // Caso C: Base de datos cifrada nativa con SQLCipher (producción Android)
+    if (!DatabaseKeyManager.isNativeSqlCipherAvailable(appContext)) {
+      throw PreMigrationBackupException(
+        "SQLCipher nativo no está disponible para leer la base de datos cifrada antes de migrar. Archivos conservados intactos."
+      )
+    }
+
+    val passphrase = DatabaseKeyManager.getOrCreatePassphrase(appContext)
+    var cipherDb: SqlCipherDatabase? = null
+    var walTempCopy: File? = null
+    return try {
+      val openedCipherDb = try {
+        val keyCopy = passphrase.clone()
+        try {
+          SqlCipherDatabase.openDatabase(
+            dbFile.absolutePath,
+            keyCopy,
+            null,
+            SqlCipherDatabase.OPEN_READONLY
+          )
+        } finally {
+          keyCopy.fill(0)
+        }
+      } catch (roError: Exception) {
+        val walExists = File("${dbFile.absolutePath}-wal").exists()
+        if (!walExists) throw roError
+        val tempCopy = copyDbWithWalToTemp(dbFile, appContext.cacheDir, "premig_cipher_wal")
+        walTempCopy = tempCopy
+        val keyCopy = passphrase.clone()
+        try {
+          SqlCipherDatabase.openDatabase(
+            tempCopy.absolutePath,
+            keyCopy,
+            null,
+            SqlCipherDatabase.OPEN_READWRITE
+          )
+        } finally {
+          keyCopy.fill(0)
+        }
+      }
+      cipherDb = openedCipherDb
+      val session = object : ReadOnlyDbSession {
+        override val version: Int get() = openedCipherDb.version
+        override fun rawQuery(sql: String): Cursor = openedCipherDb.rawQuery(sql, null)
+        override fun close() {
+          openedCipherDb.close()
+        }
+      }
+      session.use(block)
+    } finally {
+      passphrase.fill(0)
+      runCatching { cipherDb?.close() }
+      walTempCopy?.let { deleteTempDbAndSidecars(it) }
+    }
+  }
+
   /**
-   * Checks the on-disk SQLite version before Room opens/migrates the database.
-   * If the database exists and its version (1 until targetVersion) is older than [targetVersion],
-   * or if [forceBackup] is true, exports a full JSON snapshot to context.filesDir and retains
-   * the 2 most recent pre-migration backups.
+   * 6.2.32 — Verifica si la base de datos (cifrada o plana) requiere migración hacia [targetVersion].
+   * Si requiere migración (`1 until targetVersion`), genera y verifica un respaldo JSON completo
+   * en `context.filesDir` antes de permitir que Room abra/migre.
+   *
+   * Si el respaldo falla por cualquier causa, registra `lastMigrationError` y LANZA
+   * [PreMigrationBackupException] para abortar la migración conservando los archivos intactos.
+   */
+  fun ensurePreMigrationBackupBeforeMigration(
+    context: Context,
+    targetVersion: Int = FlujoControlDatabase.CURRENT_VERSION,
+    dbName: String = DB_NAME,
+    forceBackup: Boolean = false
+  ): File? {
+    val appContext = context.applicationContext
+    val dbFile = appContext.getDatabasePath(dbName)
+    if (!dbFile.exists() || dbFile.length() == 0L) return null
+
+    var attemptedFromVersion: Int? = null
+    return try {
+      withReadOnlyDatabase(appContext, dbName) { session ->
+        val currentVersion = session.version
+        attemptedFromVersion = currentVersion
+        if (!forceBackup && (currentVersion <= 0 || currentVersion >= targetVersion)) {
+          return@withReadOnlyDatabase null
+        }
+
+        testPreMigrationBackupFailureInjector?.invoke()
+
+        val expectedCounts = readCoreCounts(session)
+        val jsonContent = exportRawDatabaseToJson(
+          queryFn = { sql -> session.rawQuery(sql) },
+          fromVersion = currentVersion,
+          targetVersion = targetVersion
+        )
+        verifyExportedJsonSnapshot(jsonContent, expectedCounts)
+
+        val backupFile = writeAndRotateBackupFiles(
+          filesDir = appContext.filesDir,
+          fromVersion = currentVersion,
+          jsonContent = jsonContent
+        )
+        if (!backupFile.exists() || backupFile.length() <= 0L) {
+          throw PreMigrationBackupException("El archivo de respaldo pre-migración resultó vacío.")
+        }
+        AppLogger.i(
+          "PreMigrationBackup",
+          "Respaldo pre-migración verificado (v$currentVersion -> v$targetVersion): ${backupFile.name} (${backupFile.length()} bytes)"
+        )
+        clearMigrationError()
+        backupFile
+      }
+    } catch (e: Throwable) {
+      val versionLabel = attemptedFromVersion?.takeIf { it > 0 }?.let { "v$it → v$targetVersion" } ?: "→ v$targetVersion"
+      val msg = "No se pudo generar ni verificar el respaldo previo a la migración ($versionLabel). " +
+        "La migración se canceló y tu base de datos permanece intacta. (${e.message ?: e.javaClass.simpleName})"
+      recordMigrationError(msg)
+      AppLogger.e("PreMigrationBackup", msg, e)
+      SecurityAuditLogger.recordEvent(
+        "PRE_MIGRATION_BACKUP_FAILED",
+        "Migración abortada ($versionLabel) por fallo de respaldo previo: ${e.javaClass.simpleName}. Archivos intactos."
+      )
+      if (e is PreMigrationBackupException) throw e
+      throw PreMigrationBackupException(msg, e)
+    }
+  }
+
+  /**
+   * 6.2.32 — Genera y verifica un respaldo JSON interno completo de la BD actual
+   * (cifrada o plana) antes de reemplazarla por una base de datos importada (`.flujodb`).
+   */
+  fun createVerifiedJsonSnapshotOfCurrentDatabase(
+    context: Context,
+    dbName: String = DB_NAME
+  ): Pair<File, String> {
+    val appContext = context.applicationContext
+    val dbFile = appContext.getDatabasePath(dbName)
+    if (!dbFile.exists() || dbFile.length() == 0L) {
+      throw PreMigrationBackupException("No existe base de datos actual para respaldar.")
+    }
+    return try {
+      withReadOnlyDatabase(appContext, dbName) { session ->
+        val currentVersion = session.version.coerceAtLeast(1)
+        val expectedCounts = readCoreCounts(session)
+        val jsonContent = exportRawDatabaseToJson(
+          queryFn = { sql -> session.rawQuery(sql) },
+          fromVersion = currentVersion,
+          targetVersion = FlujoControlDatabase.CURRENT_VERSION
+        )
+        verifyExportedJsonSnapshot(jsonContent, expectedCounts)
+        val file = writeAndRotateBackupFiles(
+          filesDir = appContext.filesDir,
+          fromVersion = currentVersion,
+          jsonContent = jsonContent,
+          nowMillis = System.currentTimeMillis()
+        )
+        if (!file.exists() || file.length() <= 0L) {
+          throw PreMigrationBackupException("El respaldo previo al reemplazo resultó vacío.")
+        }
+        file to jsonContent
+      }
+    } catch (e: Throwable) {
+      if (e is PreMigrationBackupException) throw e
+      throw PreMigrationBackupException(
+        "No se pudo respaldar la base de datos actual antes de reemplazarla: ${e.message ?: e.javaClass.simpleName}",
+        e
+      )
+    }
+  }
+
+  private fun readCoreCounts(session: ReadOnlyDbSession): Map<String, Int> {
+    val counts = mutableMapOf<String, Int>()
+    for (table in listOf("accounts", "movements")) {
+      try {
+        session.rawQuery("SELECT COUNT(*) FROM `$table`").use { cursor ->
+          if (cursor.moveToFirst()) {
+            counts[table] = cursor.getInt(0)
+          }
+        }
+      } catch (_: Exception) {
+        // Older schema may not contain a table
+      }
+    }
+    return counts
+  }
+
+  private fun verifyExportedJsonSnapshot(jsonContent: String, expectedCounts: Map<String, Int>) {
+    if (jsonContent.isBlank()) {
+      throw PreMigrationBackupException("El contenido del respaldo JSON está vacío.")
+    }
+    val parsed = try {
+      JSONObject(jsonContent)
+    } catch (e: Exception) {
+      throw PreMigrationBackupException("El respaldo JSON generado no es válido.", e)
+    }
+    if (!parsed.has("version")) {
+      throw PreMigrationBackupException("El respaldo JSON generado carece de campo version.")
+    }
+    val accountsLen = parsed.optJSONArray("accounts")?.length() ?: 0
+    val movementsLen = parsed.optJSONArray("movements")?.length() ?: 0
+    expectedCounts["accounts"]?.let { expectedAcc ->
+      if (accountsLen != expectedAcc) {
+        throw PreMigrationBackupException(
+          "Conteo de cuentas inconsistente en respaldo previo (esperado=$expectedAcc, exportado=$accountsLen)."
+        )
+      }
+    }
+    expectedCounts["movements"]?.let { expectedMov ->
+      if (movementsLen != expectedMov) {
+        throw PreMigrationBackupException(
+          "Conteo de movimientos inconsistente en respaldo previo (esperado=$expectedMov, exportado=$movementsLen)."
+        )
+      }
+    }
+  }
+
+  /**
+   * Mantenido por retrocompatibilidad con `Phase0MigrationAndBackupTest`.
+   * Verifica la versión en disco antes de que Room abra/migre y exporta respaldo JSON rotado.
+   * Devuelve `null` si no aplica migración o si falla en modo no-estricto.
    */
   fun backupBeforeMigrationIfNeeded(
     context: Context,
@@ -44,26 +363,16 @@ object PreMigrationBackupManager {
     dbName: String = DB_NAME,
     forceBackup: Boolean = false
   ): File? {
-    val dbFile = context.getDatabasePath(dbName)
-    if (!dbFile.exists() || dbFile.length() == 0L) return null
-
-    var rawDb: SQLiteDatabase? = null
     return try {
-      rawDb = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
-      val currentVersion = rawDb.version
-      if (!forceBackup && (currentVersion <= 0 || currentVersion >= targetVersion)) {
-        return null
-      }
-      val jsonContent = exportRawDatabaseToJson(rawDb, currentVersion, targetVersion)
-      writeAndRotateBackupFiles(context.filesDir, currentVersion, jsonContent)
+      ensurePreMigrationBackupBeforeMigration(
+        context = context,
+        targetVersion = targetVersion,
+        dbName = dbName,
+        forceBackup = forceBackup
+      )
     } catch (e: Exception) {
-      com.example.data.security.AppLogger.w("PreMigrationBackup", "No se pudo exportar respaldo pre-migración de SQLite plano", e)
+      AppLogger.w("PreMigrationBackup", "No se pudo exportar respaldo pre-migración", e)
       null
-    } finally {
-      try {
-        rawDb?.close()
-      } catch (_: Exception) {
-      }
     }
   }
 
@@ -139,7 +448,7 @@ object PreMigrationBackupManager {
   }
 
   private fun exportRawDatabaseToJson(
-    db: SQLiteDatabase,
+    queryFn: (String) -> Cursor,
     fromVersion: Int,
     targetVersion: Int
   ): String {
@@ -153,7 +462,7 @@ object PreMigrationBackupManager {
 
     val isCentsSchema = fromVersion >= 4
 
-    root.put("accounts", exportTableSafely(db, "accounts") { c ->
+    root.put("accounts", exportTableSafely(queryFn, "accounts") { c ->
       JSONObject().apply {
         put("id", c.str("id"))
         put("name", c.str("name", "Cuenta"))
@@ -175,7 +484,7 @@ object PreMigrationBackupManager {
       }
     })
 
-    root.put("accountCategories", exportTableSafely(db, "account_categories") { c ->
+    root.put("accountCategories", exportTableSafely(queryFn, "account_categories") { c ->
       JSONObject().apply {
         put("id", c.str("id"))
         put("accountId", c.str("accountId"))
@@ -185,10 +494,11 @@ object PreMigrationBackupManager {
       }
     })
 
-    root.put("movements", exportTableSafely(db, "movements") { c ->
+    root.put("movements", exportTableSafely(queryFn, "movements") { c ->
       JSONObject().apply {
         put("id", c.str("id"))
         put("date", c.str("date"))
+        MovementTimeFormatter.sanitizeTimeOrNull(c.nullableStr("time"))?.let { put("time", it) }
         put("type", c.str("type", "EXPENSE"))
         put("amount", c.moneyVal("amount", isCentsSchema, 0.0))
         put("accountId", c.str("accountId"))
@@ -201,7 +511,7 @@ object PreMigrationBackupManager {
       }
     })
 
-    root.put("obligations", exportTableSafely(db, "obligations") { c ->
+    root.put("obligations", exportTableSafely(queryFn, "obligations") { c ->
       JSONObject().apply {
         put("id", c.str("id"))
         put("title", c.str("title", "Pago programado"))
@@ -233,14 +543,14 @@ object PreMigrationBackupManager {
       }
     })
 
-    root.put("budgets", exportTableSafely(db, "budgets") { c ->
+    root.put("budgets", exportTableSafely(queryFn, "budgets") { c ->
       JSONObject().apply {
         put("category", c.str("category"))
         put("monthlyLimit", c.moneyVal("monthlyLimit", isCentsSchema, 0.0))
       }
     })
 
-    root.put("goals", exportTableSafely(db, "goals") { c ->
+    root.put("goals", exportTableSafely(queryFn, "goals") { c ->
       JSONObject().apply {
         put("id", c.str("id"))
         put("name", c.str("name", "Meta"))
@@ -250,7 +560,7 @@ object PreMigrationBackupManager {
       }
     })
 
-    root.put("wishlist", exportTableSafely(db, "wishlist") { c ->
+    root.put("wishlist", exportTableSafely(queryFn, "wishlist") { c ->
       JSONObject().apply {
         put("id", c.str("id"))
         put("type", c.str("type", "WISHLIST"))
@@ -274,14 +584,14 @@ object PreMigrationBackupManager {
   }
 
   private fun exportTableSafely(
-    db: SQLiteDatabase,
+    queryFn: (String) -> Cursor,
     tableName: String,
     rowMapper: (Cursor) -> JSONObject
   ): JSONArray {
     val array = JSONArray()
     var cursor: Cursor? = null
     try {
-      cursor = db.rawQuery("SELECT * FROM `$tableName`", null)
+      cursor = queryFn("SELECT * FROM `$tableName`")
       while (cursor.moveToNext()) {
         array.put(rowMapper(cursor))
       }

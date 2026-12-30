@@ -51,7 +51,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
   }
 
   companion object {
-    const val CURRENT_VERSION = 11
+    const val CURRENT_VERSION = 12
 
     @Volatile
     private var INSTANCE: FlujoControlDatabase? = null
@@ -576,6 +576,28 @@ abstract class FlujoControlDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_11_12 = object : Migration(11, 12) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        runAuditedMigration(db, fromVersion = 11, toVersion = 12) { sqlDb ->
+          sqlDb.execSQL("ALTER TABLE `movements` ADD COLUMN `time` TEXT")
+        }
+      }
+    }
+
+    val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+      MIGRATION_1_2,
+      MIGRATION_2_3,
+      MIGRATION_3_4,
+      MIGRATION_4_5,
+      MIGRATION_5_6,
+      MIGRATION_6_7,
+      MIGRATION_7_8,
+      MIGRATION_8_9,
+      MIGRATION_9_10,
+      MIGRATION_10_11,
+      MIGRATION_11_12
+    )
+
     fun getDatabase(context: Context): FlujoControlDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE?.let { return@synchronized it }
@@ -583,9 +605,11 @@ abstract class FlujoControlDatabase : RoomDatabase() {
         AppLogger.initialize(appContext)
         val dbFile = appContext.getDatabasePath(PreMigrationBackupManager.DB_NAME)
 
-        // Fase 0: Exportar respaldo JSON automático interno antes de ejecutar cualquier migración de Room
-        if (DatabaseKeyManager.isPlaintextSqliteFile(dbFile)) {
-          PreMigrationBackupManager.backupBeforeMigrationIfNeeded(
+        // Fase 0 + 6.2.32: Respaldo JSON automático verificado ANTES de migrar (BD plana o cifrada).
+        // Si una migración está pendiente y el respaldo falla, lanza PreMigrationBackupException
+        // y NO abre/migra Room, preservando todos los archivos intactos en disco.
+        if (dbFile.exists() && dbFile.length() > 0L) {
+          PreMigrationBackupManager.ensurePreMigrationBackupBeforeMigration(
             context = appContext,
             targetVersion = CURRENT_VERSION
           )
@@ -603,7 +627,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
           PreMigrationBackupManager.DB_NAME
         )
           .openHelperFactory(encryptedFactory)
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
+          .addMigrations(*ALL_MIGRATIONS)
           .build()
 
         val verifiedInstance = try {
@@ -657,7 +681,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
         RECOVERY_DB_NAME
       )
         .openHelperFactory(encryptedFactory)
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
+        .addMigrations(*ALL_MIGRATIONS)
         .build()
 
       val categoriesToSave = if (bundle.accountCategories.isNotEmpty()) {
@@ -696,14 +720,15 @@ abstract class FlujoControlDatabase : RoomDatabase() {
      * Ronda 3 — Promoción de BD de recuperación a primaria:
      * Tras restaurar exitosamente en RECOVERY_DB_NAME, respalda automáticamente en JSON
      * antes de tocar el primario, cierra la instancia activa, renombra el archivo primario
-     * corrupto como .corrupto (con timestamp, NUNCA borrado), mueve/renombra los archivos de la BD
-     * de recuperación (db, shm, wal) sobre el archivo primario, e inicializa getDatabase(context)
-     * para que la app continúe en la rama normal de forma persistente.
+     * anterior con timestamp (`_corrupto_` o `_previo_`, NUNCA borrado), mueve/renombra los
+     * archivos de la BD de recuperación (db, shm, wal) sobre el archivo primario, e inicializa
+     * getDatabase(context) para que la app continúe en la rama normal de forma persistente.
      * Si la promoción falla en algún punto, reabre la BD de recuperación y avisa sin dejar a la app sin BD.
      */
     suspend fun promoteRecoveryDatabaseToPrimary(
       context: Context,
-      backupJsonToSave: String? = null
+      backupJsonToSave: String? = null,
+      previousFileSuffix: String = "corrupto"
     ): PromotionResult {
       val appContext = context.applicationContext
       AppLogger.initialize(appContext)
@@ -765,7 +790,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
 
         // 3. Renombrar el archivo primario original si existe (nunca borrado)
         if (primaryFile.exists()) {
-          val corruptTarget = File(primaryFile.parentFile, "${primaryFile.name}_corrupto_$timestamp")
+          val corruptTarget = File(primaryFile.parentFile, "${primaryFile.name}_${previousFileSuffix}_$timestamp")
           val renamedPrimary = primaryFile.renameTo(corruptTarget)
           if (!renamedPrimary) {
             primaryFile.copyTo(corruptTarget, overwrite = true)
@@ -857,7 +882,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
             RECOVERY_DB_NAME
           )
             .openHelperFactory(fallbackEncryptedFactory)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
+            .addMigrations(*ALL_MIGRATIONS)
             .build()
 
           fallbackDb.openHelper.writableDatabase

@@ -231,7 +231,7 @@ object InteractiveChartHelper {
 
       val movCatKey = FinancialEngine.normalizeCategoryKey(normalizeChartCategoryName(m.category))
       movCatKey == normalizedCategoryKey
-    }.sortedWith(compareByDescending<MovementEntity> { it.date }.thenByDescending { it.id })
+    }.sortedWith(MovementTimeFormatter.RECENT_FIRST_COMPARATOR)
 
     val totalCents = matched.sumOf { FinancialEngine.categorizeForMetrics(it, accountsById).amountCents }
     val accountFilterLabel = if (effectiveAccountId == "ALL") {

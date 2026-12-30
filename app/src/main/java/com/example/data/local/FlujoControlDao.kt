@@ -11,6 +11,7 @@ import com.example.data.security.AppLogger
 import com.example.domain.Cents
 import com.example.domain.FinancialEngine
 import com.example.domain.Money
+import com.example.domain.MovementTimeFormatter
 import com.example.domain.formatMxn
 import com.example.domain.toCents
 import java.time.format.DateTimeFormatter
@@ -96,11 +97,11 @@ interface FlujoControlDao {
   @Query("DELETE FROM account_categories")
   suspend fun clearCategories()
 
-  // --- Movements (Deterministic Ordering: date DESC, id DESC) ---
-  @Query("SELECT * FROM movements ORDER BY date DESC, id DESC")
+  // --- Movements (Deterministic Ordering: date DESC, timed before null, time DESC, id DESC) ---
+  @Query("SELECT * FROM movements ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC")
   fun getAllMovements(): Flow<List<MovementEntity>>
 
-  @Query("SELECT * FROM movements ORDER BY date DESC, id DESC")
+  @Query("SELECT * FROM movements ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC")
   suspend fun getAllMovementsList(): List<MovementEntity>
 
   suspend fun getAllMovementsSnapshot(): List<MovementEntity> = getAllMovementsList()
@@ -108,10 +109,10 @@ interface FlujoControlDao {
   @Query("SELECT * FROM movements WHERE id = :id LIMIT 1")
   suspend fun getMovementById(id: String): MovementEntity?
 
-  @Query("SELECT * FROM movements WHERE accountId = :accountId OR toAccountId = :accountId ORDER BY date DESC, id DESC")
+  @Query("SELECT * FROM movements WHERE accountId = :accountId OR toAccountId = :accountId ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC")
   suspend fun getMovementsForAccount(accountId: String): List<MovementEntity>
 
-  @Query("SELECT * FROM movements WHERE accountId = :accountId AND date >= :fromDate ORDER BY date DESC, id DESC")
+  @Query("SELECT * FROM movements WHERE accountId = :accountId AND date >= :fromDate ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC")
   suspend fun getMovementsForAccountSince(accountId: String, fromDate: String): List<MovementEntity>
 
   @Query(
@@ -121,7 +122,7 @@ interface FlujoControlDao {
       AND type = 'CREDIT_PAYMENT'
       AND date > :afterDate
       AND date <= :upToDate
-    ORDER BY date DESC, id DESC
+    ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC
     """
   )
   suspend fun getCreditPaymentsToAccountInWindow(
@@ -133,10 +134,10 @@ interface FlujoControlDao {
   @Query("SELECT COUNT(*) FROM movements WHERE accountId = :accountId OR toAccountId = :accountId")
   suspend fun countMovementsForAccount(accountId: String): Int
 
-  @Query("SELECT * FROM movements WHERE obligationId = :obligationId ORDER BY date DESC, id DESC")
+  @Query("SELECT * FROM movements WHERE obligationId = :obligationId ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC")
   suspend fun getMovementsForObligation(obligationId: String): List<MovementEntity>
 
-  @Query("SELECT * FROM movements WHERE goalId = :goalId ORDER BY date DESC, id DESC")
+  @Query("SELECT * FROM movements WHERE goalId = :goalId ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC")
   suspend fun getMovementsForGoal(goalId: String): List<MovementEntity>
 
   // --- SQL Aggregations & Paginated Filtering (Fase 2 Sección 4.6.4 & Fase 3 Sección 5.3.2) ---
@@ -181,7 +182,7 @@ interface FlujoControlDao {
       AND (:typeFilter = 'ALL' OR type = :typeFilter)
       AND (:categoryFilter = 'ALL' OR LOWER(TRIM(category)) = LOWER(TRIM(:categoryFilter)))
       AND (:searchQuery = '' OR LOWER(title) LIKE '%' || LOWER(:searchQuery) || '%' OR LOWER(category) LIKE '%' || LOWER(:searchQuery) || '%')
-    ORDER BY date DESC, id DESC
+    ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC
     LIMIT :limit OFFSET :offset
     """
   )
@@ -201,7 +202,7 @@ interface FlujoControlDao {
       AND (:typeFilter = 'ALL' OR :typeFilter = 'all' OR type = :typeFilter)
       AND (:categoryFilter = 'ALL' OR :categoryFilter = 'all' OR LOWER(TRIM(category)) = LOWER(TRIM(:categoryFilter)))
       AND (:searchQuery = '' OR LOWER(title) LIKE '%' || LOWER(:searchQuery) || '%' OR LOWER(category) LIKE '%' || LOWER(:searchQuery) || '%' OR LOWER(date) LIKE '%' || LOWER(:searchQuery) || '%')
-    ORDER BY date DESC, id DESC
+    ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC
     LIMIT :limit OFFSET :offset
     """
   )
@@ -885,7 +886,8 @@ interface FlujoControlDao {
     goalId: String,
     returnToAccountId: String? = null,
     transferToGoalId: String? = null,
-    todayIso: String = FinancialEngine.todayISO()
+    todayIso: String = FinancialEngine.todayISO(),
+    currentTimeHHmm: String = MovementTimeFormatter.nowHHmm()
   ) {
     val goal = getGoalById(goalId)
       ?: throw AccountingValidationException("La meta de ahorro no existe")
@@ -907,7 +909,8 @@ interface FlujoControlDao {
             accountId = targetAcc.id,
             goalId = goal.id,
             title = "Devolución de meta: ${goal.name}",
-            category = "Ahorro"
+            category = "Ahorro",
+            time = MovementTimeFormatter.sanitizeTimeOrNull(currentTimeHHmm) ?: MovementTimeFormatter.nowHHmm()
           )
           insertMovement(refundMov)
           updateAccount(targetAcc.copy(balanceCents = targetAcc.balanceCents + goal.savedCents))
@@ -951,7 +954,8 @@ interface FlujoControlDao {
     goal: GoalEntity,
     sourceAccountId: String? = null,
     allowOverdraft: Boolean = false,
-    todayIso: String = FinancialEngine.todayISO()
+    todayIso: String = FinancialEngine.todayISO(),
+    currentTimeHHmm: String = MovementTimeFormatter.nowHHmm()
   ) {
     val existing = getGoalById(goal.id)
     if (existing == null) {
@@ -969,7 +973,8 @@ interface FlujoControlDao {
           accountId = fromId,
           goalId = goal.id,
           title = "Aporte inicial: ${goal.name}",
-          category = "Ahorro"
+          category = "Ahorro",
+          time = MovementTimeFormatter.sanitizeTimeOrNull(currentTimeHHmm) ?: MovementTimeFormatter.nowHHmm()
         )
         addMovementTransaction(initialSavMov, allowOverdraft = allowOverdraft)
       } else {
@@ -1065,7 +1070,8 @@ interface FlujoControlDao {
     amountCents: Cents,
     paymentDateIso: String,
     category: String = "",
-    allowOverdraft: Boolean = false
+    allowOverdraft: Boolean = false,
+    paymentTimeHHmm: String = MovementTimeFormatter.nowHHmm()
   ): NonCreditDebtPaymentResult {
     val debtAcc = getAccountById(toDebtAccountId)
       ?: throw AccountingValidationException("La cuenta de deuda seleccionada no existe")
@@ -1101,7 +1107,8 @@ interface FlujoControlDao {
       toAccountId = toDebtAccountId,
       title = movTitle,
       category = catName,
-      obligationId = targetOb?.id
+      obligationId = targetOb?.id,
+      time = MovementTimeFormatter.sanitizeTimeOrNull(paymentTimeHHmm) ?: MovementTimeFormatter.nowHHmm()
     )
     addMovementTransaction(cleanMov, allowOverdraft = allowOverdraft)
 

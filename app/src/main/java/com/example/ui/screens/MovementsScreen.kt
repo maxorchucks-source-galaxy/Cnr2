@@ -393,7 +393,7 @@ fun MovementsScreen(
                   )
                 }
                 Text(
-                  text = "${mov.date} • ${FinancialEngine.movementTypeLabel(mov.type)}",
+                  text = "${com.example.domain.MovementTimeFormatter.formatDateAndTime(mov.date, mov.time)} • ${FinancialEngine.movementTypeLabel(mov.type)}",
                   fontSize = 12.sp,
                   color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

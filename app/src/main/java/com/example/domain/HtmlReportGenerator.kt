@@ -255,10 +255,13 @@ object HtmlReportGenerator {
     val accountMap = accounts.associateBy { it.id }
 
     val movJsonArray = org.json.JSONArray()
-    movements.sortedBy { it.date }.forEach { m ->
+    movements.sortedWith(MovementTimeFormatter.RECENT_FIRST_COMPARATOR.reversed()).forEach { m ->
       val obj = org.json.JSONObject()
       obj.put("id", m.id)
       obj.put("date", m.date)
+      val cleanTime = MovementTimeFormatter.sanitizeTimeOrNull(m.time)
+      obj.put("time", cleanTime ?: "")
+      obj.put("timeDisplay", MovementTimeFormatter.formatDisplayTime12h(cleanTime) ?: "")
       obj.put("type", m.type)
       obj.put("typeLabel", FinancialEngine.movementTypeLabel(m.type))
       obj.put("title", m.title)
@@ -1041,7 +1044,7 @@ object HtmlReportGenerator {
         const tr = document.createElement("tr");
 
         const tdDate = document.createElement("td");
-        tdDate.textContent = m.date;
+        tdDate.textContent = m.timeDisplay ? (m.date + " • " + m.timeDisplay) : m.date;
 
         const tdTitle = document.createElement("td");
         const strongTitle = document.createElement("strong");

@@ -311,7 +311,7 @@ class QuickMovementWidgetActivity : FragmentActivity() {
                 isSaving = isSaving,
                 dismissOnSave = false,
                 onDismiss = { if (!isSaving) finish() },
-                onSaveMovement = { date, type, amount, accountId, toAccountId, title, category ->
+                onSaveMovementWithTime = { date, time, type, amount, accountId, toAccountId, title, category ->
                   if (isSaving) return@MovementFormDialog
                   val validType = MovementType.fromRaw(type)
                   if (validType == null ||
@@ -339,7 +339,8 @@ class QuickMovementWidgetActivity : FragmentActivity() {
                       accountId = accountId,
                       toAccountId = toAccountId,
                       title = title,
-                      category = category
+                      category = category,
+                      time = time
                     )
                     isSaving = false
                     when (result) {
@@ -402,6 +403,7 @@ class QuickMovementWidgetActivity : FragmentActivity() {
       toAccountId: String?,
       title: String,
       category: String,
+      time: String? = com.example.domain.MovementTimeFormatter.nowHHmm(),
       onBeforeTransactionForTest: (suspend () -> Unit)? = null,
       refreshAfterSave: suspend (Context) -> Unit = { ctx ->
         FlujoQuickWidgetProvider.refreshAllWidgets(ctx)
@@ -422,6 +424,8 @@ class QuickMovementWidgetActivity : FragmentActivity() {
       return withContext(Dispatchers.IO + NonCancellable) {
         try {
           onBeforeTransactionForTest?.invoke()
+          val resolvedTime = com.example.domain.MovementTimeFormatter.sanitizeTimeOrNull(time)
+            ?: com.example.domain.MovementTimeFormatter.nowHHmm()
           val mov = MovementEntity(
             id = FinancialEngine.uid(),
             date = date.ifBlank { FinancialEngine.todayISO() },
@@ -432,7 +436,8 @@ class QuickMovementWidgetActivity : FragmentActivity() {
             title = FinancialValidation.sanitizeText(title, 120)
               .ifBlank { FinancialEngine.movementTypeLabel(validType.name) },
             category = FinancialValidation.sanitizeText(category, 60)
-              .ifBlank { "Otros gastos" }
+              .ifBlank { "Otros gastos" },
+            time = resolvedTime
           )
           dao.addMovementTransaction(mov, allowOverdraft = allowOverdraft)
           runCatching {
