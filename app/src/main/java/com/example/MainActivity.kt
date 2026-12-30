@@ -82,6 +82,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -103,11 +104,13 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -150,9 +153,13 @@ import com.example.data.local.ObligationEntity
 import com.example.data.security.AiCredentialsRepository
 import com.example.data.security.AppLogger
 import com.example.data.security.EncryptedBackupCodec
+import com.example.data.security.EncryptedDatabasePortableManager
 import com.example.data.security.ExportShareHelper
 import com.example.data.security.NotificationIdGenerator
 import com.example.data.security.SecurityAuditLogger
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import com.example.domain.AppScreen
 import com.example.domain.Cents
 import com.example.domain.FinancialEngine
@@ -206,9 +213,13 @@ class MainActivity : FragmentActivity() {
 
   private var pendingFileContent: String? = null
   private var pendingBinaryFileContent: ByteArray? = null
+  private var pendingTempFileToExport: File? = null
   private var pendingExportFileName: String? = null
   private var pendingExportMimeType: String? = null
   internal var onBackupFilePicked: ((String) -> Unit)? = null
+  internal var onEncryptedDbFilePicked: ((File) -> Unit)? = null
+  private var pendingImportCandidateFile: File? = null
+  private var pendingImportPasswordChars: CharArray? = null
   internal var restoreInitiatedFromErrorScreen: Boolean = false
 
   internal var customResolveExportActivityForTests: ((Intent) -> ComponentName?)? = null
@@ -216,6 +227,15 @@ class MainActivity : FragmentActivity() {
   internal var customLaunchRestoreForTests: ((Array<String>) -> Unit)? = null
   internal var lastExportFeedbackForTests: String? = null
   internal var lastSharedIntentForTests: Intent? = null
+
+  private fun cleanupPendingEncryptedDbImport() {
+    pendingImportPasswordChars?.fill('\u0000')
+    pendingImportPasswordChars = null
+    pendingImportCandidateFile?.let { f ->
+      runCatching { f.delete() }
+    }
+    pendingImportCandidateFile = null
+  }
 
   private fun resolveSavedDocumentLocationDescription(uri: Uri, fallbackFileName: String): String {
     val displayName = runCatching {
@@ -242,18 +262,22 @@ class MainActivity : FragmentActivity() {
   private fun handleCreateDocumentUriResult(uri: Uri?, explicitResultCode: Int? = null) {
     val binaryToWrite = pendingBinaryFileContent
     val contentToWrite = pendingFileContent
+    val tempFileToExport = pendingTempFileToExport
     val fileName = pendingExportFileName ?: "documento"
     val mimeType = pendingExportMimeType ?: "application/octet-stream"
     pendingBinaryFileContent = null
     pendingFileContent = null
+    pendingTempFileToExport = null
     pendingExportFileName = null
     pendingExportMimeType = null
 
     if (explicitResultCode != null && explicitResultCode != Activity.RESULT_OK) {
+      tempFileToExport?.let { runCatching { it.delete() } }
       AppLogger.i("ExportDoc", "Selector de exportación cancelado por el usuario (resultCode=$explicitResultCode) para $fileName")
       return
     }
-    if (uri == null || (binaryToWrite == null && contentToWrite == null)) {
+    if (uri == null || (binaryToWrite == null && contentToWrite == null && tempFileToExport == null)) {
+      tempFileToExport?.let { runCatching { it.delete() } }
       AppLogger.i("ExportDoc", "Selector de exportación cancelado o sin URI de destino para $fileName")
       return
     }
@@ -263,18 +287,25 @@ class MainActivity : FragmentActivity() {
         val output = contentResolver.openOutputStream(uri)
           ?: throw IOException("contentResolver.openOutputStream devolvió null para $uri")
         output.use { os ->
-          if (binaryToWrite != null) {
-            os.write(binaryToWrite)
-          } else {
-            os.write(contentToWrite!!.toByteArray(Charsets.UTF_8))
+          when {
+            tempFileToExport != null -> {
+              FileInputStream(tempFileToExport).use { input ->
+                input.copyTo(os, bufferSize = 16 * 1024)
+              }
+            }
+            binaryToWrite != null -> os.write(binaryToWrite)
+            else -> os.write(contentToWrite!!.toByteArray(Charsets.UTF_8))
           }
           os.flush()
         }
         val locationLabel = resolveSavedDocumentLocationDescription(uri, fileName)
-        val successMsg = if (mimeType == WishlistExcelExporter.XLSX_MIME_TYPE) {
-          "Excel guardado en: $locationLabel"
-        } else {
-          "Archivo guardado en: $locationLabel"
+        val successMsg = when {
+          fileName.endsWith(EncryptedDatabasePortableManager.FILE_EXTENSION, ignoreCase = true) ->
+            "Base de datos cifrada guardada en: $locationLabel"
+          mimeType == WishlistExcelExporter.XLSX_MIME_TYPE ->
+            "Excel guardado en: $locationLabel"
+          else ->
+            "Archivo guardado en: $locationLabel"
         }
         AppLogger.i("ExportDoc", "Exportación completada con éxito: $fileName ($mimeType)")
         withContext(Dispatchers.Main) {
@@ -292,6 +323,8 @@ class MainActivity : FragmentActivity() {
           lastExportFeedbackForTests = msg
           Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
         }
+      } finally {
+        tempFileToExport?.let { runCatching { it.delete() } }
       }
     }
   }
@@ -389,6 +422,56 @@ class MainActivity : FragmentActivity() {
             Toast.makeText(
               this@MainActivity,
               "No se pudo leer el archivo seleccionado",
+              Toast.LENGTH_LONG
+            ).show()
+          }
+        }
+      }
+    }
+
+  private val openEncryptedDbDocumentLauncher =
+    registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+      if (uri == null) {
+        AppLogger.i("EncryptedDbImport", "Selector de .flujodb cancelado por el usuario")
+        return@registerForActivityResult
+      }
+      lifecycleScope.launch(Dispatchers.IO) {
+        val destFile = File(cacheDir, "import_candidate_${System.nanoTime()}${EncryptedDatabasePortableManager.FILE_EXTENSION}")
+        try {
+          val maxBytes = 100L * 1024L * 1024L
+          var totalRead = 0L
+          val input = contentResolver.openInputStream(uri)
+            ?: throw IOException("No se pudo abrir el archivo seleccionado.")
+          input.use { ins ->
+            FileOutputStream(destFile).use { outs ->
+              val buffer = ByteArray(16 * 1024)
+              while (true) {
+                val read = ins.read(buffer)
+                if (read == -1) break
+                totalRead += read
+                if (totalRead > maxBytes) {
+                  throw IllegalArgumentException("El archivo excede el tamaño máximo permitido (100 MB).")
+                }
+                outs.write(buffer, 0, read)
+              }
+              outs.flush()
+            }
+          }
+          if (totalRead <= 0L) {
+            throw IllegalArgumentException("El archivo seleccionado está vacío.")
+          }
+          withContext(Dispatchers.Main) {
+            cleanupPendingEncryptedDbImport()
+            pendingImportCandidateFile = destFile
+            onEncryptedDbFilePicked?.invoke(destFile)
+          }
+        } catch (e: Exception) {
+          runCatching { destFile.delete() }
+          AppLogger.e("EncryptedDbImport", "Error al leer .flujodb (${e.javaClass.simpleName})", e)
+          withContext(Dispatchers.Main) {
+            Toast.makeText(
+              this@MainActivity,
+              e.message ?: "No se pudo leer el archivo .flujodb seleccionado.",
               Toast.LENGTH_LONG
             ).show()
           }
@@ -709,12 +792,28 @@ class MainActivity : FragmentActivity() {
         return@setContent
       }
 
+      key(dbRetryKey) {
       val factory = remember(database) { MainViewModelFactory(database.dao(), applicationContext) }
-      val vm: MainViewModel = viewModel(factory = factory)
+      val vm: MainViewModel = viewModel(key = "flujo_main_vm_$dbRetryKey", factory = factory)
       val state by vm.uiState.collectAsStateWithLifecycle()
 
       var pendingEncryptedBackupPayload by remember { mutableStateOf<String?>(null) }
       var decryptPasswordInput by remember { mutableStateOf("") }
+      var pendingEncryptedDbFile by remember { mutableStateOf<File?>(null) }
+      var encryptedDbImportPasswordInput by remember { mutableStateOf("") }
+      var encryptedDbImportPreview by remember { mutableStateOf<EncryptedDatabasePortableManager.EncryptedDbImportPreview?>(null) }
+      var isProcessingEncryptedDb by remember { mutableStateOf(false) }
+
+      DisposableEffect(Unit) {
+        onEncryptedDbFilePicked = { pickedFile ->
+          encryptedDbImportPasswordInput = ""
+          encryptedDbImportPreview = null
+          pendingEncryptedDbFile = pickedFile
+        }
+        onDispose {
+          onEncryptedDbFilePicked = null
+        }
+      }
 
       // Biometric lock state
       val biometricEnabled = state.securitySettings.biometricLockEnabled
@@ -993,6 +1092,39 @@ class MainActivity : FragmentActivity() {
                     Toast.LENGTH_LONG
                   ).show()
                 }
+            },
+            onExportEncryptedDatabase = { passwordChars ->
+              if (isProcessingEncryptedDb) {
+                passwordChars.fill('\u0000')
+              } else {
+                isProcessingEncryptedDb = true
+                lifecycleScope.launch {
+                  try {
+                    val result = EncryptedDatabasePortableManager.exportEncryptedDatabaseToTempFile(
+                      context = applicationContext,
+                      password = passwordChars
+                    )
+                    saveTempBinaryFile(
+                      fileName = result.suggestedFileName,
+                      tempFile = result.tempFile,
+                      mimeType = EncryptedDatabasePortableManager.MIME_TYPE
+                    )
+                  } catch (e: Throwable) {
+                    AppLogger.e("EncryptedDbExport", "Fallo al exportar BD cifrada (${e.javaClass.simpleName})", e)
+                    Toast.makeText(
+                      this@MainActivity,
+                      e.message ?: "No se pudo exportar la base de datos cifrada.",
+                      Toast.LENGTH_LONG
+                    ).show()
+                  } finally {
+                    passwordChars.fill('\u0000')
+                    isProcessingEncryptedDb = false
+                  }
+                }
+              }
+            },
+            onImportEncryptedDatabase = {
+              launchEncryptedDbDocumentPicker()
             }
           )
 
@@ -1047,7 +1179,218 @@ class MainActivity : FragmentActivity() {
               }
             )
           }
+
+          pendingEncryptedDbFile?.let { candidateFile ->
+            if (encryptedDbImportPreview == null) {
+              AlertDialog(
+                onDismissRequest = {
+                  if (!isProcessingEncryptedDb) {
+                    encryptedDbImportPasswordInput = ""
+                    pendingEncryptedDbFile = null
+                    cleanupPendingEncryptedDbImport()
+                  }
+                },
+                title = {
+                  Text("Desbloquear base de datos cifrada (.flujodb)", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                },
+                text = {
+                  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                      "Ingresa la contraseña con la que se exportó este archivo. Se verificará integridad, versión de esquema y tablas antes de tocar tu base de datos actual.",
+                      fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                      value = encryptedDbImportPasswordInput,
+                      onValueChange = { encryptedDbImportPasswordInput = it },
+                      label = { Text("Contraseña del archivo .flujodb") },
+                      visualTransformation = PasswordVisualTransformation(),
+                      singleLine = true,
+                      enabled = !isProcessingEncryptedDb,
+                      modifier = Modifier.fillMaxWidth().testTag("import_encrypted_db_password_input")
+                    )
+                    if (isProcessingEncryptedDb) {
+                      Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                      ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text("Validando integridad y esquema...", fontSize = 11.sp)
+                      }
+                    }
+                  }
+                },
+                confirmButton = {
+                  Button(
+                    enabled = encryptedDbImportPasswordInput.isNotEmpty() && !isProcessingEncryptedDb,
+                    modifier = Modifier.testTag("confirm_inspect_encrypted_db_btn"),
+                    onClick = {
+                      val passChars = encryptedDbImportPasswordInput.toCharArray()
+                      encryptedDbImportPasswordInput = ""
+                      val passRetained = passChars.clone()
+                      isProcessingEncryptedDb = true
+                      lifecycleScope.launch {
+                        try {
+                          val preview = EncryptedDatabasePortableManager.inspectEncryptedDatabaseFile(
+                            context = applicationContext,
+                            candidateFile = candidateFile,
+                            password = passChars
+                          )
+                          pendingImportPasswordChars?.fill('\u0000')
+                          pendingImportPasswordChars = passRetained
+                          encryptedDbImportPreview = preview
+                        } catch (e: Throwable) {
+                          passRetained.fill('\u0000')
+                          AppLogger.w("EncryptedDbImport", "Validación rechazada (${e.javaClass.simpleName})", e)
+                          Toast.makeText(
+                            this@MainActivity,
+                            e.message ?: "No se pudo validar el archivo .flujodb. Tu base de datos actual no se modificó.",
+                            Toast.LENGTH_LONG
+                          ).show()
+                        } finally {
+                          passChars.fill('\u0000')
+                          isProcessingEncryptedDb = false
+                        }
+                      }
+                    }
+                  ) {
+                    Text("Verificar archivo", fontWeight = FontWeight.Bold)
+                  }
+                },
+                dismissButton = {
+                  TextButton(
+                    enabled = !isProcessingEncryptedDb,
+                    onClick = {
+                      encryptedDbImportPasswordInput = ""
+                      pendingEncryptedDbFile = null
+                      cleanupPendingEncryptedDbImport()
+                    }
+                  ) {
+                    Text("Cancelar")
+                  }
+                }
+              )
+            }
+          }
+
+          encryptedDbImportPreview?.let { preview ->
+            val candidateFile = pendingEncryptedDbFile
+            val dateRangeLabel = when {
+              preview.minDate != null && preview.maxDate != null -> "${preview.minDate} a ${preview.maxDate}"
+              preview.minDate != null -> preview.minDate
+              else -> "Sin movimientos"
+            }
+            AlertDialog(
+              onDismissRequest = {
+                if (!isProcessingEncryptedDb) {
+                  encryptedDbImportPreview = null
+                  pendingEncryptedDbFile = null
+                  cleanupPendingEncryptedDbImport()
+                }
+              },
+              title = {
+                Text("Confirmar importación de base de datos", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+              },
+              text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                  Text(
+                    text = "Archivo verificado con éxito (integridad OK):",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                  )
+                  Text(
+                    text = "• Esquema: v${preview.schemaVersion}" +
+                      (if (preview.schemaVersion < FlujoControlDatabase.CURRENT_VERSION) " (se migrará a v${FlujoControlDatabase.CURRENT_VERSION} en recuperación)" else "") + "\n" +
+                      "• Cuentas: ${preview.accountsCount}\n" +
+                      "• Movimientos: ${preview.movementsCount}\n" +
+                      "• Obligaciones / Metas / Deseos: ${preview.obligationsCount} / ${preview.goalsCount} / ${preview.wishlistCount}\n" +
+                      "• Rango de fechas: $dateRangeLabel\n" +
+                      "• Disponible hoy: ${FinancialEngine.money(preview.liquidBalanceCents / 100.0)}\n" +
+                      "• Deuda total: ${FinancialEngine.money(preview.debtBalanceCents / 100.0)}",
+                    fontSize = 12.sp
+                  )
+                  Text(
+                    text = "Al confirmar, se creará primero un respaldo automático de tu BD actual, se importará en recuperación y se promoverá conservando tu archivo anterior renombrado.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                  )
+                  if (isProcessingEncryptedDb) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                      CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                      Text("Respaldando, importando y verificando...", fontSize = 11.sp)
+                    }
+                  }
+                }
+              },
+              confirmButton = {
+                Button(
+                  enabled = !isProcessingEncryptedDb && candidateFile != null,
+                  modifier = Modifier.testTag("confirm_import_encrypted_db_btn"),
+                  onClick = {
+                    val fileToImport = candidateFile ?: return@Button
+                    val retainedPwd = pendingImportPasswordChars?.clone()
+                    if (retainedPwd == null) {
+                      Toast.makeText(
+                        this@MainActivity,
+                        "La sesión de contraseña expiró. Selecciona el archivo nuevamente.",
+                        Toast.LENGTH_LONG
+                      ).show()
+                      encryptedDbImportPreview = null
+                      pendingEncryptedDbFile = null
+                      cleanupPendingEncryptedDbImport()
+                      return@Button
+                    }
+                    isProcessingEncryptedDb = true
+                    lifecycleScope.launch {
+                      try {
+                        val importRes = EncryptedDatabasePortableManager.importEncryptedDatabaseAndPromote(
+                          context = applicationContext,
+                          candidateFile = fileToImport,
+                          password = retainedPwd,
+                          expectedPreview = preview
+                        )
+                        when (importRes) {
+                          is EncryptedDatabasePortableManager.EncryptedDbImportResult.Success -> {
+                            encryptedDbImportPreview = null
+                            pendingEncryptedDbFile = null
+                            cleanupPendingEncryptedDbImport()
+                            val msg = "Base de datos importada (${importRes.accountsCount} cuentas, ${importRes.movementsCount} movimientos)." +
+                              (importRes.previousPrimaryBackupName?.let { " Copia anterior: $it." } ?: "")
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                            dbRetryKey += 1
+                          }
+                          is EncryptedDatabasePortableManager.EncryptedDbImportResult.Failed -> {
+                            Toast.makeText(this@MainActivity, importRes.reason, Toast.LENGTH_LONG).show()
+                          }
+                        }
+                      } finally {
+                        retainedPwd.fill('\u0000')
+                        isProcessingEncryptedDb = false
+                      }
+                    }
+                  }
+                ) {
+                  Text("Reemplazar base de datos", fontWeight = FontWeight.Bold)
+                }
+              },
+              dismissButton = {
+                TextButton(
+                  enabled = !isProcessingEncryptedDb,
+                  onClick = {
+                    encryptedDbImportPreview = null
+                    pendingEncryptedDbFile = null
+                    cleanupPendingEncryptedDbImport()
+                  }
+                ) {
+                  Text("Cancelar")
+                }
+              }
+            )
+          }
         }
+      }
       }
     }
   }
@@ -1063,6 +1406,9 @@ class MainActivity : FragmentActivity() {
   }
 
   override fun onDestroy() {
+    cleanupPendingEncryptedDbImport()
+    pendingTempFileToExport?.let { runCatching { it.delete() } }
+    pendingTempFileToExport = null
     AppLogger.stopNetworkMonitor()
     super.onDestroy()
   }
@@ -1308,6 +1654,64 @@ class MainActivity : FragmentActivity() {
     }
   }
 
+  internal fun saveTempBinaryFile(
+    fileName: String,
+    tempFile: File,
+    mimeType: String = EncryptedDatabasePortableManager.MIME_TYPE
+  ) {
+    if (!tempFile.exists() || tempFile.length() == 0L) {
+      runCatching { tempFile.delete() }
+      Toast.makeText(this, "El archivo temporal para exportar está vacío.", Toast.LENGTH_LONG).show()
+      return
+    }
+    pendingFileContent = null
+    pendingBinaryFileContent = null
+    pendingTempFileToExport?.let { runCatching { it.delete() } }
+    pendingTempFileToExport = tempFile
+    pendingExportFileName = fileName
+    pendingExportMimeType = mimeType
+    try {
+      val override = customLaunchExportForTests
+      if (override != null) {
+        override.invoke(fileName, mimeType)
+      } else {
+        createFlujoDocumentLauncher.launch(fileName)
+      }
+    } catch (e: ActivityNotFoundException) {
+      pendingTempFileToExport = null
+      pendingExportFileName = null
+      pendingExportMimeType = null
+      runCatching { tempFile.delete() }
+      val noManagerMsg = "Tu teléfono no tiene un gestor de archivos disponible para guardar $fileName."
+      lastExportFeedbackForTests = noManagerMsg
+      Toast.makeText(this, noManagerMsg, Toast.LENGTH_LONG).show()
+    } catch (e: Exception) {
+      pendingTempFileToExport = null
+      pendingExportFileName = null
+      pendingExportMimeType = null
+      runCatching { tempFile.delete() }
+      val errMsg = "No se pudo abrir el selector de archivos: ${e.localizedMessage ?: "error inesperado"}"
+      lastExportFeedbackForTests = errMsg
+      Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
+    }
+  }
+
+  internal fun launchEncryptedDbDocumentPicker() {
+    val mimeTypes = arrayOf("application/octet-stream", "*/*")
+    try {
+      openEncryptedDbDocumentLauncher.launch(mimeTypes)
+    } catch (e: ActivityNotFoundException) {
+      Toast.makeText(
+        this,
+        "Tu teléfono no tiene un gestor de archivos disponible para seleccionar el archivo .flujodb.",
+        Toast.LENGTH_LONG
+      ).show()
+    } catch (e: Exception) {
+      AppLogger.e("EncryptedDbImport", "Fallo al abrir selector .flujodb (${e.javaClass.simpleName})", e)
+      Toast.makeText(this, "No se pudo abrir el selector de archivos.", Toast.LENGTH_SHORT).show()
+    }
+  }
+
   internal fun shareDocumentFile(fileName: String, content: String, mimeType: String) {
     AppLogger.i("ShareExport", "Preparando compartición directa para $fileName ($mimeType)")
     lifecycleScope.launch(Dispatchers.IO) {
@@ -1485,7 +1889,9 @@ fun FlujoControlNativeApp(
   onScheduleNotification: (title: String, message: String, delaySeconds: Long) -> Unit,
   onSyncObligationReminders: (List<ObligationEntity>) -> Unit = {},
   onToggleQuickAddNotification: (Boolean) -> Unit = { vm.setQuickAddNotificationEnabled(it) },
-  onPickAutoBackupFolder: () -> Unit = {}
+  onPickAutoBackupFolder: () -> Unit = {},
+  onExportEncryptedDatabase: ((CharArray) -> Unit)? = null,
+  onImportEncryptedDatabase: (() -> Unit)? = null
 ) {
   val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
   val scope = rememberCoroutineScope()
@@ -2163,7 +2569,9 @@ fun FlujoControlNativeApp(
               }
             },
             onLoadDemo = { vm.loadDemo() },
-            onResetAll = { vm.resetAll() }
+            onResetAll = { vm.resetAll() },
+            onExportEncryptedDatabase = onExportEncryptedDatabase,
+            onImportEncryptedDatabase = onImportEncryptedDatabase
           )
 
           AppScreen.CATEGORY_MANAGER -> CategoryManagerScreen(
@@ -2261,7 +2669,9 @@ fun FlujoControlNativeApp(
               vm.exportCsvAsync { csv ->
                 onSaveDocumentFile("flujocontrol_movimientos_${FinancialEngine.todayISO()}.csv", csv, "text/csv")
               }
-            }
+            },
+            onExportEncryptedDatabase = onExportEncryptedDatabase,
+            onImportEncryptedDatabase = onImportEncryptedDatabase
           )
                   }
                 }
@@ -2404,7 +2814,7 @@ fun FlujoControlNativeApp(
       onDeleteMovement = { movId ->
         vm.deleteMovement(movId)
       },
-      onSaveMovement = { date, type, amount, accountId, toAccountId, title, category ->
+      onSaveMovementWithTime = { date, time, type, amount, accountId, toAccountId, title, category ->
         val currentEditing = editingMovement
         if (currentEditing != null) {
           vm.updateMovement(
@@ -2415,7 +2825,9 @@ fun FlujoControlNativeApp(
             accountId = accountId,
             toAccountId = toAccountId,
             title = title,
-            category = category
+            category = category,
+            time = time,
+            updateTimeExplicitly = true
           )
         } else {
           vm.addMovement(
@@ -2425,7 +2837,8 @@ fun FlujoControlNativeApp(
             accountId = accountId,
             toAccountId = toAccountId,
             title = title,
-            category = category
+            category = category,
+            time = time
           )
         }
       }

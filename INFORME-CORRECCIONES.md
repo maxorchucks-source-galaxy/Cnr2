@@ -2795,3 +2795,59 @@ Configuration cache entry reused.
 3. En **Gráficos → Ranking de Categorías de Mayor a Menor**, tocar **“Alimentación”** (u otra categoría): confirmar que solo lista sus movimientos del mismo periodo/flujo/cuenta, más reciente primero (sin horas), sumando exactamente el total de la tarjeta; tocar una fila para editar y volver conservando la posición.
 4. Activar **Ocultar saldos** (ojo en Inicio o switch en Ajustes): confirmar que los **4 widgets** (Compacto, Rápido, Resumen, Insights + mini-gráfica) se enmascaran de inmediato con `$ ••••••` manteniendo visibles etiquetas, fechas, divisas y botones rápidos (el formulario rápido no enmascara lo que tecleas).
 5. En **Ajustes → Tema y apariencia → Estilo (Skin) de Widgets**, personalizar colores por parte (fondo, superficie, textos, positivo/negativo, acento, botones, borde, barras), revisar vista previa en vivo y aviso de contraste bajo, alternar a un preset comprobando que no se borran los personalizados, probar **Restablecer** y validar esquinas redondeadas en los widgets del launcher.
+
+---
+
+## 38. Hora en movimientos y exportación/importación de base de datos cifrada (`v6.2.32` / `code 42` / BD `v12`)
+
+### 38.1 Resumen de cambios
+
+- **Versión y BD (`app/build.gradle.kts`, `FlujoControlDatabase.kt`, `12.json`):** `versionCode = 42`, `versionName = "6.2.32"`, Room **`CURRENT_VERSION = 12`** con migración estrictamente aditiva `MIGRATION_11_12` (`ALTER TABLE \`movements\` ADD COLUMN \`time\` TEXT`, auditada vía `runAuditedMigration` y registrada en los **3** builders de Room mediante `ALL_MIGRATIONS`). Esquema exportado `app/schemas/com.example.data.local.FlujoControlDatabase/12.json` generado y validado contra SQLite real (Python `sqlite3`). *Nota: el `identityHash` (`50296a44812758d8920aa03e07c66e8e`) es un MD5 determinístico del esquema v12; KSP/Room confirmará o actualizará ese hash automáticamente al compilar con Gradle en Android Studio.*
+- **Red de seguridad pre-migración para BD cifrada (`PreMigrationBackupManager.kt`, `DatabaseKeyManager.kt`):** Se habilitó respaldo JSON completo y verificado desde bases de datos cifradas (SQLCipher nativo en Android, `SQLCIPH1` en debug/JVM y SQLite plano legado) en solo lectura (con respaldo en copia temporal `db + wal + shm` si `OPEN_READONLY` encuentra recuperación WAL pendiente, sin mutar jamás el archivo original), exportando `movements.time`, validando JSON y conteos de `accounts`/`movements`, y reteniendo los 2 últimos respaldos. Si una migración pendiente no logra respaldarse y verificarse, lanza `PreMigrationBackupException`, registra `lastMigrationError` y **aborta la migración** preservando intactos los archivos en disco.
+- **Hora en movimientos (`MovementTimeFormatter.kt`, `Entities.kt`, `EntityMoneyAdapters.kt`, `FlujoControlDao.kt`, `Dialogs.kt`, `MainViewModel.kt`, `QuickMovementWidgetActivity.kt`, `NotificationActionReceiver.kt`, `MainActivity.kt`):**
+  - Nueva columna nullable `time` (`HH:mm` persistido, `h:mm a. m./p. m.` visible). Movimientos antiguos quedan en `null` (solo fecha o `"Sin hora"` en detalle/formulario); **nunca** se inventa `00:00`.
+  - Reloj inyectable `MovementTimeFormatter.currentTimeProvider` para pruebas deterministas.
+  - `FlujoTimePickerField` integrado en `MovementFormDialog`: en creación precarga la hora actual (si no se edita manualmente y la fecha es hoy, guarda la hora exacta del momento de guardar; si se edita a mano, respeta la elección incluso en fechas pasadas); en edición conserva la hora original (incluido `null`) salvo cambio manual.
+  - Cobertura de todas las rutas que crean `MovementEntity`: formulario manual (`MainActivity` + `MainViewModel.addMovement`/`updateMovement`), widget rápido (`QuickMovementWidgetActivity`), respuesta en línea de notificación (`NotificationActionReceiver`), confirmación de obligación (`confirmObligation` en ramas `CREDIT_PAYMENT` e `INCOME`/`EXPENSE` con la hora de confirmación), abono/pago de tarjeta y deuda (`payNonCreditDebtTransaction`), aporte a meta (`depositToGoal`), aporte inicial y devolución de meta (`saveGoalWithInitialDepositTransaction`, `deleteGoalSafeTransaction`), ajuste de conciliación (`adjustAccountBalance`), compra de preventa/deseo (`acquireWishlistItem`) y movimientos demo (`loadDemo`).
+  - Orden determinista mismo día (`ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC`) en las 8 consultas de `FlujoControlDao.kt` y `MovementTimeFormatter.RECENT_FIRST_COMPARATOR` en Kotlin (`CalendarScreen`, `InteractiveChartModels`, `HtmlReportGenerator`, `BackupAndAiHelper`).
+- **Visualización y exportaciones con hora:** Actualizados `MovementsScreen.kt`, `DashboardScreen.kt`, `CalendarScreen.kt`, `AccountCarouselComponents.kt`, `ChartsScreen.kt` (ranking drilldown + `contentDescription`), CSV (`buildCsvContent` agrega columna `Hora`, vacía cuando es `null`), `HtmlReportGenerator.kt` (`time`/`timeDisplay`), `BackupAndAiHelper.kt` (`exportBackupJson`, `parseBackupJson` retrocompatible sin `time` → `null`, `buildCopilotContext`).
+- **Base de datos cifrada portable `.flujodb` (`EncryptedDatabasePortableManager.kt`, `DataAndSettingsScreens.kt`, `MainActivity.kt`):**
+  - Exportación en **Ajustes → Respaldo y datos** (y `DataScreen`) mediante `PortableEncryptedDatabaseCard`: contraseña con confirmación (mínimo 8 caracteres, `CharArray` limpiado con `fill('\u0000')` en `finally`, nunca guardada ni registrada en logs). Producción usa exclusivamente `sqlcipher_export` hacia archivo temporal privado (copiando explícitamente `PRAGMA export_db.user_version`) y falla cerrado si `sqlcipher_export` no está soportado; **nunca** copia la BD viva + WAL ni escribe SQLite plano. En `BuildConfig.DEBUG` sin `libsqlcipher.so` (JVM/Robolectric) usa `FLUJODB1` (`PBKDF2-HMAC-SHA256` 120k + `AES-256-GCM`) sobre snapshot consistente `VACUUM INTO`. Verifica `PRAGMA integrity_check`, `user_version` y conteos antes de entregar por SAF (`FlujoControl-BD-v12-AAAAMMDD-HHmm.flujodb`), borrando temporales en `finally`.
+  - Importación `.flujodb`: valida contraseña, integridad, esquema (`<= 12`; aborta si `> 12` o corrupto) y tablas requeridas antes de tocar la BD actual; muestra vista previa (versión de esquema, conteos, rango de fechas, disponible hoy y deuda total); tras confirmación explícita hace checkpoint WAL + respaldo JSON verificado de la BD actual, re-cifra hacia `RECOVERY_DB_NAME` con la clave del dispositivo (`sqlcipher_export('main', 'imported')` + `user_version`), migra en recuperación si `< 12`, verifica conteos/sumas, promueve con `promoteRecoveryDatabaseToPrimary(..., previousFileSuffix = "previo")` conservando el archivo previo renombrado, refresca widgets y notificación permanente, y recarga `MainViewModel` vía `key(dbRetryKey)`.
+  - Texto transparente en UI: incluye todas las tablas cifradas con la contraseña elegida; sin ella no se puede recuperar; no incluye claves API ni preferencias de interfaz; la clave de `AndroidKeyStore` jamás se exporta.
+
+### 38.2 Verificación, hallazgos y lo no probado
+
+- **Suite creada (`PhaseHoraExportDb632Test.kt`):**
+  1. `case1_migration11To12_encryptedPreMigrationBackup_andAbortOnBackupFailure`
+  2. `case2_injectedClock_editPreservesTime_sameDayOrdering_andBackupsExports`
+  3. `case3_exportEncryptedDatabase_opensOnlyWithPassword_andNoPlaintextTitles`
+  4. `case4_importEncryptedDatabase_rejectsInvalidWithoutTouchingCurrent_andPromotesValidPreservingPrevious`
+- **Comando ejecutado en este entorno remoto:**
+  ```bash
+  ./gradlew testDebugUnitTest --tests "*PhaseHoraExportDb632Test*" --console=plain
+  ```
+  **No pudo compilar ni ejecutarse** por falta de red hacia `services.gradle.org` al intentar descargar `gradle-9.3.1-bin.zip`:
+  ```text
+  Downloading https://services.gradle.org/distributions/gradle-9.3.1-bin.zip
+
+  Exception in thread "main" java.net.UnknownHostException: services.gradle.org
+  ```
+  No se modificó `gradle-wrapper.properties`.
+- **Auditoría estática realizada (todo OK):**
+  - Balance de delimitadores en los 22 archivos Kotlin modificados/creados (nota: aviso de escaner simple en `BackupAndAiHelper.kt:55` corresponde a una línea preexistente con interpolación Kotlin `"\"${formulaSafe.replace("\"", "\"\"")}\""` fuera del diff).
+  - Prueba real con `sqlite3` de Python: `11.json` → `ALTER TABLE movements ADD COLUMN time TEXT` → `PRAGMA table_info` idéntico a `12.json`, fila legada con `time = None`, y consulta `ORDER BY date DESC, (time IS NULL) ASC, time DESC, id DESC` verificada (`['m3', 'm2', 'm1', 'm4']`).
+  - Corrección previa de capturas `var` mutables en objetos/lambdas dentro de `PreMigrationBackupManager.kt` y `EncryptedDatabasePortableManager.kt`, y agregado de respaldo WAL-safe en solo lectura y checkpoint WAL previo al respaldo de reemplazo.
+  - Cero `Color(0x` nuevos en `ui/`, cero contraseñas/passphrases en logs y limpieza `fill('\u0000')` / `fill(0)` verificada.
+- **Lo no probado en este entorno:** Compilación Kotlin/KSP (`compile_applet`), confirmación automática por Room/KSP del `identityHash` final de `12.json`, ejecución de `PhaseHoraExportDb632Test` bajo Robolectric, y ejecución real de `sqlcipher_export` con `libsqlcipher.so` v4.5.4 + selector SAF en un dispositivo Android físico.
+
+### 38.3 Checklist manual (`6.2.32 / código 42 / BD v12`)
+
+1. **Antes de instalar**, hacer un respaldo manual `.flujo` desde la versión instalada (`6.2.31`).
+2. Instalar `6.2.32` y confirmar que los movimientos antiguos muestran solo fecha (sin inventar `00:00`) y que se conserva el respaldo pre-migración v11.
+3. Crear un **ingreso**, un **gasto** y una **transferencia** y verificar que muestran la fecha y hora actuales (`h:mm a. m./p. m.`), y que editar un movimiento sin tocar la hora no cambia su hora.
+4. En **Gráficos → Ranking**, tocar una categoría y confirmar fecha y hora en sus movimientos (más recientes primero, sin hora después de los que sí tienen).
+5. En **Ajustes → Respaldo y datos**, ejecutar **Exportar base de datos cifrada** (`.flujodb`) hacia Descargas.
+6. Ejecutar **Importar base de datos cifrada** con la contraseña correcta: revisar vista previa, confirmar y verificar saldos y archivo previo conservado.
+7. Intentar importar el archivo `.flujodb` con una **contraseña incorrecta** y verificar que muestra error claro y que los datos actuales no cambiaron.
+

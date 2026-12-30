@@ -2178,7 +2178,7 @@ private fun CategoryMovementsDrilldownDialog(
               .clip(RoundedCornerShape(12.dp))
               .clickable { onRowClick(mov) }
               .semantics {
-                contentDescription = "$titleText, $accountLine, ${mov.date}, $rowAmountText. Toca para editar"
+                contentDescription = "$titleText, $accountLine, ${com.example.domain.MovementTimeFormatter.formatDateAndTime(mov.date, mov.time)}, $rowAmountText. Toca para editar"
               }
               .testTag("drilldown_movement_row_${mov.id}")
           ) {
@@ -2204,7 +2204,7 @@ private fun CategoryMovementsDrilldownDialog(
                   overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                  text = "$accountLine • ${mov.date}",
+                  text = "$accountLine • ${com.example.domain.MovementTimeFormatter.formatDateAndTime(mov.date, mov.time)}",
                   fontSize = 11.sp,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   maxLines = 1,

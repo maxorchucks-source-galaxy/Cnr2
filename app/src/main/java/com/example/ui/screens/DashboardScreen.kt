@@ -1231,7 +1231,7 @@ fun DashboardScreen(
                   }
                   Column(modifier = Modifier.weight(1f)) {
                     Text(mov.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, lineHeight = 18.sp)
-                    Text("${mov.category} • $accName • ${mov.date}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${mov.category} • $accName • ${com.example.domain.MovementTimeFormatter.formatDateAndTime(mov.date, mov.time)}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                   }
                 }
                 Spacer(modifier = Modifier.width(8.dp))

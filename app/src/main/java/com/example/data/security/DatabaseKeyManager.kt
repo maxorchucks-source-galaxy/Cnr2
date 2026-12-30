@@ -211,6 +211,111 @@ object DatabaseKeyManager {
     }
   }
 
+  /**
+   * Comprueba si un archivo de base de datos en disco tiene cabecera `SQLCIPH1` (motor JVM de debug).
+   */
+  internal fun isJvmSealedFile(file: File): Boolean {
+    if (!file.exists() || file.length() < 8L) return false
+    return try {
+      val header = ByteArray(8)
+      file.inputStream().use { it.read(header) }
+      String(header, Charsets.US_ASCII) == "SQLCIPH1"
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun deriveJvmAesKey(passphrase: ByteArray): SecretKeySpec {
+    val hash = MessageDigest.getInstance("SHA-256").digest(passphrase)
+    return SecretKeySpec(hash, "AES")
+  }
+
+  /**
+   * Descifra un archivo `SQLCIPH1` (AES-256-GCM) hacia un archivo temporal privado.
+   * Estricto para entornos de prueba/debug (`BuildConfig.DEBUG`). El llamador debe borrar `destTempFile`.
+   */
+  internal fun decryptJvmSealedFileToTempForDebug(
+    sealedFile: File,
+    passphrase: ByteArray,
+    destTempFile: File
+  ) {
+    check(BuildConfig.DEBUG) {
+      "decryptJvmSealedFileToTempForDebug está estrictamente restringido a BuildConfig.DEBUG."
+    }
+    if (!sealedFile.exists() || sealedFile.length() < 28L) {
+      throw SQLiteException("Encrypted database file corrupted")
+    }
+    val rawBytes = sealedFile.readBytes()
+    val magic = String(rawBytes.copyOfRange(0, 8), Charsets.US_ASCII)
+    if (magic != "SQLCIPH1") {
+      throw SQLiteException("Invalid encrypted database header")
+    }
+    val iv = rawBytes.copyOfRange(8, 20)
+    val cipherBytes = rawBytes.copyOfRange(20, rawBytes.size)
+    val plainBytes = try {
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, deriveJvmAesKey(passphrase), GCMParameterSpec(128, iv))
+      cipher.doFinal(cipherBytes)
+    } catch (e: Exception) {
+      throw SQLiteException("Invalid SQLCipher passphrase for database", e)
+    }
+    destTempFile.parentFile?.mkdirs()
+    destTempFile.writeBytes(plainBytes)
+  }
+
+  /**
+   * Cifra una copia SQLite hacia formato `SQLCIPH1` (AES-256-GCM).
+   * Estricto para entornos de prueba/debug (`BuildConfig.DEBUG`).
+   */
+  internal fun sealPlaintextFileToJvmFormatForDebug(
+    plainFile: File,
+    passphrase: ByteArray,
+    destSealedFile: File
+  ) {
+    check(BuildConfig.DEBUG) {
+      "sealPlaintextFileToJvmFormatForDebug está estrictamente restringido a BuildConfig.DEBUG."
+    }
+    val plainBytes = plainFile.readBytes()
+    val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, deriveJvmAesKey(passphrase), GCMParameterSpec(128, iv))
+    val cipherBytes = cipher.doFinal(plainBytes)
+    val magic = "SQLCIPH1".toByteArray(Charsets.US_ASCII)
+    val out = ByteArray(magic.size + iv.size + cipherBytes.size)
+    System.arraycopy(magic, 0, out, 0, magic.size)
+    System.arraycopy(iv, 0, out, magic.size, iv.size)
+    System.arraycopy(cipherBytes, 0, out, magic.size + iv.size, cipherBytes.size)
+    destSealedFile.parentFile?.mkdirs()
+    destSealedFile.writeBytes(out)
+  }
+
+  /**
+   * Sonda si SQLCipher nativo (`libsqlcipher.so`) está disponible y operativo en este dispositivo/ABI.
+   */
+  internal fun isNativeSqlCipherAvailable(context: Context): Boolean {
+    val appContext = context.applicationContext
+    val probePassphrase = ByteArray(16).also { SecureRandom().nextBytes(it) }
+    val probeFile = File(appContext.cacheDir, "sqlcipher_abi_probe_${System.nanoTime()}.db")
+    return try {
+      SqlCipherDatabase.loadLibs(appContext)
+      if (probeFile.exists()) probeFile.delete()
+      val probeDb = SqlCipherDatabase.openOrCreateDatabase(
+        probeFile.absolutePath,
+        probePassphrase,
+        null
+      )
+      probeDb.close()
+      true
+    } catch (_: Throwable) {
+      false
+    } finally {
+      probePassphrase.fill(0)
+      runCatching { probeFile.delete() }
+      runCatching { File("${probeFile.absolutePath}-wal").delete() }
+      runCatching { File("${probeFile.absolutePath}-shm").delete() }
+    }
+  }
+
   private fun tryLoadNativeSqlCipher(
     context: Context,
     dbName: String,
@@ -231,12 +336,8 @@ object DatabaseKeyManager {
 
       // Also verify that if the target DB already exists in SQLCIPH1 (JVM-sealed) format, we use JvmEncryptedOpenHelperFactory
       val targetFile = context.getDatabasePath(dbName)
-      if (targetFile.exists() && targetFile.length() >= 8L) {
-        val header = ByteArray(8)
-        targetFile.inputStream().use { it.read(header) }
-        if (String(header, Charsets.US_ASCII) == "SQLCIPH1") {
-          return false
-        }
+      if (isJvmSealedFile(targetFile)) {
+        return false
       }
       true
     } catch (_: Throwable) {

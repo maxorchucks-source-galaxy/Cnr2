@@ -85,7 +85,8 @@ data class MovementEntity(
   val category: String,
   val obligationId: String? = null,
   val goalId: String? = null,
-  val receipt: String? = null
+  val receipt: String? = null,
+  val time: String? = null // HH:mm local time (nullable for legacy movements)
 ) : MovementMoneyBridge
 
 @Immutable

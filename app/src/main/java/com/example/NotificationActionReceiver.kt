@@ -234,7 +234,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
         accountId = sourceAccount.id,
         toAccountId = destAccount?.id,
         title = cleanTitle,
-        category = cleanCategory
+        category = cleanCategory,
+        time = com.example.domain.MovementTimeFormatter.nowHHmm()
       )
 
       try {

@@ -1468,7 +1468,7 @@ fun AccountMovementHistorySection(
                 overflow = TextOverflow.Ellipsis
               )
               Text(
-                text = "${mov.date} • ${mov.category} • ${FinancialEngine.movementTypeLabel(mov.type)}",
+                text = "${com.example.domain.MovementTimeFormatter.formatDateAndTime(mov.date, mov.time)} • ${mov.category} • ${FinancialEngine.movementTypeLabel(mov.type)}",
                 fontSize = 10.5.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

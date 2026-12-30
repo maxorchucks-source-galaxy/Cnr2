@@ -157,7 +157,9 @@ fun DataScreen(
   onExportCsv: () -> Unit,
   onShareCsv: () -> Unit = {},
   onLoadDemo: () -> Unit,
-  onResetAll: () -> Unit
+  onResetAll: () -> Unit,
+  onExportEncryptedDatabase: ((CharArray) -> Unit)? = null,
+  onImportEncryptedDatabase: (() -> Unit)? = null
 ) {
   var showResetConfirm by remember { mutableStateOf(false) }
   var showPlaintextWarningDialog by remember { mutableStateOf(false) }
@@ -351,6 +353,15 @@ fun DataScreen(
             }
           }
         }
+      }
+    }
+
+    if (onExportEncryptedDatabase != null || onImportEncryptedDatabase != null) {
+      item {
+        PortableEncryptedDatabaseCard(
+          onExportEncryptedDatabase = onExportEncryptedDatabase,
+          onImportEncryptedDatabase = onImportEncryptedDatabase
+        )
       }
     }
 
@@ -624,6 +635,185 @@ private fun DbStatChip(label: String, count: Int, color: Color) {
   }
 }
 
+@Composable
+private fun PortableEncryptedDatabaseCard(
+  onExportEncryptedDatabase: ((CharArray) -> Unit)? = null,
+  onImportEncryptedDatabase: (() -> Unit)? = null
+) {
+  var showExportDialog by remember { mutableStateOf(false) }
+  var password by remember { mutableStateOf("") }
+  var passwordConfirm by remember { mutableStateOf("") }
+  var showPassword by remember { mutableStateOf(false) }
+
+  FlujoAmoledCard(
+    borderColor = BluePrimaryDark.copy(alpha = 0.55f),
+    cornerRadius = 18.dp,
+    contentPadding = PaddingValues(16.dp),
+    modifier = Modifier.testTag("settings_encrypted_db_card")
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth(),
+      verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
+        Icon(Icons.Default.Lock, contentDescription = null, tint = BluePrimaryDark)
+        Column {
+          Text(
+            text = "Base de datos cifrada portable (.flujodb)",
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 15.sp
+          )
+          Text(
+            text = "Opción avanzada — copia completa cifrada con tu contraseña",
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+          )
+        }
+      }
+
+      Text(
+        text = "Este archivo lleva todas las tablas de la app cifradas con la contraseña que elijas; " +
+          "sin esa contraseña no se puede abrir ni recuperar. No incluye claves API ni preferencias " +
+          "(tema de widgets, etc.), que no viven en la base de datos. La clave interna de Android Keystore jamás se exporta.",
+        fontSize = 12.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+      )
+
+      if (onExportEncryptedDatabase != null) {
+        Button(
+          onClick = {
+            password = ""
+            passwordConfirm = ""
+            showPassword = false
+            showExportDialog = true
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = BluePrimaryDark, contentColor = Color.White),
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("export_encrypted_db_button")
+        ) {
+          Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Exportar base de datos cifrada", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        }
+      }
+
+      if (onImportEncryptedDatabase != null) {
+        OutlinedButton(
+          onClick = onImportEncryptedDatabase,
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("import_encrypted_db_button")
+        ) {
+          Icon(Icons.Default.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Importar base de datos cifrada", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        }
+      }
+    }
+  }
+
+  if (showExportDialog && onExportEncryptedDatabase != null) {
+    val strength = EncryptedBackupCodec.evaluatePasswordStrength(password)
+    val passwordsMatch = password.length >= 8 && password == passwordConfirm
+    val strengthColor = when (strength) {
+      EncryptedBackupCodec.PasswordStrength.STRONG,
+      EncryptedBackupCodec.PasswordStrength.VERY_STRONG -> EmeraldAccent
+      EncryptedBackupCodec.PasswordStrength.MEDIUM -> AmberAccent
+      else -> RoseAccent
+    }
+
+    AlertDialog(
+      onDismissRequest = {
+        showExportDialog = false
+        password = ""
+        passwordConfirm = ""
+      },
+      title = { Text("Exportar base de datos cifrada", fontWeight = FontWeight.ExtraBold) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Elige una contraseña de al menos 8 caracteres. Tu base de datos se exportará " +
+              "cifrada con ella usando SQLCipher (sqlcipher_export). Sin esta contraseña no " +
+              "podrás abrir ni recuperar el archivo .flujodb.",
+            fontSize = 12.sp
+          )
+          OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            label = { Text("Contraseña (mín. 8 caracteres)") },
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("export_encrypted_db_password_input")
+          )
+          OutlinedTextField(
+            value = passwordConfirm,
+            onValueChange = { passwordConfirm = it },
+            label = { Text("Confirmar contraseña") },
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("export_encrypted_db_password_confirm_input")
+          )
+          if (passwordConfirm.isNotEmpty() && password != passwordConfirm) {
+            Text(
+              text = "Las contraseñas no coinciden.",
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+              color = RoseAccent
+            )
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Text(
+              text = "Fortaleza: ${strength.label}",
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+              color = strengthColor
+            )
+            TextButton(onClick = { showPassword = !showPassword }) {
+              Text(if (showPassword) "Ocultar" else "Mostrar", fontSize = 11.sp)
+            }
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          enabled = passwordsMatch,
+          modifier = Modifier.testTag("confirm_export_encrypted_db_btn"),
+          onClick = {
+            val pwdChars = password.toCharArray()
+            password = ""
+            passwordConfirm = ""
+            showExportDialog = false
+            onExportEncryptedDatabase(pwdChars)
+          }
+        ) {
+          Text("Generar y guardar .flujodb", fontWeight = FontWeight.Bold)
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = {
+            showExportDialog = false
+            password = ""
+            passwordConfirm = ""
+          }
+        ) {
+          Text("Cancelar")
+        }
+      }
+    )
+  }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -672,7 +862,9 @@ fun SettingsScreen(
   onOpenDataScreen: (() -> Unit)? = null,
   onManualBackupJson: (() -> Unit)? = null,
   onRestoreBackupFile: (() -> Unit)? = null,
-  onExportCsv: (() -> Unit)? = null
+  onExportCsv: (() -> Unit)? = null,
+  onExportEncryptedDatabase: ((CharArray) -> Unit)? = null,
+  onImportEncryptedDatabase: (() -> Unit)? = null
 ) {
   val context = LocalContext.current
   val clipboardManager = LocalClipboardManager.current
@@ -1886,6 +2078,18 @@ fun SettingsScreen(
             }
           }
         }
+      }
+    }
+
+    // 1.9 PORTABLE ENCRYPTED DATABASE EXPORT / IMPORT (.flujodb, 6.2.32)
+    if (currentSection == SettingsSection.BACKUP_DATA &&
+      (onExportEncryptedDatabase != null || onImportEncryptedDatabase != null)
+    ) {
+      item {
+        PortableEncryptedDatabaseCard(
+          onExportEncryptedDatabase = onExportEncryptedDatabase,
+          onImportEncryptedDatabase = onImportEncryptedDatabase
+        )
       }
     }
 

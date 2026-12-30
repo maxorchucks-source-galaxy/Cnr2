@@ -99,7 +99,8 @@ fun MovementEntity(
   category: String,
   obligationId: String? = null,
   goalId: String? = null,
-  receipt: String? = null
+  receipt: String? = null,
+  time: String? = null
 ): MovementEntity = MovementEntity(
   id = id,
   date = date,
@@ -111,7 +112,8 @@ fun MovementEntity(
   category = category,
   obligationId = obligationId,
   goalId = goalId,
-  receipt = receipt
+  receipt = receipt,
+  time = time
 )
 
 fun MovementEntity.copy(
@@ -125,7 +127,8 @@ fun MovementEntity.copy(
   category: String = this.category,
   obligationId: String? = this.obligationId,
   goalId: String? = this.goalId,
-  receipt: String? = this.receipt
+  receipt: String? = this.receipt,
+  time: String? = this.time
 ): MovementEntity = MovementEntity(
   id = id,
   date = date,
@@ -137,7 +140,8 @@ fun MovementEntity.copy(
   category = category,
   obligationId = obligationId,
   goalId = goalId,
-  receipt = receipt
+  receipt = receipt,
+  time = time
 )
 
 fun ObligationEntity(
