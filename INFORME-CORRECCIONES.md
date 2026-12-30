@@ -2707,3 +2707,91 @@ Configuration cache entry reused.
 4. En **Importar enlaces**, importar un producto de tienda general con precio en `HK$` (ej. `HK$1,299.00`, `HKD 1,299` o `1,299 HKD`) y verificar que se guarda como **`HKD`** con monto **`1299.00`** (no como USD ni MXN, ni convertido).
 5. Probar un enlace de tienda japonesa (ej. HLJ / AmiAmi) y confirmar que sigue detectándose en **`JPY`**.
 6. Exportar Excel `.xlsx`, revisar la vista previa del contexto del Copiloto IA (modo Completo) y hacer respaldo/restauración JSON v3 comprobando que el registro en `HKD` conserva moneda y monto.
+
+---
+
+## 37. Panel, gráficas y widgets (`v6.2.31` / `code 41`, BD `v11` sin migración)
+
+### 37.1 Resumen técnico de cambios
+
+1. **Gráficas principales interactivas (§1 — `InteractiveChartModels.kt`, `FinancialEngine.kt`, `DashboardScreen.kt`, `ChartsScreen.kt`):**
+   - `FinancialEngine.computeMetrics` expone ahora campos de solo lectura retrocompatibles (`liquidCents`, `debtCents`, `byCatCents`, `byCatCounts` y `MonthBarData.incCents` / `expCents` / `movementCount`) **sin alterar ninguna fórmula ni cálculo financiero**.
+   - `InteractiveChartHelper` centraliza el hit-testing geométrico de dona/barras, construcción de detalles y filtros exactos de drilldown.
+   - En `DashboardScreen`, tanto la dona **“¿En qué gastas este mes?”** como las barras **“Ingresos vs gastos (6 meses)”** permiten seleccionar un segmento/columna, resaltar lo elegido y atenuar el resto (`alpha = 0.25f/0.28f`), mostrar el panel inline sin tapar la gráfica (`label`, monto exacto con centavos, ingreso/gasto/neto, `%`, conteo y botón `✕` de `48dp`), limpiar al tocar lo mismo o fuera, y limpiar automáticamente al cambiar datos/periodo. Las etiquetas de mes usan `heightIn(min = 48.dp)` y descripciones `semantics`.
+   - En `ChartsScreen`, `NativeBarChartCanvas` y `NativeDonutChartWithTable` replican la misma interacción y reutilizan `internal fun DashboardBarStatChip`, manteniendo separada la acción de toque de las tarjetas del ranking (§3).
+2. **Cabecera con centavos sin redondear (§2 — `HomePrivacyAndSummaryFormatter.kt`, `MainActivity.kt`):**
+   - Se agregan `formatHomeAmountCents` y `buildSummaryPillContent(label, amountCents, hideAmounts)` usando `Money.formatCents2(cents)` directamente desde `Cents` (`Long`), **sin pasar por `Double`**.
+   - `NativeTopBar` recibe y usa `liquidCents` y `debtCents` para **“DISPONIBLE HOY”** y **“DEUDAS”**.
+   - La fila de píldoras usa `.height(IntrinsicSize.Max)` y `.fillMaxHeight()` para mantener igual alto; `SummaryTopPill` aplica dígitos tabulares (`fontFeatureSettings = "tnum"`), una sola línea sin `"..."` y auto-reducción dinámica (`BoxWithConstraints` + `onTextLayout`) para montos de 6–7 cifras y negativos.
+3. **Drilldown del Ranking de Categorías (§3 — `InteractiveChartModels.kt`, `ChartsScreen.kt`, `MainActivity.kt`):**
+   - Cada tarjeta en **“Ranking de Categorías de Mayor a Menor”** (y en `NativeCategoryBarsLandscape`) abre `CategoryMovementsDrilldownDialog` (`FlujoSafeModalDialog` con `Column` desplazable, sin `LazyColumn` anidado).
+   - `resolveCategoryDrilldownMovements` replica exactamente los filtros de periodo, tipo/flujo, categoría normalizada y cuenta activa, ordena más reciente primero (sin inventar horas) y suma `amountCents` en `Long` para cuadrar al centavo exacto con la tarjeta.
+   - Tocar una fila invoca `onEditMovement(mov)` conectado a `MovementFormDialog` en `MainActivity`, conservando la posición de `ChartsScreen` al volver. Respeta `state.hideAmountsOnHome` en total y filas.
+4. **Ocultar saldos en los 4 widgets (§4 — `WidgetPreferences.kt`, `WidgetChartBitmapRenderer.kt`, `Flujo*WidgetProvider.kt`, `MainViewModel.kt`):**
+   - Se reutiliza la clave exacta `hideAmountsOnHome` en `flujocontrol_native_prefs` mediante `WidgetPreferences.shouldMaskWidgetAmounts(context)`.
+   - `MainViewModel.setHideAmountsOnHome` llama de inmediato a `FlujoQuickWidgetProvider.refreshAllWidgets(appContext)`.
+   - `Compact`, `Quick`, `Summary` e `Insights` enmascaran saldos, metas, montos en texto libre del asesor (`Regex.replace` con lambda segura para `$` literal) y fallbacks con `$ ••••••`.
+   - `WidgetChartBitmapRenderer.renderRecentExpenseBarsBitmap` enmascara el encabezado (`Gastos 7d: $ ••••••`) y dibuja barras neutras uniformes cuando `hideAmounts = true`, sin dibujar montos ni proporciones. Etiquetas, fechas, divisas y botones rápidos siguen visibles; `QuickMovementWidgetActivity` no enmascara lo que el usuario escribe.
+5. **Tema de widgets personalizable por partes (§5 — `WidgetPreferences.kt`, `WidgetChartBitmapRenderer.kt`, `flujo_*_widget.xml`, `Flujo*WidgetProvider.kt`, `MainViewModel.kt`, `DataAndSettingsScreens.kt`):**
+   - Se conservan `Oscuro AMOLED`, `Claro M3` y `Acento Zafiro`, y se agrega **`Personalizado`** (`WidgetSkin.CUSTOM`) con **11 partes independientes**: fondo principal, superficie/tarjetas internas, texto principal, texto secundario, monto positivo, monto negativo, acento/títulos, fondo de botones, texto e ícono de botones, borde y barras de la gráfica.
+   - Los 4 layouts XML (`RelativeLayout`/`FrameLayout` + `ImageView` de fondo/superficie/botón) preservan todos los IDs existentes y dibujan paneles/bordes redondeados mediante `renderRoundedPanelBitmap` (`drawRoundRect`), compatible con `minSdk = 26` sin sobrescribir con rectángulos cuadrados.
+   - En **Ajustes → Tema y apariencia → Estilo (Skin) de Widgets**, se agregaron: vista previa en vivo (`WidgetThemeLivePreviewCard`), aviso suave no bloqueante de contraste bajo (`evaluateLowContrastWarnings`), lista de las 11 partes con selector de color (`WidgetPartColorPickerDialog`: espectro de matiz, tonos, paleta rápida y hex `#RRGGBB` validado, reutilizando `FinancialEngine.parseHexColor` sin literales `Color(0x...)`) y botón **Restablecer**.
+   - Cambiar a un preset **no borra** los colores personalizados guardados; editar cualquier parte activa `CUSTOM`; cualquier hex inválido guardado cae limpiamente a `DARK` sin tronar.
+
+### 37.2 Archivos modificados / creados
+
+- `app/build.gradle.kts` (`versionCode = 41`, `versionName = "6.2.31"`)
+- `app/src/main/java/com/example/domain/FinancialEngine.kt`
+- `app/src/main/java/com/example/domain/InteractiveChartModels.kt` *(nuevo)*
+- `app/src/main/java/com/example/domain/HomePrivacyAndSummaryFormatter.kt`
+- `app/src/main/java/com/example/MainActivity.kt`
+- `app/src/main/java/com/example/ui/screens/DashboardScreen.kt`
+- `app/src/main/java/com/example/ui/screens/ChartsScreen.kt`
+- `app/src/main/java/com/example/ui/screens/DataAndSettingsScreens.kt`
+- `app/src/main/java/com/example/viewmodel/MainViewModel.kt`
+- `app/src/main/java/com/example/widget/WidgetPreferences.kt`
+- `app/src/main/java/com/example/widget/WidgetChartBitmapRenderer.kt`
+- `app/src/main/java/com/example/widget/FlujoCompactWidgetProvider.kt`
+- `app/src/main/java/com/example/widget/FlujoQuickWidgetProvider.kt`
+- `app/src/main/java/com/example/widget/FlujoSummaryWidgetProvider.kt`
+- `app/src/main/java/com/example/widget/FlujoInsightsWidgetProvider.kt`
+- `app/src/main/res/layout/flujo_compact_widget.xml`
+- `app/src/main/res/layout/flujo_quick_widget.xml`
+- `app/src/main/res/layout/flujo_summary_widget.xml`
+- `app/src/main/res/layout/flujo_insights_widget.xml`
+- `app/src/test/java/com/example/PhasePanelWidgets631Test.kt` *(nuevo)*
+
+### 37.3 Verificación, hallazgos y lo no probado
+
+- **Suite creada (`PhasePanelWidgets631Test.kt`):**
+  1. `t01_dashboardMainChartsSelection_showsExactCentsCountAndClearsOnPeriodChange`
+  2. `t02_topBarHeader_showsExactCentsWithoutDouble_longAmountsNegativeAndHidden`
+  3. `t03_categoryRankingDrilldown_matchesCardTotalExactly_respectsPeriodFlowAccountAndMask`
+  4. `t04_hideAmountsOnHome_masksAllWidgetsAndChartBitmap_andUnmasksWhenFalse`
+  5. `t05_customWidgetTheme_persistsAllParts_invalidHexFallsBackToDark_andPresetPreservesCustom`
+- **Comando ejecutado en este entorno remoto:**
+  ```bash
+  ./gradlew testDebugUnitTest --tests "*PhasePanelWidgets631Test*" --console=plain
+  ```
+  **No pudo compilar ni ejecutarse** por falta de red hacia `services.gradle.org` al intentar descargar `gradle-9.3.1-bin.zip`:
+  ```text
+  java.net.UnknownHostException: services.gradle.org
+  ```
+  No se modificó `gradle-wrapper.properties` ni se intentó eludir la restricción de red.
+- **Lo no probado en este entorno:** Ejecución de Robolectric/Compose (`PhasePanelWidgets631Test`), compilación Kotlin/KSP (`compile_applet`), render visual real en launcher Android (esquinas redondeadas y tamaños de texto en `RemoteViews`), y comportamiento tras reiniciar el teléfono.
+- **Corrección detectada durante la auditoría estática:** En `WidgetPreferences.maskAmountsInFreeText` se cambió `Regex.replace(text, MASKED_HOME_AMOUNT)` por `Regex.replace(text) { MASKED_HOME_AMOUNT }` para evitar que `$ ` en `"$ ••••••"` dispare `IllegalArgumentException` por referencia de grupo en Java/Android. En `PhasePanelWidgets631Test.kt` se cambió `currentState` a `mutableStateOf` y se aseguraron fechas válidas en `t03` cuando el día del mes es `1`.
+- **Auditoría estática realizada (todo OK):**
+  - Balance de llaves/paréntesis/corchetes/cadenas en los 15 archivos Kotlin tocados/creados.
+  - Parseo XML de los 4 `flujo_*_widget.xml` y cruce de `R.id.*` (cero referencias faltantes: compact `9`, quick `17`, summary `20`, insights `11`).
+  - Cero literales `Color(0x` agregados en `DashboardScreen.kt`, `ChartsScreen.kt`, `DataAndSettingsScreens.kt` y `MainActivity.kt`.
+  - Cero `LazyColumn` dentro de `FlujoSafeModalDialog` en ambos diálogos nuevos.
+  - Verificación de `versionCode = 41`, `versionName = "6.2.31"`, `FlujoControlDatabase.CURRENT_VERSION = 11` sin cambios y prueba regex de `maskAmountsInFreeText`.
+- **Nota de compatibilidad con pruebas históricas:** `PhaseRonda626Ronda1Test.kt:482-483` esperaba `money0` (redondeado sin centavos) en `NativeTopBar`, previo al requisito §2 de `v6.2.31`; no se modificó ese archivo histórico.
+
+### 37.4 Checklist manual (`6.2.31 / código 41`)
+
+1. Tocar una barra/mes en **Ingresos vs gastos (6 meses)** y una sección en **¿En qué gastas este mes?** (y también en **Gráficos**): confirmar resaltado + atenuación, montos exactos con centavos, conteo, cierre con `✕` / toque fuera y limpieza al cambiar periodo.
+2. Revisar la cabecera (**DISPONIBLE HOY** y **DEUDAS**): centavos exactos sin redondear, una sola línea, tarjetas de igual alto, dígitos tabulares y auto-reducción legible con montos de 6–7 cifras, negativos y ocultos.
+3. En **Gráficos → Ranking de Categorías de Mayor a Menor**, tocar **“Alimentación”** (u otra categoría): confirmar que solo lista sus movimientos del mismo periodo/flujo/cuenta, más reciente primero (sin horas), sumando exactamente el total de la tarjeta; tocar una fila para editar y volver conservando la posición.
+4. Activar **Ocultar saldos** (ojo en Inicio o switch en Ajustes): confirmar que los **4 widgets** (Compacto, Rápido, Resumen, Insights + mini-gráfica) se enmascaran de inmediato con `$ ••••••` manteniendo visibles etiquetas, fechas, divisas y botones rápidos (el formulario rápido no enmascara lo que tecleas).
+5. En **Ajustes → Tema y apariencia → Estilo (Skin) de Widgets**, personalizar colores por parte (fondo, superficie, textos, positivo/negativo, acento, botones, borde, barras), revisar vista previa en vivo y aviso de contraste bajo, alternar a un preset comprobando que no se borran los personalizados, probar **Restablecer** y validar esquinas redondeadas en los widgets del launcher.

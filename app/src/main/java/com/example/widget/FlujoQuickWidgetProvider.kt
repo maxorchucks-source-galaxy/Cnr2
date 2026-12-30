@@ -14,6 +14,7 @@ import com.example.ReminderNotificationWorker
 import com.example.data.local.FlujoControlDatabase
 import com.example.data.security.AppLogger
 import com.example.domain.FinancialEngine
+import com.example.domain.HomePrivacyAndSummaryFormatter
 import com.example.domain.formatMxn0
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,8 +23,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Widget 4×1 Rápido con soporte de skins WCAG AA y refresco centralizado para todas las variantes
- * de widgets + notificación silenciosa de acceso rápido.
+ * Widget 4×1 Rápido con soporte de skins WCAG AA + tema personalizable por partes,
+ * privacidad `hideAmountsOnHome` y refresco centralizado para todas las variantes.
  */
 class FlujoQuickWidgetProvider : AppWidgetProvider() {
 
@@ -54,10 +55,17 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
         }
       } catch (e: Exception) {
         AppLogger.w("QuickWidget", "Error al actualizar FlujoQuickWidget", e)
+        val appContext = context.applicationContext
+        val hideAmounts = WidgetPreferences.shouldMaskWidgetAmounts(appContext)
+        val fallbackLabel = if (hideAmounts) {
+          "Disponible: ${HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT}"
+        } else {
+          "Disponible: $0"
+        }
         val fallback = buildRemoteViewsFromSummary(
-          context = context.applicationContext,
-          summary = WidgetSummary("Disponible: $0", "Sin pagos próximos"),
-          skin = WidgetPreferences.getSkin(context.applicationContext)
+          context = appContext,
+          summary = WidgetSummary(fallbackLabel, "Sin pagos próximos"),
+          skin = WidgetPreferences.getSkin(appContext)
         )
         for (appWidgetId in appWidgetIds) {
           appWidgetManager.updateAppWidget(appWidgetId, fallback)
@@ -71,7 +79,8 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
 
   data class WidgetSummary(
     val liquidLabel: String,
-    val nextDueLabel: String
+    val nextDueLabel: String,
+    val isNegativeBalance: Boolean = false
   )
 
   companion object {
@@ -79,7 +88,8 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
     const val ACTION_REFRESH_WIDGET = "com.aistudio.flujocontrol.pro.ACTION_REFRESH_WIDGET"
 
     suspend fun loadWidgetSummary(context: Context): WidgetSummary {
-      val db = FlujoControlDatabase.getDatabase(context.applicationContext)
+      val appContext = context.applicationContext
+      val db = FlujoControlDatabase.getDatabase(appContext)
       val dao = db.dao()
       val accounts = dao.getAllAccountsList()
       if (accounts.isEmpty()) {
@@ -88,10 +98,10 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
           nextDueLabel = "Toca Abrir App ›"
         )
       }
-      val hideAmounts = ReminderNotificationWorker.isHideNotificationAmountsEnabled(context)
+      val hideAmounts = WidgetPreferences.shouldMaskWidgetAmounts(appContext)
       val liquidCents = dao.getLiquidBalanceSumCents()
       val liquidText = if (hideAmounts) {
-        "Disponible: ••••"
+        "Disponible: ${HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT}"
       } else {
         "Disp: ${liquidCents.formatMxn0()}"
       }
@@ -126,7 +136,8 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
 
       return WidgetSummary(
         liquidLabel = liquidText,
-        nextDueLabel = nextDueText
+        nextDueLabel = nextDueText,
+        isNegativeBalance = !hideAmounts && liquidCents < 0L
       )
     }
 
@@ -144,17 +155,44 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
       skin: WidgetSkin = WidgetPreferences.getSkin(context)
     ): RemoteViews {
       val views = RemoteViews(context.packageName, R.layout.flujo_quick_widget)
+      val resolvedTheme = WidgetPreferences.resolveTheme(context, skinOverride = skin)
+
       views.setTextViewText(R.id.widget_liquid_balance, summary.liquidLabel)
       views.setTextViewText(R.id.widget_next_due, summary.nextDueLabel)
 
       WidgetPreferences.applySkinContainerAndText(
         views = views,
-        skin = skin,
+        skin = resolvedTheme.skin,
         rootId = R.id.widget_root_container,
         primaryTextIds = listOf(R.id.widget_title),
         secondaryTextIds = listOf(R.id.widget_next_due),
-        positiveTextIds = listOf(R.id.widget_liquid_balance),
-        accentTextIds = listOf(R.id.widget_open_app)
+        positiveTextIds = if (summary.isNegativeBalance) emptyList() else listOf(R.id.widget_liquid_balance),
+        negativeTextIds = if (summary.isNegativeBalance) listOf(R.id.widget_liquid_balance) else emptyList(),
+        accentTextIds = listOf(R.id.widget_open_app),
+        resolvedTheme = resolvedTheme,
+        bgImageId = R.id.widget_bg_image,
+        buttonConfigs = listOf(
+          WidgetButtonStyleTarget(
+            containerId = R.id.btn_widget_income,
+            bgImageId = R.id.btn_widget_income_bg,
+            labelId = R.id.btn_widget_income_label,
+            presetDrawableRes = R.drawable.widget_btn_income
+          ),
+          WidgetButtonStyleTarget(
+            containerId = R.id.btn_widget_expense,
+            bgImageId = R.id.btn_widget_expense_bg,
+            labelId = R.id.btn_widget_expense_label,
+            presetDrawableRes = R.drawable.widget_btn_expense
+          ),
+          WidgetButtonStyleTarget(
+            containerId = R.id.btn_widget_transfer,
+            bgImageId = R.id.btn_widget_transfer_bg,
+            labelId = R.id.btn_widget_transfer_label,
+            presetDrawableRes = R.drawable.widget_btn_transfer
+          )
+        ),
+        bgWidthPx = 640,
+        bgHeightPx = 220
       )
 
       views.setOnClickPendingIntent(
@@ -232,9 +270,15 @@ class FlujoQuickWidgetProvider : AppWidgetProvider() {
       appWidgetManager: AppWidgetManager,
       appWidgetId: Int
     ) {
+      val hideAmounts = WidgetPreferences.shouldMaskWidgetAmounts(context)
+      val fallbackLabel = if (hideAmounts) {
+        "Disponible: ${HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT}"
+      } else {
+        "Disponible: $0"
+      }
       val views = buildRemoteViewsFromSummary(
         context,
-        WidgetSummary("Disponible: $0", "Sin pagos próximos"),
+        WidgetSummary(fallbackLabel, "Sin pagos próximos"),
         WidgetPreferences.getSkin(context)
       )
       appWidgetManager.updateAppWidget(appWidgetId, views)

@@ -139,7 +139,10 @@ data class MonthBarData(
   val ym: String,
   val label: String,
   val inc: Double,
-  val exp: Double
+  val exp: Double,
+  val incCents: Cents = inc.toCents(),
+  val expCents: Cents = exp.toCents(),
+  val movementCount: Int = 0
 )
 
 @Immutable
@@ -203,7 +206,11 @@ data class FinancialMetrics(
   val explicitGoalSavingsRate: Double = 0.0,
   val emergencyMonths: Double = 0.0,
   val scoreBreakdown: ScoreBreakdown = ScoreBreakdown(),
-  val score: Int = 50
+  val score: Int = 50,
+  val liquidCents: Cents = liquid.toCents(),
+  val debtCents: Cents = debt.toCents(),
+  val byCatCents: List<Pair<String, Cents>> = emptyList(),
+  val byCatCounts: Map<String, Int> = emptyMap()
 )
 
 @Immutable
@@ -2111,6 +2118,7 @@ object FinancialEngine {
     val monthLabels = Array(6) { "" }
     val monthIncBucketsCents = LongArray(6)
     val monthExpBucketsCents = LongArray(6)
+    val monthMovCounts = IntArray(6)
     val monthKeyToIndex = HashMap<String, Int>(8)
 
     for (idx in 0..5) {
@@ -2130,6 +2138,7 @@ object FinancialEngine {
     var adjustMCents: Cents = 0L
     val byCatCentsMap = HashMap<String, Cents>()
     val byCatDisplayNames = HashMap<String, String>()
+    val byCatCountMap = HashMap<String, Int>()
 
     for (m in movements) {
       val movYm = try {
@@ -2150,6 +2159,7 @@ object FinancialEngine {
           expMCents += catMetric.amountCents
           val key = catMetric.normalizedCategoryKey
           byCatCentsMap[key] = (byCatCentsMap[key] ?: 0L) + catMetric.amountCents
+          byCatCountMap[key] = (byCatCountMap[key] ?: 0) + 1
           if (!byCatDisplayNames.containsKey(key)) {
             byCatDisplayNames[key] = catMetric.displayCategory
           }
@@ -2176,21 +2186,32 @@ object FinancialEngine {
         if (catMetric.countsAsExpense) {
           monthExpBucketsCents[bucketIdx] += catMetric.amountCents
         }
+        if (catMetric.countsAsIncome || catMetric.countsAsExpense) {
+          monthMovCounts[bucketIdx]++
+        }
       }
     }
 
-    val byCat = byCatCentsMap.entries
-      .sortedByDescending { it.value }
-      .map { (normKey, cents) ->
-        (byCatDisplayNames[normKey] ?: normKey) to cents.toPesos()
-      }
+    val sortedByCatEntries = byCatCentsMap.entries.sortedByDescending { it.value }
+    val byCat = sortedByCatEntries.map { (normKey, cents) ->
+      (byCatDisplayNames[normKey] ?: normKey) to cents.toPesos()
+    }
+    val byCatCents = sortedByCatEntries.map { (normKey, cents) ->
+      (byCatDisplayNames[normKey] ?: normKey) to cents
+    }
+    val byCatCounts = sortedByCatEntries.associate { (normKey, _) ->
+      (byCatDisplayNames[normKey] ?: normKey) to (byCatCountMap[normKey] ?: 0)
+    }
 
     val months6 = List(6) { idx ->
       MonthBarData(
         ym = monthKeys[idx],
         label = monthLabels[idx],
         inc = monthIncBucketsCents[idx].toPesos(),
-        exp = monthExpBucketsCents[idx].toPesos()
+        exp = monthExpBucketsCents[idx].toPesos(),
+        incCents = monthIncBucketsCents[idx],
+        expCents = monthExpBucketsCents[idx],
+        movementCount = monthMovCounts[idx]
       )
     }
 
@@ -2330,7 +2351,11 @@ object FinancialEngine {
       explicitGoalSavingsRate = explicitGoalSavingsRate,
       emergencyMonths = emergencyMonths,
       scoreBreakdown = scoreBreakdown,
-      score = scoreBreakdown.totalScore
+      score = scoreBreakdown.totalScore,
+      liquidCents = liquidCents,
+      debtCents = debtCents,
+      byCatCents = byCatCents,
+      byCatCounts = byCatCounts
     )
   }
 

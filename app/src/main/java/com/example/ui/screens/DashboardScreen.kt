@@ -6,16 +6,20 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +33,7 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.Info
@@ -49,9 +54,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -60,8 +68,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,6 +86,8 @@ import com.example.domain.AppScreen
 import com.example.domain.ChartScaleFormatter
 import com.example.domain.FinancialEngine
 import com.example.domain.HomePrivacyAndSummaryFormatter
+import com.example.domain.InteractiveChartHelper
+import com.example.domain.Money
 import com.example.ui.components.FlujoAmoledCard
 import com.example.ui.components.IconMapper
 import com.example.ui.theme.AmberAccent
@@ -84,6 +97,7 @@ import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.RoseAccent
 import com.example.ui.theme.VioletAccent
 import com.example.viewmodel.FlujoUiState
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -619,13 +633,22 @@ fun DashboardScreen(
       }
     }
 
-    // 5. ¿En qué gastas este mes? (Donut Chart en Canvas)
+    // 5. ¿En qué gastas este mes? (Donut Chart interactivo en Canvas)
     item {
+      val topSlices = remember(m.byCat, m.byCatCents, m.byCatCounts) {
+        InteractiveChartHelper.buildDashboardDonutSlices(m)
+      }
+      val totalExpCents = remember(topSlices) { topSlices.sumOf { it.amountCents } }
+      var selectedDonutIdx by remember(topSlices) { mutableStateOf<Int?>(null) }
+      val selectedDonutDetail = remember(topSlices, selectedDonutIdx) {
+        InteractiveChartHelper.buildDashboardDonutSelection(topSlices, selectedDonutIdx)
+      }
+      val hideAmounts = state.hideAmountsOnHome
+
       FlujoAmoledCard(
         title = "¿En qué gastas este mes?"
       ) {
-        val totalExp = m.byCat.sumOf { it.second }
-        if (m.byCat.isEmpty() || totalExp <= 0.0) {
+        if (topSlices.isEmpty() || totalExpCents <= 0L) {
           Text(
             text = "Sin gastos registrados este mes.",
             fontSize = 12.sp,
@@ -633,63 +656,220 @@ fun DashboardScreen(
           )
         } else {
           val palette = listOf(BluePrimaryDark, EmeraldAccent, AmberAccent, RoseAccent, VioletAccent, CyanAccent)
-          val topSlices = remember(m.byCat) {
-            if (m.byCat.size <= 6) {
-              m.byCat
-            } else {
-              val first5 = m.byCat.take(5)
-              val othersSum = m.byCat.drop(5).sumOf { it.second }
-              first5 + ("Otros" to othersSum)
-            }
-          }
-          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .pointerInput(selectedDonutIdx) {
+                if (selectedDonutIdx != null) {
+                  detectTapGestures(onTap = { selectedDonutIdx = null })
+                }
+              },
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
             Row(
               modifier = Modifier.fillMaxWidth(),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-              Canvas(modifier = Modifier.size(110.dp)) {
-                val strokeWidth = 22.dp.toPx()
+              Canvas(
+                modifier = Modifier
+                  .size(116.dp)
+                  .testTag("dashboard_donut_chart_canvas")
+                  .semantics {
+                    contentDescription = if (selectedDonutDetail != null) {
+                      val amtLabel = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(
+                        selectedDonutDetail.amountCents,
+                        hideAmounts
+                      )
+                      "Gráfica de gastos. Seleccionada: ${selectedDonutDetail.label}, $amtLabel"
+                    } else {
+                      "Gráfica de gastos del mes. Toca una sección para ver el detalle"
+                    }
+                  }
+                  .pointerInput(topSlices) {
+                    detectTapGestures { offset ->
+                      val hit = InteractiveChartHelper.hitTestDonutSlice(
+                        tapX = offset.x,
+                        tapY = offset.y,
+                        canvasWidth = size.width.toFloat(),
+                        canvasHeight = size.height.toFloat(),
+                        strokeWidthPx = 24.dp.toPx(),
+                        slices = topSlices
+                      )
+                      selectedDonutIdx = if (hit == null || selectedDonutIdx == hit) null else hit
+                    }
+                  }
+              ) {
+                val baseStroke = 22.dp.toPx()
+                val activeStroke = 26.dp.toPx()
                 var startAngle = -90f
-                topSlices.forEachIndexed { idx, (_, amt) ->
-                  val sweep = ((amt / totalExp) * 360.0).toFloat()
+                topSlices.forEachIndexed { idx, slice ->
+                  val sweep = ((slice.amountCents.toDouble() / totalExpCents.toDouble()) * 360.0).toFloat()
+                  val isSelected = selectedDonutIdx == idx
+                  val alphaVal = when {
+                    selectedDonutIdx == null -> 1f
+                    isSelected -> 1f
+                    else -> 0.25f
+                  }
                   drawArc(
-                    color = palette[idx % palette.size],
+                    color = palette[idx % palette.size].copy(alpha = alphaVal),
                     startAngle = startAngle,
                     sweepAngle = max(2f, sweep - 2f),
                     useCenter = false,
-                    style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
+                    style = Stroke(width = if (isSelected) activeStroke else baseStroke, cap = StrokeCap.Butt)
                   )
                   startAngle += sweep
                 }
               }
               Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(2.dp)
               ) {
-                topSlices.forEachIndexed { idx, (cat, amt) ->
-                  val pct = ((amt / totalExp) * 100.0).roundToInt().coerceIn(0, 100)
+                topSlices.forEachIndexed { idx, slice ->
+                  val pct = ((slice.amountCents.toDouble() / totalExpCents.toDouble()) * 100.0)
+                    .roundToInt()
+                    .coerceIn(0, 100)
+                  val isSelected = selectedDonutIdx == idx
+                  val rowAlpha = if (selectedDonutIdx == null || isSelected) 1f else 0.42f
+                  val amtText = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(
+                    amountCents = slice.amountCents,
+                    hideAmounts = hideAmounts,
+                    includeDecimals = false
+                  )
+                  val exactAmtText = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(
+                    amountCents = slice.amountCents,
+                    hideAmounts = hideAmounts,
+                    includeDecimals = true
+                  )
                   Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .heightIn(min = 36.dp)
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(
+                        if (isSelected) palette[idx % palette.size].copy(alpha = 0.14f) else Color.Transparent
+                      )
+                      .clickable {
+                        selectedDonutIdx = if (selectedDonutIdx == idx) null else idx
+                      }
+                      .semantics {
+                        contentDescription = "${slice.label}, $exactAmtText, $pct por ciento"
+                      }
+                      .padding(horizontal = 4.dp, vertical = 4.dp)
+                      .alpha(rowAlpha)
+                      .testTag("dashboard_donut_legend_$idx"),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                   ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                      modifier = Modifier.weight(1f).padding(end = 6.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                       Box(
                         modifier = Modifier
                           .size(10.dp)
                           .clip(CircleShape)
                           .background(palette[idx % palette.size])
                       )
-                      Text(cat, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                      Text(
+                        text = slice.label,
+                        fontSize = 12.sp,
+                        fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                      )
                     }
-                    Text("${FinancialEngine.money0(amt)} ($pct%)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                      text = "$amtText ($pct%)",
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                      maxLines = 1,
+                      softWrap = false
+                    )
                   }
                 }
               }
             }
+
+            if (selectedDonutDetail != null) {
+              val accent = palette[selectedDonutDetail.index % palette.size]
+              val detailAmountText = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(
+                amountCents = selectedDonutDetail.amountCents,
+                hideAmounts = hideAmounts,
+                includeDecimals = true
+              )
+              val countText = when (selectedDonutDetail.movementCount) {
+                0 -> "Sin detalle de conteo"
+                1 -> "1 movimiento"
+                else -> "${selectedDonutDetail.movementCount} movimientos"
+              }
+              Surface(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("dashboard_donut_selection_panel")
+                  .semantics {
+                    contentDescription = "${selectedDonutDetail.label}: $detailAmountText, ${String.format(Locale.US, "%.1f", selectedDonutDetail.percentage)} por ciento, $countText"
+                  },
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.65f))
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                  Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                  ) {
+                    Text(
+                      text = selectedDonutDetail.label,
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.ExtraBold,
+                      color = MaterialTheme.colorScheme.onSurface,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                      text = detailAmountText,
+                      fontSize = 15.sp,
+                      fontWeight = FontWeight.ExtraBold,
+                      color = accent,
+                      style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                      maxLines = 1
+                    )
+                    Text(
+                      text = "${String.format(Locale.US, "%.1f", selectedDonutDetail.percentage)}% del gasto • $countText",
+                      fontSize = 11.sp,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                  }
+                  IconButton(
+                    onClick = { selectedDonutIdx = null },
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("dashboard_donut_selection_close")
+                  ) {
+                    Icon(
+                      imageVector = Icons.Default.Close,
+                      contentDescription = "Cerrar selección de categoría",
+                      tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                  }
+                }
+              }
+            }
+
+            val debtPayLabel = if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else FinancialEngine.money(m.debtPaymentsM)
+            val transferLabel = if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else FinancialEngine.money0(m.transferM)
+            val adjustLabel = if (hideAmounts) HomePrivacyAndSummaryFormatter.MASKED_HOME_AMOUNT else FinancialEngine.money0(m.adjustM)
             Text(
-              text = "Incluye gastos ordinarios y abonos a préstamos/departamentales. Pagos a TDC se muestran en flujo de deuda (${FinancialEngine.money(m.debtPaymentsM)}) sin duplicar gastos; transferencias (${FinancialEngine.money0(m.transferM)}) y ajustes (${FinancialEngine.money0(m.adjustM)}) van por separado.",
+              text = "Incluye gastos ordinarios y abonos a préstamos/departamentales. Pagos a TDC se muestran en flujo de deuda ($debtPayLabel) sin duplicar gastos; transferencias ($transferLabel) y ajustes ($adjustLabel) van por separado.",
               fontSize = 11.sp,
               color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -698,8 +878,14 @@ fun DashboardScreen(
       }
     }
 
-    // 6. Ingresos vs gastos (6 meses) Bar Chart
+    // 6. Ingresos vs gastos (6 meses) Bar Chart interactivo
     item {
+      var selectedBarIdx by remember(m.months6) { mutableStateOf<Int?>(null) }
+      val selectedBarDetail = remember(m.months6, selectedBarIdx) {
+        InteractiveChartHelper.buildDashboardBarSelection(m.months6, selectedBarIdx)
+      }
+      val hideAmounts = state.hideAmountsOnHome
+
       FlujoAmoledCard(
         title = "Ingresos vs gastos (6 meses)",
         headerTrailing = {
@@ -723,9 +909,19 @@ fun DashboardScreen(
         }
         val yLabels = remember(yScale) { yScale.formattedLabelsDescending() }
         val gridColor = MaterialTheme.colorScheme.outlineVariant
+        val highlightBandColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
         val chartHeight = 148.dp
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .pointerInput(selectedBarIdx) {
+              if (selectedBarIdx != null) {
+                detectTapGestures(onTap = { selectedBarIdx = null })
+              }
+            },
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
           Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Top
@@ -758,6 +954,25 @@ fun DashboardScreen(
                   .fillMaxWidth()
                   .height(chartHeight)
                   .testTag("dashboard_bar_chart_canvas")
+                  .semantics {
+                    contentDescription = if (selectedBarDetail != null) {
+                      val incTxt = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(selectedBarDetail.incomeCents, hideAmounts)
+                      val expTxt = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(selectedBarDetail.expenseCents, hideAmounts)
+                      "Gráfica ingresos contra gastos. Mes seleccionado ${selectedBarDetail.fullLabel}, ingresos $incTxt, gastos $expTxt"
+                    } else {
+                      "Gráfica ingresos contra gastos de 6 meses. Toca una columna para ver el detalle"
+                    }
+                  }
+                  .pointerInput(m.months6) {
+                    detectTapGestures { offset ->
+                      val hit = InteractiveChartHelper.hitTestBarColumn(
+                        tapX = offset.x,
+                        canvasWidth = size.width.toFloat(),
+                        barCount = m.months6.size
+                      )
+                      selectedBarIdx = if (hit == null || selectedBarIdx == hit) null else hit
+                    }
+                  }
               ) {
                 val topInset = 7.dp.toPx()
                 val bottomInset = 7.dp.toPx()
@@ -765,6 +980,21 @@ fun DashboardScreen(
                 val baselineY = size.height - bottomInset
                 val intervals = yScale.intervalCount
                 val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+
+                val scaleMax = yScale.maxAxisValue.coerceAtLeast(1.0)
+                val count = m.months6.size.coerceAtLeast(1)
+                val groupWidth = size.width / count
+
+                selectedBarIdx?.let { selIdx ->
+                  if (selIdx in m.months6.indices) {
+                    drawRoundRect(
+                      color = highlightBandColor,
+                      topLeft = Offset(groupWidth * selIdx + 2.dp.toPx(), topInset),
+                      size = Size((groupWidth - 4.dp.toPx()).coerceAtLeast(4f), drawableHeight),
+                      cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                    )
+                  }
+                }
 
                 for (step in 0..intervals) {
                   val ratio = step.toFloat() / intervals.toFloat()
@@ -778,13 +1008,15 @@ fun DashboardScreen(
                   )
                 }
 
-                val scaleMax = yScale.maxAxisValue.coerceAtLeast(1.0)
-                val count = m.months6.size.coerceAtLeast(1)
-                val groupWidth = size.width / count
                 val gapPx = 2.dp.toPx()
                 val barWidth = (groupWidth * 0.28f).coerceIn(4.dp.toPx(), 24.dp.toPx())
 
                 m.months6.forEachIndexed { idx, item ->
+                  val barAlpha = when {
+                    selectedBarIdx == null -> 1f
+                    selectedBarIdx == idx -> 1f
+                    else -> 0.28f
+                  }
                   val centerX = groupWidth * idx + groupWidth / 2f
                   val incH = if (item.inc > 0.0) {
                     ((item.inc / scaleMax) * drawableHeight).toFloat().coerceIn(3.dp.toPx(), drawableHeight)
@@ -799,7 +1031,7 @@ fun DashboardScreen(
 
                   if (incH > 0f) {
                     drawRoundRect(
-                      color = EmeraldAccent,
+                      color = EmeraldAccent.copy(alpha = barAlpha),
                       topLeft = Offset(centerX - barWidth - gapPx / 2f, baselineY - incH),
                       size = Size(barWidth, incH),
                       cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
@@ -807,7 +1039,7 @@ fun DashboardScreen(
                   }
                   if (expH > 0f) {
                     drawRoundRect(
-                      color = RoseAccent,
+                      color = RoseAccent.copy(alpha = barAlpha),
                       topLeft = Offset(centerX + gapPx / 2f, baselineY - expH),
                       size = Size(barWidth, expH),
                       cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
@@ -819,18 +1051,34 @@ fun DashboardScreen(
               Row(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .padding(top = 4.dp)
+                  .padding(top = 2.dp)
               ) {
-                m.months6.forEach { item ->
+                m.months6.forEachIndexed { idx, item ->
+                  val isSelected = selectedBarIdx == idx
+                  val incDesc = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(item.incCents, hideAmounts)
+                  val expDesc = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(item.expCents, hideAmounts)
                   Box(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                      .weight(1f)
+                      .heightIn(min = 48.dp)
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(
+                        if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent
+                      )
+                      .clickable {
+                        selectedBarIdx = if (selectedBarIdx == idx) null else idx
+                      }
+                      .semantics {
+                        contentDescription = "${InteractiveChartHelper.formatMonthYearLabel(item.ym, item.label)}, ingresos $incDesc, gastos $expDesc"
+                      }
+                      .testTag("dashboard_bar_month_btn_$idx"),
                     contentAlignment = Alignment.Center
                   ) {
                     Text(
                       text = item.label.uppercase(),
                       fontSize = 11.sp,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      fontWeight = FontWeight.Medium,
+                      color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                      fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium,
                       maxLines = 1,
                       softWrap = false
                     )
@@ -838,6 +1086,92 @@ fun DashboardScreen(
                 }
               }
             }
+          }
+
+          if (selectedBarDetail != null) {
+            val incText = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(selectedBarDetail.incomeCents, hideAmounts)
+            val expText = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(selectedBarDetail.expenseCents, hideAmounts)
+            val netText = HomePrivacyAndSummaryFormatter.formatHomeAmountCents(selectedBarDetail.netCents, hideAmounts)
+            val countText = when (selectedBarDetail.movementCount) {
+              0 -> "Sin movimientos"
+              1 -> "1 mov"
+              else -> "${selectedBarDetail.movementCount} movs"
+            }
+            Surface(
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("dashboard_bar_selection_panel")
+                .semantics {
+                  contentDescription = "${selectedBarDetail.fullLabel}: ingreso $incText, gasto $expText, neto $netText, $countText"
+                },
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = selectedBarDetail.fullLabel,
+                      fontSize = 13.sp,
+                      fontWeight = FontWeight.ExtraBold,
+                      color = MaterialTheme.colorScheme.onSurface,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                      text = "$countText • ${String.format(Locale.US, "%.1f", selectedBarDetail.activitySharePct)}% de actividad",
+                      fontSize = 11.sp,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                  }
+                  IconButton(
+                    onClick = { selectedBarIdx = null },
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("dashboard_bar_selection_close")
+                  ) {
+                    Icon(
+                      imageVector = Icons.Default.Close,
+                      contentDescription = "Cerrar selección del mes",
+                      tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                  }
+                }
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 8.dp),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  DashboardBarStatChip("Ingreso", incText, EmeraldAccent, Modifier.weight(1f))
+                  DashboardBarStatChip("Gasto", expText, RoseAccent, Modifier.weight(1f))
+                  DashboardBarStatChip(
+                    "Neto",
+                    netText,
+                    if (selectedBarDetail.netCents >= 0L) BluePrimaryDark else RoseAccent,
+                    Modifier.weight(1f)
+                  )
+                }
+              }
+            }
+          } else if (m.months6.all { it.incCents == 0L && it.expCents == 0L }) {
+            Text(
+              text = "Sin ingresos ni gastos registrados en los últimos 6 meses.",
+              fontSize = 11.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
           }
         }
       }
@@ -999,5 +1333,43 @@ fun HealthGauge(
       useCenter = false,
       style = Stroke(width = stroke, cap = StrokeCap.Round)
     )
+  }
+}
+
+@Composable
+internal fun DashboardBarStatChip(
+  label: String,
+  value: String,
+  accentColor: Color,
+  modifier: Modifier = Modifier
+) {
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(8.dp),
+    color = accentColor.copy(alpha = 0.12f),
+    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+      verticalArrangement = Arrangement.spacedBy(1.dp)
+    ) {
+      Text(
+        text = label,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1
+      )
+      Text(
+        text = value,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.ExtraBold,
+        color = accentColor,
+        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis
+      )
+    }
   }
 }

@@ -70,8 +70,10 @@ import com.example.domain.WishlistStoreAutocomplete
 import com.example.domain.toCents
 import okhttp3.Cookie
 import com.example.widget.FlujoQuickWidgetProvider
+import com.example.widget.WidgetCustomThemeColors
 import com.example.widget.WidgetPreferences
 import com.example.widget.WidgetSkin
+import com.example.widget.WidgetThemePart
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -290,6 +292,7 @@ data class FlujoUiState(
   val quickAddNotificationEnabled: Boolean = false,
   val quickAddDefaults: QuickAddDefaults = QuickAddDefaults(),
   val widgetSkin: WidgetSkin = WidgetSkin.DARK,
+  val customWidgetTheme: WidgetCustomThemeColors = WidgetCustomThemeColors(),
   val appLogDebugEnabled: Boolean = false,
   val autoBackupEnabled: Boolean = false,
   val autoBackupFrequency: AutoBackupFrequency = AutoBackupFrequency.WEEKLY,
@@ -495,6 +498,7 @@ class MainViewModel(
   private val _quickAddNotificationEnabled = MutableStateFlow(QuickAddNotificationManager.isEnabled(appContext))
   private val _quickAddDefaults = MutableStateFlow(QuickAddNotificationManager.getDefaults(appContext))
   private val _widgetSkin = MutableStateFlow(WidgetPreferences.getSkin(appContext))
+  private val _customWidgetTheme = MutableStateFlow(WidgetPreferences.getCustomThemeColors(appContext))
   private val _appLogDebugEnabled = MutableStateFlow(AppLogger.isDetailedDebugEnabled(appContext))
   private val _lastBellOpenedMs = MutableStateFlow(prefs.getLong(PREF_LAST_BELL_OPENED_MS, 0L))
 
@@ -573,9 +577,11 @@ class MainViewModel(
     dao.getAllNotificationLogs(),
     _lastBellOpenedMs,
     combine(_quickAddNotificationEnabled, _quickAddDefaults) { enabled, defaults -> enabled to defaults },
-    combine(_widgetSkin, _appLogDebugEnabled) { skin, debugEnabled -> skin to debugEnabled },
+    combine(_widgetSkin, _customWidgetTheme, _appLogDebugEnabled) { skin, customTheme, debugEnabled ->
+      Triple(skin, customTheme, debugEnabled)
+    },
     combine(_autoBackupSettings, _lastMovementAccountId) { backupCfg, lastAccId -> backupCfg to lastAccId }
-  ) { logs, lastBellMs, (quickAddEnabled, quickAddDefs), (skin, debugEnabled), (backupCfg, lastAccId) ->
+  ) { logs, lastBellMs, (quickAddEnabled, quickAddDefs), (skin, customTheme, debugEnabled), (backupCfg, lastAccId) ->
     val unread = logs.count { log ->
       log.status == "SENT" && (log.sentAt ?: log.createdAt) > lastBellMs
     }
@@ -585,6 +591,7 @@ class MainViewModel(
       quickAddNotificationEnabled = quickAddEnabled,
       quickAddDefaults = quickAddDefs,
       widgetSkin = skin,
+      customWidgetTheme = customTheme,
       appLogDebugEnabled = debugEnabled,
       autoBackupSettings = backupCfg,
       lastMovementAccountId = lastAccId
@@ -648,6 +655,7 @@ class MainViewModel(
       quickAddNotificationEnabled = r4.quickAddNotificationEnabled,
       quickAddDefaults = r4.quickAddDefaults,
       widgetSkin = r4.widgetSkin,
+      customWidgetTheme = r4.customWidgetTheme,
       appLogDebugEnabled = r4.appLogDebugEnabled,
       autoBackupSettings = r4.autoBackupSettings,
       lastMovementAccountId = r4.lastMovementAccountId
@@ -850,6 +858,7 @@ class MainViewModel(
       quickAddNotificationEnabled = extra.quickAddNotificationEnabled,
       quickAddDefaults = extra.quickAddDefaults,
       widgetSkin = extra.widgetSkin,
+      customWidgetTheme = extra.customWidgetTheme,
       appLogDebugEnabled = extra.appLogDebugEnabled,
       autoBackupEnabled = extra.autoBackupSettings.enabled,
       autoBackupFrequency = extra.autoBackupSettings.frequency,
@@ -886,6 +895,7 @@ class MainViewModel(
         quickAddNotificationEnabled = _quickAddNotificationEnabled.value,
         quickAddDefaults = _quickAddDefaults.value,
         widgetSkin = _widgetSkin.value,
+        customWidgetTheme = _customWidgetTheme.value,
         appLogDebugEnabled = _appLogDebugEnabled.value,
         autoBackupEnabled = _autoBackupSettings.value.enabled,
         autoBackupFrequency = _autoBackupSettings.value.frequency,
@@ -954,6 +964,7 @@ class MainViewModel(
     val quickAddNotificationEnabled: Boolean,
     val quickAddDefaults: QuickAddDefaults,
     val widgetSkin: WidgetSkin,
+    val customWidgetTheme: WidgetCustomThemeColors,
     val appLogDebugEnabled: Boolean,
     val autoBackupSettings: AutoBackupSettingsSnapshot,
     val lastMovementAccountId: String?
@@ -997,6 +1008,7 @@ class MainViewModel(
     val quickAddNotificationEnabled: Boolean,
     val quickAddDefaults: QuickAddDefaults,
     val widgetSkin: WidgetSkin,
+    val customWidgetTheme: WidgetCustomThemeColors,
     val appLogDebugEnabled: Boolean,
     val autoBackupSettings: AutoBackupSettingsSnapshot,
     val lastMovementAccountId: String?
@@ -1166,6 +1178,27 @@ class MainViewModel(
     showToast("Tema de widgets actualizado: ${skin.displayName}")
   }
 
+  fun setCustomWidgetThemePart(part: WidgetThemePart, rawHex: String) {
+    val saved = WidgetPreferences.setCustomPartColor(appContext, part, rawHex)
+    if (!saved) {
+      showToast("Código hexadecimal inválido. Usa el formato #RRGGBB.")
+      return
+    }
+    _customWidgetTheme.value = WidgetPreferences.getCustomThemeColors(appContext)
+    _widgetSkin.value = WidgetSkin.CUSTOM
+    FlujoQuickWidgetProvider.refreshAllWidgets(appContext)
+    AppLogger.i("WidgetSkin", "Parte personalizada de widget actualizada: ${part.key}")
+    showToast("Color de widget actualizado: ${part.displayName}")
+  }
+
+  fun resetCustomWidgetTheme() {
+    val defaults = WidgetPreferences.resetCustomThemeColors(appContext)
+    _customWidgetTheme.value = defaults
+    FlujoQuickWidgetProvider.refreshAllWidgets(appContext)
+    AppLogger.i("WidgetSkin", "Colores personalizados de widgets restablecidos")
+    showToast("Colores personalizados de widgets restablecidos")
+  }
+
   fun setAppLogDebugEnabled(enabled: Boolean) {
     AppLogger.setDetailedDebugEnabled(appContext, enabled)
     _appLogDebugEnabled.value = enabled
@@ -1276,6 +1309,7 @@ class MainViewModel(
   fun setHideAmountsOnHome(enabled: Boolean) {
     _hideAmountsOnHome.value = enabled
     prefs.edit().putBoolean(PREF_HIDE_AMOUNTS_ON_HOME, enabled).commit()
+    FlujoQuickWidgetProvider.refreshAllWidgets(appContext)
   }
 
   fun toggleHideAmountsOnHome() {

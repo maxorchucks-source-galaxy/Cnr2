@@ -21,9 +21,9 @@ import java.util.Locale
 
 /**
  * Widget Gráficos, Calendario y Divisas (4×2):
- * - Gráfica de gastos de los últimos 7 días (Bitmap Canvas) -> abre `CHARTS`
+ * - Gráfica de gastos de los últimos 7 días (Bitmap Canvas, respeta `hideAmountsOnHome`) -> abre `CHARTS`
  * - Mini calendario del mes actual con cortes y vencimientos marcados -> abre `CALENDAR`
- * - Divisas USD / EUR / JPY en MXN + botón manual "Actualizar" (sin polling automático) -> abre `CURRENCY_HISTORY`
+ * - Divisas USD / EUR / JPY / HK$ en MXN + botón manual "Actualizar" -> abre `CURRENCY_HISTORY`
  */
 class FlujoInsightsWidgetProvider : AppWidgetProvider() {
 
@@ -56,6 +56,8 @@ class FlujoInsightsWidgetProvider : AppWidgetProvider() {
     ): RemoteViews {
       val appContext = context.applicationContext
       val views = RemoteViews(appContext.packageName, R.layout.flujo_insights_widget)
+      val hideAmounts = WidgetPreferences.shouldMaskWidgetAmounts(appContext)
+      val resolvedTheme = WidgetPreferences.resolveTheme(appContext, skinOverride = skin)
 
       val (accounts, movements, obligations) = try {
         val dao = FlujoControlDatabase.getDatabase(appContext).dao()
@@ -70,14 +72,17 @@ class FlujoInsightsWidgetProvider : AppWidgetProvider() {
 
       val chartBmp = WidgetChartBitmapRenderer.renderRecentExpenseBarsBitmap(
         movements = movements,
-        skin = skin,
+        skin = resolvedTheme.skin,
         daysCount = 7,
-        accounts = accounts
+        accounts = accounts,
+        hideAmounts = hideAmounts,
+        theme = resolvedTheme
       )
       val calendarBmp = WidgetChartBitmapRenderer.renderMiniCalendarBitmap(
         accounts = accounts,
         obligations = obligations,
-        skin = skin
+        skin = resolvedTheme.skin,
+        theme = resolvedTheme
       )
 
       views.setImageViewBitmap(R.id.widget_insights_chart_img, chartBmp)
@@ -97,10 +102,22 @@ class FlujoInsightsWidgetProvider : AppWidgetProvider() {
 
       WidgetPreferences.applySkinContainerAndText(
         views = views,
-        skin = skin,
+        skin = resolvedTheme.skin,
         rootId = R.id.widget_root_container,
         primaryTextIds = listOf(R.id.widget_insights_rates_title),
-        secondaryTextIds = listOf(R.id.widget_insights_rates_updated)
+        secondaryTextIds = listOf(R.id.widget_insights_rates_updated),
+        resolvedTheme = resolvedTheme,
+        bgImageId = R.id.widget_bg_image,
+        buttonConfigs = listOf(
+          WidgetButtonStyleTarget(
+            containerId = R.id.btn_widget_refresh_rates,
+            bgImageId = R.id.btn_widget_refresh_rates_bg,
+            labelId = R.id.btn_widget_refresh_rates_label,
+            presetDrawableRes = R.drawable.widget_btn_transfer
+          )
+        ),
+        bgWidthPx = 640,
+        bgHeightPx = 300
       )
 
       views.setOnClickPendingIntent(
