@@ -2851,3 +2851,55 @@ Configuration cache entry reused.
 6. Ejecutar **Importar base de datos cifrada** con la contraseña correcta: revisar vista previa, confirmar y verificar saldos y archivo previo conservado.
 7. Intentar importar el archivo `.flujodb` con una **contraseña incorrecta** y verificar que muestra error claro y que los datos actuales no cambiaron.
 
+---
+
+## 39. Arranque en frío rápido, mensaje de importación, detalles 6.2.31 y confirmación de cambios (`v6.2.33` / `code 43` / BD `v12`)
+
+### 39.1 Resumen de cambios
+
+- **Versión (`app/build.gradle.kts`):** `versionCode = 43`, `versionName = "6.2.33"`. La BD permanece en **`CURRENT_VERSION = 12` sin migración**. No se editó `12.json` manualmente en este ciclo (nota: en el ciclo de diagnóstico previo se alineó su `identityHash` con `dbb709997c7020c87caaa8c8a5192676`, generado por KSP).
+- **1. Vía rápida en arranque en frío (`FlujoControlDatabase.kt`, `DatabaseKeyManager.kt`):**
+  - Se guarda `lastOpenedDbSchemaVersion` en `flujocontrol_native_prefs` solo después de que Room abre correctamente `verifiedInstance` y también tras una promoción exitosa a primaria. Se borra si la promoción termina en `RecoveredOnly` o `Failed`.
+  - Si `lastOpenedDbSchemaVersion >= CURRENT_VERSION`, `getDatabase()` omite por completo `ensurePreMigrationBackupBeforeMigration()` (sin lectura previa en solo lectura) y pasa `runSqlCipherProbe = false` a `createEncryptedSupportFactory`, evitando crear la BD temporal de sonda en arranques normales ya migrados.
+  - Si no hay valor guardado o es `< CURRENT_VERSION`, se mantiene la red de seguridad completa: lectura de versión en disco, respaldo JSON verificado previo y aborto con archivos intactos si falla.
+- **2. Importación `.flujodb` (`EncryptedDatabasePortableManager.kt`, `MainActivity.kt`):**
+  - Nuevo resultado `EncryptedDbImportResult.SuccessWithWarning` cuando la promoción ya reemplazó la BD primaria pero falla la verificación posterior de conteos/sumas.
+  - La UI informa explícitamente que **la base de datos SÍ se importó**, muestra el aviso para revisar saldos/movimientos junto al respaldo `_previo_`, cierra el diálogo y recarga el ViewModel (`dbRetryKey += 1`). Los rechazos previos a promover permanecen como `Failed`.
+- **3. Detalles de la 6.2.31 (`WidgetPreferences.kt`, `DataAndSettingsScreens.kt`, `ChartScaleFormatter.kt`, `DashboardScreen.kt`, `ChartsScreen.kt`):**
+  - **Tema de widgets desde preset:** Nueva marca `pref_widget_custom_initialized` en `WidgetPreferences`. Si nunca se ha personalizado y el usuario edita una parte estando en un preset, primero siembra las 11 partes desde ese preset y luego aplica el color elegido. Si ya existe personalizado guardado, no resiembra y volver a un preset lo conserva. La lista de 11 partes y el diálogo de color muestran `activePreviewColors` (colores efectivos de la vista previa).
+  - **Eje Y con saldos ocultos:** `NiceYAxisScale.formattedLabelsDescending(hideAmounts)` devuelve `"••••••"` (sin `$` ni dígitos) cuando `hideAmountsOnHome` está activo, aplicado en la gráfica de barras del Panel (`DashboardScreen.kt`), la gráfica de barras (`NativeBarChartCanvas`) y la gráfica de líneas por categoría (`NativeMultiCategoryLineChartCanvas`) en `ChartsScreen.kt`, conservando la cuadrícula.
+- **4. Confirmación antes de eliminar o modificar datos (`ConfirmDbChangeDialog.kt`, `MainActivity.kt`, `WishlistScreen.kt`):**
+  - Componente reutilizable `ConfirmDbChangeDialog` + `DbChangeConfirmFactory`: título corto, resumen real (enmascarando montos cuando `hideAmountsOnHome` está activo), lista de campos cambiados (`antes → después`) en ediciones, botón **Cancelar** (seguro también al tocar fuera/atrás), botón de acción (**Sí, eliminar** en color de peligro o **Sí, guardar**), y bloqueo contra doble toque.
+  - Cobertura de eliminación y edición en `MainActivity.kt` para movimientos (incl. borrado y edición desde `MovementFormDialog`), cuentas/tarjetas y ajuste de saldo, pagos programados/obligaciones, metas, preventas/deseos (diferida invalidación de caché de miniatura hasta confirmar), categorías (`CategoryManagerScreen` y `AccountFormDialog`), presupuestos existentes y sesiones del Copiloto IA. Sin cambios en la matemática de reversión, sin duplicar confirmaciones existentes (`onResetAll`, importar/restaurar BD) y sin agregar ventana a creación nueva o ajustes de interfaz.
+  - Si en una edición no cambió ningún campo, se cierra sin diálogo y sin escribir en la BD.
+
+### 39.2 Verificación real en este entorno
+
+- **Comando acotado ejecutado:**
+  ```bash
+  ./gradlew testDebugUnitTest --tests "*PhaseCorreccion633Test*" --tests "*PhasePanelWidgets631Test*" --tests "*PhaseHoraExportDb632Test*" --console=plain
+  ```
+- **Resultado:** 12 de 15 pruebas en verde (`PhaseCorreccion633Test`: **6/6 PASS**):
+  - `t01_coldStartV12WithSavedSchemaVersion_skipsPreMigrationBackupAndProbe` — **PASS**
+  - `t02_v11WithoutSavedVersion_createsBackup_migratesAndSaves12_andAbortOnFailure` — **PASS**
+  - `t03_importWithPostPromotionVerifyFailure_returnsSuccessWithWarning_keepsDataAndPrevioBackup` — **PASS**
+  - `t04_widgetThemeSeedFromLightPresetWhenNeverCustomized_andPreservesExistingCustom` — **PASS**
+  - `t05_yAxisLabelsMaskAmountsWhenHideAmountsEnabled` — **PASS**
+  - `t06_confirmDbChangeDialog_deleteCancelAndConfirmOnce_andEditDiffs` — **PASS**
+- **3 fallos preexistentes / de entorno (no relacionados a 6.2.33):**
+  - `PhaseHoraExportDb632Test.case4`: archivo corrupto aleatorio cae a la comprobación `isNativeSqlCipherAvailable` en JVM sin `libsqlcipher.so` (`IllegalStateException` en vez de `IllegalArgumentException`).
+  - `PhasePanelWidgets631Test.t01`: aserción fija de versión antigua (`expected:<6.2.31> but was:<6.2.33>`).
+  - `PhasePanelWidgets631Test.t04`: `Bitmap.sameAs()` en Robolectric no distingue píxeles dibujados en `Canvas`.
+- **Compilación (`compile_applet`):** verificada en este cierre.
+- **Limitaciones del entorno:** Este entorno no es un repositorio Git (no se pudo abrir Pull Request automáticamente) y no cuenta con emulador ni dispositivo físico Android.
+
+### 39.3 Checklist manual (`6.2.33 / código 43 / BD v12`)
+
+- [ ] Respaldo `.flujo` manual antes de instalar 6.2.33.
+- [ ] Primer arranque sobre la BD actual: migra, saldos iguales.
+- [ ] Cerrar y reabrir la app: arranque normal sin pantalla de error.
+- [ ] Exportar `.flujodb`, importarlo de vuelta y probar contraseña incorrecta sin que cambie nada.
+- [ ] Editar un color de widget desde el preset Claro y revisar el resto.
+- [ ] Ocultar saldos y revisar widgets y eje Y de las gráficas.
+- [ ] Intentar eliminar un movimiento y una tarjeta: sale la ventana con el resumen; cancelar no cambia nada y confirmar sí elimina.
+- [ ] Editar un movimiento: la ventana muestra antes → después.

@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 12,
-    "identityHash": "50296a44812758d8920aa03e07c66e8e",
+    "identityHash": "dbb709997c7020c87caaa8c8a5192676",
     "entities": [
       {
         "tableName": "accounts",

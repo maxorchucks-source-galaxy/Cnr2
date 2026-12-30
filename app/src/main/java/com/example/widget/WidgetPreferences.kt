@@ -177,11 +177,26 @@ object WidgetPreferences {
   const val PREF_WIDGET_SKIN = "pref_widget_skin"
   const val PREF_HIDE_AMOUNTS_ON_HOME = "hideAmountsOnHome"
   private const val PREF_CUSTOM_PREFIX = "pref_widget_custom_"
+  private const val PREF_CUSTOM_THEME_INITIALIZED = "pref_widget_custom_initialized"
 
   private val HEX_6_REGEX = Regex("^#[0-9A-F]{6}$")
   private val FREE_TEXT_MONEY_REGEX = Regex("""-?(?:HK\$|US\$|MX\$|\$)\s?\d[\d,]*(?:\.\d{1,2})?""")
 
   fun customPartPrefKey(part: WidgetThemePart): String = "$PREF_CUSTOM_PREFIX${part.key}"
+
+  fun hasCustomThemeSaved(context: Context): Boolean {
+    val prefs = try {
+      context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    } catch (_: Throwable) {
+      return false
+    }
+    return hasCustomThemeSaved(prefs)
+  }
+
+  private fun hasCustomThemeSaved(prefs: android.content.SharedPreferences): Boolean {
+    return prefs.getBoolean(PREF_CUSTOM_THEME_INITIALIZED, false) ||
+      WidgetThemePart.entries.any { prefs.contains(customPartPrefKey(it)) }
+  }
 
   fun sanitizeHexOrNull(raw: String?): String? {
     val clean = raw?.trim()?.uppercase()?.removePrefix("#") ?: return null
@@ -266,10 +281,19 @@ object WidgetPreferences {
 
   fun setCustomPartColor(context: Context, part: WidgetThemePart, rawHex: String): Boolean {
     val clean = sanitizeHexOrNull(rawHex) ?: return false
-    context.applicationContext
-      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-      .edit()
+    val appContext = context.applicationContext
+    val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val currentSkin = getSkin(appContext)
+    val editor = prefs.edit()
+    if (!hasCustomThemeSaved(prefs) && currentSkin != WidgetSkin.CUSTOM) {
+      val seeded = presetToCustomColors(currentSkin)
+      WidgetThemePart.entries.forEach { entry ->
+        editor.putString(customPartPrefKey(entry), seeded.hexFor(entry))
+      }
+    }
+    editor
       .putString(customPartPrefKey(part), clean)
+      .putBoolean(PREF_CUSTOM_THEME_INITIALIZED, true)
       .putString(PREF_WIDGET_SKIN, WidgetSkin.CUSTOM.key)
       .apply()
     return true
@@ -289,6 +313,7 @@ object WidgetPreferences {
     sanitized.forEach { (part, hex) ->
       editor.putString(customPartPrefKey(part), hex)
     }
+    editor.putBoolean(PREF_CUSTOM_THEME_INITIALIZED, true)
     if (activateCustom) {
       editor.putString(PREF_WIDGET_SKIN, WidgetSkin.CUSTOM.key)
     }
@@ -304,6 +329,7 @@ object WidgetPreferences {
     WidgetThemePart.entries.forEach { part ->
       editor.putString(customPartPrefKey(part), defaults.hexFor(part))
     }
+    editor.putBoolean(PREF_CUSTOM_THEME_INITIALIZED, true)
     editor.apply()
     return defaults
   }

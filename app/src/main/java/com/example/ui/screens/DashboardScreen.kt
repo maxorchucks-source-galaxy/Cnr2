@@ -907,7 +907,7 @@ fun DashboardScreen(
         val yScale = remember(rawMaxVal) {
           ChartScaleFormatter.computeNiceYAxisScale(rawMaxVal)
         }
-        val yLabels = remember(yScale) { yScale.formattedLabelsDescending() }
+        val yLabels = remember(yScale, hideAmounts) { yScale.formattedLabelsDescending(hideAmounts = hideAmounts) }
         val gridColor = MaterialTheme.colorScheme.outlineVariant
         val highlightBandColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
         val chartHeight = 148.dp

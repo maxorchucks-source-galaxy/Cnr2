@@ -1,7 +1,7 @@
 # Historial de Informes de Correcciones y Auditoría — FlujoControl Pro (Fases 0 a 6 y Rondas 2 a 5)
 
 > Este archivo conserva íntegro el historial de correcciones, auditorías y salidas de verificación correspondientes a las Fases 0–6, Ronda 2, Ronda 3, Ronda 4, Ronda 4.1, Ronda 4.2, Respuesta rápida 6.1.3 y visibilidad de paquetes Android 11+.
-> Para la **Ronda 6** y la **auditoría bancaria / producción más reciente**, consulta `INFORME-CORRECCIONES.md`.
+> Para la **Ronda 6**, la **auditoría bancaria / producción** y la corrección **v6.2.33 / code 43** (§39), consulta `INFORME-CORRECCIONES.md`.
 
 ---
 

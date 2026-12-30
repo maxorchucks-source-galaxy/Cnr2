@@ -1473,7 +1473,8 @@ fun ChartsScreen(
               buckets = buckets,
               selectedCategories = orderedSelectedCats,
               palette = palette,
-              isExpandedLandscape = false
+              isExpandedLandscape = false,
+              hideAmounts = state.hideAmountsOnHome
             )
           }
         }
@@ -2469,7 +2470,8 @@ private fun FullscreenLandscapeChartOverlay(
                     buckets = buckets,
                     selectedCategories = orderedSelectedCats,
                     palette = palette,
-                    isExpandedLandscape = true
+                    isExpandedLandscape = true,
+                    hideAmounts = hideAmounts
                   )
                 }
               }
@@ -2698,7 +2700,7 @@ private fun NativeBarChartCanvas(
   val yScale = remember(rawMaxVal) {
     ChartScaleFormatter.computeNiceYAxisScale(rawMaxVal)
   }
-  val yLabels = remember(yScale) { yScale.formattedLabelsDescending() }
+  val yLabels = remember(yScale, hideAmounts) { yScale.formattedLabelsDescending(hideAmounts = hideAmounts) }
   val gridColor = MaterialTheme.colorScheme.outlineVariant
   val highlightBandColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
   var canvasPixelSize by remember { mutableStateOf(IntSize.Zero) }
@@ -3357,7 +3359,8 @@ private fun NativeMultiCategoryLineChartCanvas(
   buckets: List<ChartBucket>,
   selectedCategories: List<String>,
   palette: List<Color>,
-  isExpandedLandscape: Boolean = false
+  isExpandedLandscape: Boolean = false,
+  hideAmounts: Boolean = false
 ) {
   if (buckets.isEmpty() || selectedCategories.isEmpty()) {
     Text(
@@ -3385,7 +3388,7 @@ private fun NativeMultiCategoryLineChartCanvas(
   val yScale = remember(rawMaxVal) {
     ChartScaleFormatter.computeNiceYAxisScale(rawMaxVal)
   }
-  val yLabels = remember(yScale) { yScale.formattedLabelsDescending() }
+  val yLabels = remember(yScale, hideAmounts) { yScale.formattedLabelsDescending(hideAmounts = hideAmounts) }
   val gridColor = MaterialTheme.colorScheme.outlineVariant
   val guideColor = MaterialTheme.colorScheme.primary
   var touchedBucketIndex by remember(buckets, legendEntries) { mutableStateOf<Int?>(null) }

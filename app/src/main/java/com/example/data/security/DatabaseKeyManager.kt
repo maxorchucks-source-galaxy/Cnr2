@@ -186,10 +186,16 @@ object DatabaseKeyManager {
   fun createEncryptedSupportFactory(
     context: Context,
     dbName: String,
-    passphrase: ByteArray = getOrCreatePassphrase(context)
+    passphrase: ByteArray = getOrCreatePassphrase(context),
+    runSqlCipherProbe: Boolean = true
   ): SupportSQLiteOpenHelper.Factory {
     val appContext = context.applicationContext
-    val nativeLoaded = tryLoadNativeSqlCipher(appContext, dbName, passphrase)
+    val nativeLoaded = tryLoadNativeSqlCipher(
+      context = appContext,
+      dbName = dbName,
+      passphrase = passphrase,
+      runProbe = runSqlCipherProbe
+    )
     if (nativeLoaded) {
       migratePlaintextToSqlCipherNativeIfNeeded(appContext, dbName, passphrase)
       return SupportFactory(passphrase.clone())
@@ -289,10 +295,14 @@ object DatabaseKeyManager {
     destSealedFile.writeBytes(out)
   }
 
+  @Volatile
+  internal var nativeProbeCallCount: Int = 0
+
   /**
    * Sonda si SQLCipher nativo (`libsqlcipher.so`) está disponible y operativo en este dispositivo/ABI.
    */
   internal fun isNativeSqlCipherAvailable(context: Context): Boolean {
+    nativeProbeCallCount += 1
     val appContext = context.applicationContext
     val probePassphrase = ByteArray(16).also { SecureRandom().nextBytes(it) }
     val probeFile = File(appContext.cacheDir, "sqlcipher_abi_probe_${System.nanoTime()}.db")
@@ -319,20 +329,24 @@ object DatabaseKeyManager {
   private fun tryLoadNativeSqlCipher(
     context: Context,
     dbName: String,
-    passphrase: ByteArray
+    passphrase: ByteArray,
+    runProbe: Boolean = true
   ): Boolean {
     return try {
       SqlCipherDatabase.loadLibs(context)
-      // Probe that native SQLCipher can actually open/create a database on this ABI/page-size
-      val probeFile = File(context.cacheDir, "sqlcipher_abi_probe.db")
-      if (probeFile.exists()) probeFile.delete()
-      val probeDb = SqlCipherDatabase.openOrCreateDatabase(
-        probeFile.absolutePath,
-        passphrase,
-        null
-      )
-      probeDb.close()
-      probeFile.delete()
+      if (runProbe) {
+        nativeProbeCallCount += 1
+        // Probe that native SQLCipher can actually open/create a database on this ABI/page-size
+        val probeFile = File(context.cacheDir, "sqlcipher_abi_probe.db")
+        if (probeFile.exists()) probeFile.delete()
+        val probeDb = SqlCipherDatabase.openOrCreateDatabase(
+          probeFile.absolutePath,
+          passphrase,
+          null
+        )
+        probeDb.close()
+        probeFile.delete()
+      }
 
       // Also verify that if the target DB already exists in SQLCIPH1 (JVM-sealed) format, we use JvmEncryptedOpenHelperFactory
       val targetFile = context.getDatabasePath(dbName)

@@ -18,8 +18,12 @@ data class NiceYAxisScale(
   val intervalCount: Int
     get() = (ticksAscending.size - 1).coerceAtLeast(1)
 
-  fun formattedLabelsDescending(): List<String> =
-    ticksDescending.map { ChartScaleFormatter.formatCompactCurrency(it) }
+  fun formattedLabelsDescending(hideAmounts: Boolean = false): List<String> =
+    if (hideAmounts) {
+      ticksDescending.map { "••••••" }
+    } else {
+      ticksDescending.map { ChartScaleFormatter.formatCompactCurrency(it) }
+    }
 }
 
 data class TrendLegendItem<T>(

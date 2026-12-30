@@ -733,14 +733,6 @@ fun WishlistScreen(
       onConvertToMxn = onConvertToMxn,
       onDismiss = { showFormDialog = false },
       onSave = { saved ->
-        val oldUrl = editingItem?.imageUrl?.trim()
-        val newUrl = saved.imageUrl?.trim()
-        if (!oldUrl.isNullOrBlank() && oldUrl != newUrl) {
-          val usedElsewhere = state.wishlist.any { it.id != saved.id && it.imageUrl?.trim() == oldUrl }
-          if (!usedElsewhere) {
-            WishlistThumbnailCache.invalidateUrl(context, oldUrl)
-          }
-        }
         onSaveItem(saved)
         showFormDialog = false
       }

@@ -10,12 +10,10 @@ import com.example.data.local.PreMigrationBackupException
 import com.example.data.local.PreMigrationBackupManager
 import com.example.data.security.DatabaseKeyManager
 import com.example.data.security.EncryptedDatabasePortableManager
-import com.example.domain.AiContextMode
-import com.example.domain.AiTokenMode
 import com.example.domain.BackupAndAiHelper
 import com.example.domain.FinancialEngine
 import com.example.domain.HtmlReportGenerator
-import com.example.domain.InteractiveChartModels
+import com.example.domain.InteractiveChartHelper
 import com.example.domain.MovementTimeFormatter
 import com.example.viewmodel.MainViewModel
 import com.example.widget.QuickMovementWidgetActivity
@@ -326,7 +324,7 @@ class PhaseHoraExportDb632Test {
     val sameDayAlim = dao.getAllMovementsList().filter { it.category == "Alimentación" }
     assertEquals(listOf("Café rápido", "Comida corrida editada", "Compra sin hora editada"), sameDayAlim.map { it.title })
 
-    val drilldown = InteractiveChartModels.resolveCategoryDrilldownMovements(
+    val drilldown = InteractiveChartHelper.resolveCategoryDrilldownMovements(
       allMovements = dao.getAllMovementsList(),
       accountsById = dao.getAllAccountsList().associateBy { it.id },
       startDate = "2026-12-01",
@@ -388,8 +386,8 @@ class PhaseHoraExportDb632Test {
       question = "¿En qué gasté?",
       priority = "NEUTRAL",
       metrics = vm.uiState.value.metrics,
-      tokenMode = AiTokenMode.NORMAL,
-      contextMode = AiContextMode.DETAILED,
+      tokenMode = BackupAndAiHelper.AiTokenMode.NORMAL,
+      contextMode = BackupAndAiHelper.AiContextMode.FULL,
       accounts = dao.getAllAccountsList(),
       movements = sameDayAlim,
       ctxIncludeAccountNames = true,

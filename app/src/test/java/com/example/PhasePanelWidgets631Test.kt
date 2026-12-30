@@ -347,7 +347,7 @@ class PhasePanelWidgets631Test {
     val dao = db.dao()
     val todayIso = FinancialEngine.todayISO()
     dao.upsertAccount(AccountEntity(id = "a_priv", name = "Nómina", type = "DEBIT", balanceCents = 1_234_567L))
-    dao.upsertMovement(
+    dao.insertMovement(
       MovementEntity(
         id = "m_priv",
         date = todayIso,

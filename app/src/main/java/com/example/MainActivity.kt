@@ -167,8 +167,11 @@ import com.example.domain.HomePrivacyAndSummaryFormatter
 import com.example.domain.toCents
 import com.example.ui.components.AccountFormDialog
 import com.example.ui.components.AdjustBalanceDialog
+import com.example.ui.components.ConfirmDbChangeDialog
 import com.example.ui.components.ConfirmObligationDialog
 import com.example.ui.components.CurrencyTickerStrip
+import com.example.ui.components.DbChangeConfirmFactory
+import com.example.ui.components.DbChangeConfirmSpec
 import com.example.ui.components.DepositGoalDialog
 import com.example.ui.components.GoalFormDialog
 import com.example.ui.components.MovementFormDialog
@@ -1361,6 +1364,16 @@ class MainActivity : FragmentActivity() {
                             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                             dbRetryKey += 1
                           }
+                          is EncryptedDatabasePortableManager.EncryptedDbImportResult.SuccessWithWarning -> {
+                            encryptedDbImportPreview = null
+                            pendingEncryptedDbFile = null
+                            cleanupPendingEncryptedDbImport()
+                            val msg = "La base de datos SÍ se importó (${importRes.accountsCount} cuentas, ${importRes.movementsCount} movimientos). " +
+                              "Aviso: ${importRes.warning}" +
+                              (importRes.previousPrimaryBackupName?.let { " Copia anterior: $it." } ?: "")
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                            dbRetryKey += 1
+                          }
                           is EncryptedDatabasePortableManager.EncryptedDbImportResult.Failed -> {
                             Toast.makeText(this@MainActivity, importRes.reason, Toast.LENGTH_LONG).show()
                           }
@@ -1943,6 +1956,7 @@ fun FlujoControlNativeApp(
   var showGoalDialog by rememberSaveable { mutableStateOf(false) }
   var editingGoal by remember { mutableStateOf<GoalEntity?>(null) }
   var depositGoalTarget by remember { mutableStateOf<GoalEntity?>(null) }
+  var pendingDbConfirm by remember { mutableStateOf<DbChangeConfirmSpec?>(null) }
 
   val navController = rememberNavController()
   LaunchedEffect(state.currentScreen) {
@@ -2236,7 +2250,16 @@ fun FlujoControlNativeApp(
               onCreateNewSession = { vm.createNewCopilotSession() },
               onSelectSession = { sessionId -> vm.selectCopilotSession(sessionId) },
               onRenameSession = { sessionId, newTitle -> vm.renameCopilotSession(sessionId, newTitle) },
-              onDeleteSession = { sessionId -> vm.deleteCopilotSession(sessionId) },
+              onDeleteSession = { sessionId ->
+                val target = state.copilotSessions.firstOrNull { it.id == sessionId }
+                if (target != null) {
+                  pendingDbConfirm = DbChangeConfirmFactory.deleteCopilotSession(target) {
+                    vm.deleteCopilotSession(sessionId)
+                  }
+                } else {
+                  vm.deleteCopilotSession(sessionId)
+                }
+              },
               onSendMessageWithAttachment = { prompt, imageUri, attachmentFileName, attachmentTextContent ->
                 vm.sendCopilotMessage(prompt, imageUri, attachmentFileName, attachmentTextContent)
               },
@@ -2276,7 +2299,17 @@ fun FlujoControlNativeApp(
             onPayDebt = { payDebtTarget = it },
             onAdjustBalance = { adjustBalanceTarget = it },
             onToggleStatus = { vm.toggleAccountStatus(it) },
-            onDeleteAccount = { vm.deleteAccount(it) },
+            onDeleteAccount = { accId ->
+              val target = state.accounts.firstOrNull { it.id == accId }
+              if (target != null) {
+                pendingDbConfirm = DbChangeConfirmFactory.deleteAccount(
+                  account = target,
+                  hideAmounts = state.hideAmountsOnHome
+                ) {
+                  vm.deleteAccount(accId)
+                }
+              }
+            },
             onConfirmObligation = { confirmingObligation = it },
             onActiveAccountChanged = { accountsSelectedAccountId = it },
             loadAccountMovements = { accountId -> vm.getMovementsForAccount(accountId) }
@@ -2294,7 +2327,17 @@ fun FlujoControlNativeApp(
               obligationInitialDate = null
               showObligationDialog = true
             },
-            onDeleteObligation = { vm.deleteObligation(it) },
+            onDeleteObligation = { obId ->
+              val target = state.obligations.firstOrNull { it.id == obId }
+              if (target != null) {
+                pendingDbConfirm = DbChangeConfirmFactory.deleteObligation(
+                  obligation = target,
+                  hideAmounts = state.hideAmountsOnHome
+                ) {
+                  vm.deleteObligation(obId)
+                }
+              }
+            },
             onConfirmObligation = { confirmingObligation = it },
             onToggleReminder = { vm.toggleObligationReminder(it) },
             onOpenSettingsNotifications = { vm.navigateTo(AppScreen.SETTINGS) },
@@ -2323,7 +2366,18 @@ fun FlujoControlNativeApp(
               editingMovement = mov
               showMovementDialog = true
             },
-            onDeleteMovement = { vm.deleteMovement(it) },
+            onDeleteMovement = { movId ->
+              val target = state.movements.firstOrNull { it.id == movId }
+              if (target != null) {
+                pendingDbConfirm = DbChangeConfirmFactory.deleteMovement(
+                  movement = target,
+                  accounts = state.accounts,
+                  hideAmounts = state.hideAmountsOnHome
+                ) {
+                  vm.deleteMovement(movId)
+                }
+              }
+            },
             onExportCsv = {
               vm.exportCsvAsync { csv ->
                 onSaveDocumentFile("flujocontrol_movimientos_${FinancialEngine.todayISO()}.csv", csv, "text/csv")
@@ -2416,7 +2470,22 @@ fun FlujoControlNativeApp(
 
           AppScreen.BUDGET -> BudgetScreen(
             state = state,
-            onSaveBudget = { cat, limit -> vm.saveBudget(cat, limit) },
+            onSaveBudget = { cat, limit ->
+              val existing = state.budgets.firstOrNull { it.category.equals(cat, ignoreCase = true) }
+              if (existing != null) {
+                val spec = DbChangeConfirmFactory.editBudget(
+                  category = cat,
+                  beforeLimitMxn = existing.monthlyLimitCents / 100.0,
+                  afterLimitMxn = limit,
+                  hideAmounts = state.hideAmountsOnHome
+                ) {
+                  vm.saveBudget(cat, limit)
+                }
+                if (spec != null) pendingDbConfirm = spec
+              } else {
+                vm.saveBudget(cat, limit)
+              }
+            },
             onSuggestBudgets = { vm.suggestBudgets() }
           )
 
@@ -2430,19 +2499,64 @@ fun FlujoControlNativeApp(
               editingGoal = it
               showGoalDialog = true
             },
-            onDeleteGoal = { vm.deleteGoal(it) },
+            onDeleteGoal = { goalId ->
+              val target = state.goals.firstOrNull { it.id == goalId }
+              if (target != null) {
+                pendingDbConfirm = DbChangeConfirmFactory.deleteGoal(
+                  goal = target,
+                  hideAmounts = state.hideAmountsOnHome
+                ) {
+                  vm.deleteGoal(goalId)
+                }
+              }
+            },
             onDepositGoal = { depositGoalTarget = it },
             onCreateEmergencyFund = { vm.createEmergencyGoal(it) }
           )
 
           AppScreen.WISHLIST -> {
+            val wishlistCtx = androidx.compose.ui.platform.LocalContext.current
             WishlistScreen(
               state = state,
               onRefreshRates = { vm.refreshExchangeRates(silent = false) },
               onOpenCurrencyHistory = { vm.navigateTo(AppScreen.CURRENCY_HISTORY) },
               onConvertToMxn = { amt, curr -> vm.convertToMxn(amt, curr) },
-              onSaveItem = { vm.saveWishlistItem(it) },
-              onDeleteItem = { vm.deleteWishlistItem(it) },
+              onSaveItem = { saved ->
+                val existing = state.wishlist.firstOrNull { it.id == saved.id }
+                val applySave = {
+                  val oldUrl = existing?.imageUrl?.trim()
+                  val newUrl = saved.imageUrl?.trim()
+                  if (!oldUrl.isNullOrBlank() && oldUrl != newUrl) {
+                    val usedElsewhere = state.wishlist.any { it.id != saved.id && it.imageUrl?.trim() == oldUrl }
+                    if (!usedElsewhere) {
+                      com.example.domain.WishlistThumbnailCache.invalidateUrl(wishlistCtx, oldUrl)
+                    }
+                  }
+                  vm.saveWishlistItem(saved)
+                }
+                if (existing != null) {
+                  val spec = DbChangeConfirmFactory.editWishlistItem(
+                    before = existing,
+                    after = saved,
+                    hideAmounts = state.hideAmountsOnHome,
+                    onConfirm = applySave
+                  )
+                  if (spec != null) pendingDbConfirm = spec
+                } else {
+                  applySave()
+                }
+              },
+              onDeleteItem = { itemId ->
+                val target = state.wishlist.firstOrNull { it.id == itemId }
+                if (target != null) {
+                  pendingDbConfirm = DbChangeConfirmFactory.deleteWishlistItem(
+                    item = target,
+                    hideAmounts = state.hideAmountsOnHome
+                  ) {
+                    vm.deleteWishlistItem(itemId)
+                  }
+                }
+              },
               onAcquireItem = { item, accId, mxnAmt -> vm.acquireWishlistItem(item, accId, mxnAmt) },
               onReopenItem = { vm.reopenWishlistItem(it) },
               onExportExcel = {
@@ -2579,8 +2693,29 @@ fun FlujoControlNativeApp(
             categories = state.accountCategories,
             onBackToSettings = { vm.navigateTo(AppScreen.SETTINGS) },
             onAddCategory = { accId, name, type, icon -> vm.addAccountCategory(accId, name, type, icon) },
-            onUpdateCategory = { cat, newName, newIcon, newType -> vm.updateAccountCategory(cat, newName, newIcon, newType) },
-            onDeleteCategory = { catId -> vm.deleteAccountCategory(catId) },
+            onUpdateCategory = { cat, newName, newIcon, newType ->
+              val spec = DbChangeConfirmFactory.editCategory(
+                before = cat,
+                newName = newName,
+                newIcon = newIcon,
+                newType = newType,
+                accounts = state.accounts
+              ) {
+                vm.updateAccountCategory(cat, newName, newIcon, newType)
+              }
+              if (spec != null) pendingDbConfirm = spec
+            },
+            onDeleteCategory = { catId ->
+              val target = state.accountCategories.firstOrNull { it.id == catId }
+              if (target != null) {
+                pendingDbConfirm = DbChangeConfirmFactory.deleteCategory(
+                  category = target,
+                  accounts = state.accounts
+                ) {
+                  vm.deleteAccountCategory(catId)
+                }
+              }
+            },
             onMoveCategory = { cat, targetAccId -> vm.moveCategoryToAccount(cat, targetAccId) },
             onCopyCategory = { cat, targetAccId -> vm.copyCategoryToAccount(cat, targetAccId) },
             onResetDefaults = { acc -> vm.resetAccountCategoriesToDefault(acc) }
@@ -2740,10 +2875,32 @@ fun FlujoControlNativeApp(
       accountCategories = state.accountCategories,
       onDismiss = { showAccountDialog = false },
       onSave = { acc, isNew, autoSync, syncCat, syncCutoff ->
-        vm.saveAccount(acc, isNew, autoSync, syncCat, syncCutoff)
+        val existing = if (!isNew) editingAccount ?: state.accounts.firstOrNull { it.id == acc.id } else null
+        if (existing != null) {
+          val spec = DbChangeConfirmFactory.editAccount(
+            before = existing,
+            after = acc,
+            hideAmounts = state.hideAmountsOnHome
+          ) {
+            vm.saveAccount(acc, isNew, autoSync, syncCat, syncCutoff)
+          }
+          if (spec != null) pendingDbConfirm = spec
+        } else {
+          vm.saveAccount(acc, isNew, autoSync, syncCat, syncCutoff)
+        }
       },
       onAddCategory = { accId, name, type, icon -> vm.addAccountCategory(accId, name, type, icon) },
-      onDeleteCategory = { catId -> vm.deleteAccountCategory(catId) }
+      onDeleteCategory = { catId ->
+        val target = state.accountCategories.firstOrNull { it.id == catId }
+        if (target != null) {
+          pendingDbConfirm = DbChangeConfirmFactory.deleteCategory(
+            category = target,
+            accounts = state.accounts
+          ) {
+            vm.deleteAccountCategory(catId)
+          }
+        }
+      }
     )
   }
 
@@ -2762,7 +2919,16 @@ fun FlujoControlNativeApp(
     AdjustBalanceDialog(
       account = acc,
       onDismiss = { adjustBalanceTarget = null },
-      onAdjust = { targetAcc, realBal -> vm.adjustAccountBalance(targetAcc, realBal) }
+      onAdjust = { targetAcc, realBal ->
+        val spec = DbChangeConfirmFactory.adjustAccountBalance(
+          account = targetAcc,
+          newBalanceMxn = realBal,
+          hideAmounts = state.hideAmountsOnHome
+        ) {
+          vm.adjustAccountBalance(targetAcc, realBal)
+        }
+        if (spec != null) pendingDbConfirm = spec
+      }
     )
   }
 
@@ -2780,9 +2946,25 @@ fun FlujoControlNativeApp(
         obligationInitialDate = null
       },
       onSave = { savedOb ->
-        vm.saveObligation(savedOb)
-        if (savedOb.reminderEnabled) {
-          onSyncObligationReminders(listOf(savedOb))
+        val existing = editingObligation ?: state.obligations.firstOrNull { it.id == savedOb.id }
+        if (existing != null) {
+          val spec = DbChangeConfirmFactory.editObligation(
+            before = existing,
+            after = savedOb,
+            accounts = state.accounts,
+            hideAmounts = state.hideAmountsOnHome
+          ) {
+            vm.saveObligation(savedOb)
+            if (savedOb.reminderEnabled) {
+              onSyncObligationReminders(listOf(savedOb))
+            }
+          }
+          if (spec != null) pendingDbConfirm = spec
+        } else {
+          vm.saveObligation(savedOb)
+          if (savedOb.reminderEnabled) {
+            onSyncObligationReminders(listOf(savedOb))
+          }
         }
       }
     )
@@ -2812,23 +2994,47 @@ fun FlujoControlNativeApp(
         editingMovement = null
       },
       onDeleteMovement = { movId ->
-        vm.deleteMovement(movId)
+        val target = editingMovement ?: state.movements.firstOrNull { it.id == movId }
+        if (target != null) {
+          pendingDbConfirm = DbChangeConfirmFactory.deleteMovement(
+            movement = target,
+            accounts = state.accounts,
+            hideAmounts = state.hideAmountsOnHome
+          ) {
+            vm.deleteMovement(movId)
+          }
+        }
       },
       onSaveMovementWithTime = { date, time, type, amount, accountId, toAccountId, title, category ->
         val currentEditing = editingMovement
         if (currentEditing != null) {
-          vm.updateMovement(
-            movementId = currentEditing.id,
-            date = date,
-            type = type,
-            amount = amount,
-            accountId = accountId,
-            toAccountId = toAccountId,
-            title = title,
-            category = category,
-            time = time,
-            updateTimeExplicitly = true
-          )
+          val spec = DbChangeConfirmFactory.editMovement(
+            before = currentEditing,
+            newDate = date,
+            newTime = time,
+            newType = type,
+            newAmountMxn = amount,
+            newAccountId = accountId,
+            newToAccountId = toAccountId,
+            newTitle = title,
+            newCategory = category,
+            accounts = state.accounts,
+            hideAmounts = state.hideAmountsOnHome
+          ) {
+            vm.updateMovement(
+              movementId = currentEditing.id,
+              date = date,
+              type = type,
+              amount = amount,
+              accountId = accountId,
+              toAccountId = toAccountId,
+              title = title,
+              category = category,
+              time = time,
+              updateTimeExplicitly = true
+            )
+          }
+          if (spec != null) pendingDbConfirm = spec
         } else {
           vm.addMovement(
             date = date,
@@ -2850,7 +3056,21 @@ fun FlujoControlNativeApp(
       initialGoal = editingGoal,
       liquidAccounts = liquidAccounts,
       onDismiss = { showGoalDialog = false },
-      onSave = { goal, sourceAccountId -> vm.saveGoal(goal, sourceAccountId) }
+      onSave = { goal, sourceAccountId ->
+        val existing = editingGoal ?: state.goals.firstOrNull { it.id == goal.id }
+        if (existing != null) {
+          val spec = DbChangeConfirmFactory.editGoal(
+            before = existing,
+            after = goal,
+            hideAmounts = state.hideAmountsOnHome
+          ) {
+            vm.saveGoal(goal, sourceAccountId)
+          }
+          if (spec != null) pendingDbConfirm = spec
+        } else {
+          vm.saveGoal(goal, sourceAccountId)
+        }
+      }
     )
   }
 
@@ -2860,6 +3080,13 @@ fun FlujoControlNativeApp(
       liquidAccounts = liquidAccounts,
       onDismiss = { depositGoalTarget = null },
       onDeposit = { targetGoal, fromAccId, amt -> vm.depositToGoal(targetGoal, fromAccId, amt) }
+    )
+  }
+
+  pendingDbConfirm?.let { spec ->
+    ConfirmDbChangeDialog(
+      spec = spec,
+      onDismiss = { pendingDbConfirm = null }
     )
   }
 }
@@ -2908,6 +3135,7 @@ internal fun NativeTopBar(
         availableWidthDp = availableTitleDp,
         fontScale = density.fontScale
       )
+      val summaryPillWidthDp = ((maxWidth.value - 16f - 4f - 8f) / 2f).coerceAtLeast(80f)
 
       Column(
         modifier = Modifier
@@ -3048,6 +3276,7 @@ internal fun NativeTopBar(
           SummaryTopPill(
             pill = liquidPill,
             accentColor = EmeraldAccent,
+            availableWidthDp = summaryPillWidthDp,
             testTag = "topbar_pill_liquid",
             amountTestTag = "topbar_pill_liquid_amount",
             modifier = Modifier
@@ -3057,6 +3286,7 @@ internal fun NativeTopBar(
           SummaryTopPill(
             pill = debtPill,
             accentColor = RoseAccent,
+            availableWidthDp = summaryPillWidthDp,
             testTag = "topbar_pill_debt",
             amountTestTag = "topbar_pill_debt_amount",
             modifier = Modifier
@@ -3088,6 +3318,7 @@ internal fun NativeTopBar(
 private fun SummaryTopPill(
   pill: HomePrivacyAndSummaryFormatter.SummaryPillContent,
   accentColor: Color,
+  availableWidthDp: Float,
   testTag: String,
   amountTestTag: String,
   modifier: Modifier = Modifier
@@ -3098,7 +3329,7 @@ private fun SummaryTopPill(
     color = accentColor.copy(alpha = 0.12f),
     border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
   ) {
-    BoxWithConstraints(
+    Box(
       modifier = Modifier
         .fillMaxWidth()
         .fillMaxHeight()
@@ -3107,9 +3338,9 @@ private fun SummaryTopPill(
     ) {
       val initialSp = HomePrivacyAndSummaryFormatter.resolvePillAmountFontSizeSp(
         amountText = pill.amountText,
-        availableWidthDp = maxWidth.value + 20f
+        availableWidthDp = availableWidthDp
       )
-      var fittedFontSp by remember(pill.amountText, maxWidth) {
+      var fittedFontSp by remember(pill.amountText, availableWidthDp) {
         mutableFloatStateOf(initialSp)
       }
       Column(

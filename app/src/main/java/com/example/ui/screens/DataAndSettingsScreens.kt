@@ -3352,7 +3352,7 @@ fun SettingsScreen(
           // Lista de las 11 partes editables
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             WidgetThemePart.entries.forEach { part ->
-              val currentHex = state.customWidgetTheme.hexFor(part)
+              val currentHex = activePreviewColors.hexFor(part)
               val swatchColor = FinancialEngine.parseHexColor(currentHex)
               Surface(
                 shape = RoundedCornerShape(12.dp),
@@ -3417,7 +3417,7 @@ fun SettingsScreen(
       editingWidgetPart?.let { part ->
         WidgetPartColorPickerDialog(
           part = part,
-          initialHex = state.customWidgetTheme.hexFor(part),
+          initialHex = activePreviewColors.hexFor(part),
           onDismiss = { editingWidgetPart = null },
           onApply = { cleanHex ->
             onUpdateCustomWidgetThemePart(part, cleanHex)

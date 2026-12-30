@@ -158,7 +158,9 @@ object PreMigrationBackupManager {
             dbFile.absolutePath,
             keyCopy,
             null,
-            SqlCipherDatabase.OPEN_READONLY
+            SqlCipherDatabase.OPEN_READONLY,
+            null,
+            null
           )
         } finally {
           keyCopy.fill(0)
@@ -174,7 +176,9 @@ object PreMigrationBackupManager {
             tempCopy.absolutePath,
             keyCopy,
             null,
-            SqlCipherDatabase.OPEN_READWRITE
+            SqlCipherDatabase.OPEN_READWRITE,
+            null,
+            null
           )
         } finally {
           keyCopy.fill(0)

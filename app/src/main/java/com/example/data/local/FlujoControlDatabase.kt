@@ -598,17 +598,56 @@ abstract class FlujoControlDatabase : RoomDatabase() {
       MIGRATION_11_12
     )
 
+    const val PREFS_NAME = "flujocontrol_native_prefs"
+    const val PREF_LAST_OPENED_SCHEMA_VERSION = "lastOpenedDbSchemaVersion"
+
+    fun getLastOpenedSchemaVersion(context: Context): Int {
+      return try {
+        context.applicationContext
+          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+          .getInt(PREF_LAST_OPENED_SCHEMA_VERSION, 0)
+      } catch (_: Throwable) {
+        0
+      }
+    }
+
+    internal fun setLastOpenedSchemaVersion(context: Context, version: Int) {
+      try {
+        context.applicationContext
+          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+          .edit()
+          .putInt(PREF_LAST_OPENED_SCHEMA_VERSION, version)
+          .commit()
+      } catch (_: Throwable) {
+      }
+    }
+
+    internal fun clearLastOpenedSchemaVersion(context: Context) {
+      try {
+        context.applicationContext
+          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+          .edit()
+          .remove(PREF_LAST_OPENED_SCHEMA_VERSION)
+          .commit()
+      } catch (_: Throwable) {
+      }
+    }
+
     fun getDatabase(context: Context): FlujoControlDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE?.let { return@synchronized it }
         val appContext = context.applicationContext
         AppLogger.initialize(appContext)
         val dbFile = appContext.getDatabasePath(PreMigrationBackupManager.DB_NAME)
+        val lastOpenedVersion = getLastOpenedSchemaVersion(appContext)
+        val needsPreMigrationCheck = dbFile.exists() &&
+          dbFile.length() > 0L &&
+          lastOpenedVersion < CURRENT_VERSION
 
-        // Fase 0 + 6.2.32: Respaldo JSON automático verificado ANTES de migrar (BD plana o cifrada).
-        // Si una migración está pendiente y el respaldo falla, lanza PreMigrationBackupException
-        // y NO abre/migra Room, preservando todos los archivos intactos en disco.
-        if (dbFile.exists() && dbFile.length() > 0L) {
+        // Fase 0 + 6.2.32 + 6.2.33: Respaldo JSON automático verificado ANTES de migrar.
+        // Si ya se abrió con éxito en CURRENT_VERSION o superior, se omite por completo
+        // la apertura en solo lectura y la sonda de SQLCipher para un arranque rápido y seguro.
+        if (needsPreMigrationCheck) {
           PreMigrationBackupManager.ensurePreMigrationBackupBeforeMigration(
             context = appContext,
             targetVersion = CURRENT_VERSION
@@ -618,7 +657,8 @@ abstract class FlujoControlDatabase : RoomDatabase() {
         // Fase 1 (Sección 3.1.2): Cifrado de base de datos Room con SQLCipher y clave en AndroidKeyStore
         val encryptedFactory = DatabaseKeyManager.createEncryptedSupportFactory(
           context = appContext,
-          dbName = PreMigrationBackupManager.DB_NAME
+          dbName = PreMigrationBackupManager.DB_NAME,
+          runSqlCipherProbe = needsPreMigrationCheck
         )
 
         val candidate = Room.databaseBuilder(
@@ -653,6 +693,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
           )
         }
 
+        setLastOpenedSchemaVersion(appContext, CURRENT_VERSION)
         INSTANCE = verifiedInstance
         verifiedInstance
       }
@@ -833,6 +874,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
 
         // 5. Reabrir como base de datos primaria
         val promotedDb = getDatabase(appContext)
+        setLastOpenedSchemaVersion(appContext, CURRENT_VERSION)
         AppLogger.i(
           "DbPromotion",
           "BD de recuperación promovida a primaria. Archivo original preservado como ${corruptedRenamedFile?.name ?: "ninguno"}."
@@ -851,6 +893,7 @@ abstract class FlujoControlDatabase : RoomDatabase() {
           "DB_PROMOTION_FAILED",
           "Fallo al promover BD de recuperación a primaria (postMove=$movedRecoveryToPrimary): ${e.javaClass.simpleName}."
         )
+        clearLastOpenedSchemaVersion(appContext)
         synchronized(this) {
           INSTANCE = null
         }
